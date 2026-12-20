@@ -1,0 +1,695 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+mod attribute_file;
+mod files;
+mod geometry;
+mod graph;
+mod nodes;
+mod project;
+mod properties;
+mod renderer;
+#[cfg(test)]
+mod tests;
+mod ui;
+mod viewport;
+
+use eframe::{
+    egui::{self, *},
+    egui_wgpu,
+};
+use graph::{Graph, NodeId};
+use nodes::NodeEditor;
+use project::{ProjectAction, ProjectSession};
+use ui::*;
+use viewport::{Objects, Viewport};
+
+fn main() -> eframe::Result {
+    let mut setup = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+    setup.instance_descriptor.backends = wgpu::Backends::VULKAN;
+    setup.power_preference = wgpu::PowerPreference::HighPerformance;
+    let options = eframe::NativeOptions {
+        viewport: ViewportBuilder::default()
+            .with_inner_size([1440., 920.])
+            .with_min_inner_size([940., 620.])
+            .with_icon(ui::window_icon()),
+        centered: true,
+        multisampling: renderer::SAMPLES,
+        depth_buffer: renderer::DEPTH_BITS,
+        wgpu_options: egui_wgpu::WgpuConfiguration {
+            wgpu_setup: setup.into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    eframe::run_native(
+        "uv3D",
+        options,
+        Box::new(|cc| {
+            let state = cc
+                .wgpu_render_state
+                .as_ref()
+                .expect("Vulkan renderer required");
+            let gpu = state.adapter.get_info();
+            eprintln!("uv3D running on {:?} – {}", gpu.backend, gpu.name);
+            renderer::install(state);
+            ui::style(&cc.egui_ctx);
+            Ok(Box::new(Studio {
+                project: ProjectSession::desktop(),
+                gpu: gpu.name,
+                selected: vec![1],
+                ..Default::default()
+            }))
+        }),
+    )
+}
+
+#[derive(Default, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+enum Workspace {
+    #[default]
+    Layout,
+    Viewport,
+    Nodes,
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct Studio {
+    #[serde(skip)]
+    project: ProjectSession,
+    #[serde(skip)]
+    rename: properties::Rename,
+    graph: Graph,
+    // Click order determines the active node shown in the properties panel.
+    selected: Vec<NodeId>,
+    #[serde(skip)]
+    history: egui::util::undoer::Undoer<Graph>,
+    camera: Viewport,
+    objects: Objects,
+    editor: NodeEditor,
+    workspace: Workspace,
+    sidebar_width: Option<f32>,
+    editor_fraction: Option<f32>,
+    #[serde(skip)]
+    gpu: String,
+    #[serde(skip)]
+    help: bool,
+}
+
+impl Studio {
+    fn reset_layout(&mut self) {
+        self.workspace = Workspace::Layout;
+        self.sidebar_width = None;
+        self.editor_fraction = None;
+        self.editor.reset_view();
+    }
+
+    fn history_step(&mut self, redo: bool) {
+        let previous = if redo {
+            self.history.redo(&self.graph)
+        } else {
+            self.history.undo(&self.graph)
+        };
+        if let Some(graph) = previous {
+            if self.graph.nodes.len() != graph.nodes.len() {
+                self.editor.reset_view();
+                let restored: Vec<_> = graph
+                    .nodes
+                    .iter()
+                    .filter(|node| self.graph.get(node.id).is_none())
+                    .map(|node| node.id)
+                    .collect();
+                if !restored.is_empty() {
+                    self.selected = restored;
+                    if let Some(&id) = self.selected.last()
+                        && let Some(n) = graph.get(id)
+                        && matches!(n.kind, graph::Kind::Transform(_))
+                        && let [Some(parent), Some(mask)] = n.inputs.as_slice()
+                        && self.selected.contains(mask)
+                    {
+                        self.objects.inherit_edit(*parent, id);
+                        self.selected = vec![id];
+                    }
+                } else if let Some(&id) = self.selected.last()
+                    && graph.get(id).is_none()
+                    && let Some(node) = self.graph.get(id)
+                    && matches!(node.kind, graph::Kind::Transform(_))
+                    && let Some(source) = node.inputs[0]
+                {
+                    self.selected = vec![source];
+                }
+            }
+            self.graph.clone_from(graph);
+            self.selected.retain(|&id| self.graph.get(id).is_some());
+        }
+    }
+
+    fn delete(&mut self) {
+        self.graph.remove(&self.selected);
+        self.selected.clear();
+    }
+
+    fn toolbar(&mut self, ui: &Ui, rect: Rect) -> Option<ProjectAction> {
+        let p = ui.painter();
+        p.rect_filled(rect, 0, BAR);
+        let y = rect.center().y;
+        let logo = rect.left_center() + vec2(27., 0.);
+        for (dir, color) in [(-1., PURPLE), (1., Color32::from_rgb(130, 100, 238))] {
+            p.add(Shape::convex_polygon(
+                vec![
+                    logo + vec2(12. * dir, -11.),
+                    logo + vec2(12. * dir, 3.),
+                    logo + vec2(0., 11.),
+                    logo + vec2(0., 3.),
+                    logo + vec2(6. * dir, -1.),
+                    logo + vec2(6. * dir, -7.),
+                ],
+                color,
+                Stroke::NONE,
+            ));
+        }
+        label(p, logo + vec2(21., 0.), "uv3D", 20., TEXT);
+        divider(p, rect.left() + 113., y);
+        let menu = |offset, width, text: &str| {
+            let res = hit(
+                ui,
+                Rect::from_center_size(rect.left_center() + vec2(offset, 0.), vec2(width, 28.)),
+                text,
+            );
+            let col = highlight(p, &res, false);
+            p.text(
+                res.rect.center(),
+                Align2::CENTER_CENTER,
+                text,
+                FontId::proportional(14.),
+                col,
+            );
+            Popup::menu(&res)
+        };
+        let mut action = None;
+        menu(143., 40., "File").show(|ui| {
+            for (name, shortcut, command) in [
+                ("New Project", "Ctrl+N", ProjectAction::New),
+                ("Open Project…", "Ctrl+O", ProjectAction::Open),
+            ] {
+                if ui.add(Button::new(name).shortcut_text(shortcut)).clicked() {
+                    action = Some(command);
+                    ui.close();
+                }
+            }
+            if let Some(recent) = self.project.recent_menu(ui) {
+                action = Some(recent);
+                ui.close();
+            }
+            ui.separator();
+            for (name, shortcut, command) in [
+                ("Save", "Ctrl+S", ProjectAction::Save),
+                ("Save As…", "Ctrl+Shift+S", ProjectAction::SaveAs),
+            ] {
+                if ui.add(Button::new(name).shortcut_text(shortcut)).clicked() {
+                    action = Some(command);
+                    ui.close();
+                }
+            }
+            ui.separator();
+            if ui.button("Quit").clicked() {
+                action = Some(ProjectAction::Quit);
+                ui.close();
+            }
+        });
+        menu(193., 56., "Scene").show(|ui| {
+            if ui.button("Reset demo scene").clicked() {
+                self.graph = Graph::default();
+                self.camera = Viewport::default();
+                self.objects = Objects::default();
+                self.editor.reset_view();
+                self.selected = vec![1];
+            }
+            if ui.button("Clear graph").clicked() {
+                self.graph.nodes.clear();
+                self.selected.clear();
+                self.editor.reset_view();
+            }
+            ui.separator();
+            if ui.button("Quit").clicked() {
+                action = Some(ProjectAction::Quit);
+                ui.close();
+            }
+        });
+        menu(244., 44., "Edit").show(|ui| {
+            if ui
+                .add_enabled(
+                    self.history.has_undo(&self.graph),
+                    Button::new("Undo     Ctrl+Z"),
+                )
+                .clicked()
+            {
+                self.history_step(false);
+            }
+            if ui
+                .add_enabled(
+                    self.history.has_redo(&self.graph),
+                    Button::new("Redo     Ctrl+Y"),
+                )
+                .clicked()
+            {
+                self.history_step(true);
+            }
+            ui.separator();
+            if ui
+                .add_enabled(
+                    self.workspace != Workspace::Viewport && !self.selected.is_empty(),
+                    Button::new("Duplicate selection     Shift+D"),
+                )
+                .clicked()
+            {
+                self.editor.duplicate(&mut self.graph, &mut self.selected);
+            }
+            if ui
+                .add_enabled(
+                    !self.selected.is_empty(),
+                    Button::new("Delete selection     Del"),
+                )
+                .clicked()
+            {
+                self.delete();
+            }
+        });
+        menu(292., 50., "View").show(|ui| {
+            if ui.button("Reset camera").clicked() {
+                self.camera = Viewport::default();
+            }
+            if ui.button("Reset panel layout").clicked() {
+                self.reset_layout();
+            }
+        });
+        let help = hit(
+            ui,
+            Rect::from_center_size(rect.left_center() + vec2(343., 0.), vec2(46., 28.)),
+            "help",
+        );
+        let col = highlight(p, &help, self.help);
+        p.text(
+            help.rect.center(),
+            Align2::CENTER_CENTER,
+            "Help",
+            FontId::proportional(14.),
+            col,
+        );
+        if help.clicked() {
+            self.help = !self.help;
+        }
+
+        let center_x = rect.center().x.max(rect.left() + 525.);
+        for (dx, w, icon, text, space) in [
+            (-96., 92., Icon::Layout, "Layout", Workspace::Layout),
+            (5., 106., Icon::Cube, "Viewport", Workspace::Viewport),
+            (105., 90., Icon::Graph, "Nodes", Workspace::Nodes),
+        ] {
+            let r = Rect::from_center_size(pos2(center_x + dx, y), vec2(w, 30.));
+            let res = hit(ui, r, text);
+            let col = highlight(p, &res, self.workspace == space);
+            icon.draw(p, r.left_center() + vec2(18., 0.), 16., col);
+            label(p, r.left_center() + vec2(34., 0.), text, 14., col);
+            if res.clicked() {
+                self.workspace = space;
+            }
+        }
+        for (redo, icon, dx, title, enabled) in [
+            (
+                false,
+                Icon::Undo,
+                101.,
+                "Undo  (Ctrl+Z)",
+                self.history.has_undo(&self.graph),
+            ),
+            (
+                true,
+                Icon::Redo,
+                67.,
+                "Redo  (Ctrl+Y)",
+                self.history.has_redo(&self.graph),
+            ),
+        ] {
+            let at = rect.right_center() - vec2(dx, 0.);
+            if enabled {
+                if tool(ui, at, icon, title, false).clicked() {
+                    self.history_step(redo);
+                }
+            } else {
+                icon.draw(p, at, 17., Color32::from_gray(95));
+            }
+        }
+        divider(p, rect.right() - 46., y);
+        if tool(
+            ui,
+            rect.right_center() - vec2(24., 0.),
+            Icon::Reset,
+            "Reset panel layout",
+            false,
+        )
+        .clicked()
+        {
+            self.reset_layout();
+        }
+        action
+    }
+
+    fn status(&self, ui: &Ui, rect: Rect, nodes_hovered: bool) {
+        let p = ui.painter();
+        p.rect_filled(rect, 0, BAR);
+        let start = rect.left_center() + vec2(20., 0.);
+        Icon::Mouse.draw(p, start, 14., MUTED);
+        let operation = self.objects.hint();
+        let hints = if let Some(hint) = operation.as_deref() {
+            hint
+        } else if self.editor.placing() {
+            "Left click  Place nodes     •     Right click or Esc  Cancel"
+        } else if nodes_hovered {
+            "Drag  Box select     •     Shift + Click  Toggle     •     Middle drag  Pan     •     Tab or right click  Add"
+        } else if let Some(&id) = self.selected.last()
+            && self.objects.editing(id)
+            && self
+                .graph
+                .get(id)
+                .is_some_and(|n| matches!(n.kind, graph::Kind::Transform(_)))
+        {
+            "G  Move pivot     •     R  Rotate pivot     •     X Y Z  Lock axis     •     Tab  Object Mode"
+        } else if let Some(hint) = self.objects.selection.hint()
+            && self
+                .selected
+                .last()
+                .is_none_or(|&id| self.graph.attribute(id).is_none())
+        {
+            hint
+        } else if let Some(&id) = self.selected.last()
+            && self.graph.attribute(id).is_some()
+        {
+            match self.objects.mode(id) {
+                viewport::Mode::Paint => {
+                    "Drag  Paint     •     Shift  Smooth     •     Ctrl  Erase     •     F  Radius     •     Shift + F  Strength"
+                }
+                viewport::Mode::Edit => {
+                    "B  Box    •    C  Circle    •    Shift + L  Lasso    •    L  Linked    •    H  Hide    •    Enter  Assign    •    Delete  Remove"
+                }
+                viewport::Mode::Object => {
+                    "Choose Edit Mode to assign values or Paint Mode to brush them onto the input mesh."
+                }
+            }
+        } else if self
+            .selected
+            .last()
+            .is_some_and(|&id| self.objects.editing(id))
+        {
+            "L  Linked    •    Ctrl + L  Extend linked    •    H  Hide    •    Shift + H  Isolate    •    Alt + H  Reveal    •    Alt + Z  X-Ray"
+        } else {
+            "Click  Select     •     G  Move     •     R  Rotate     •     S  Scale     •     Tab  Edit Mode"
+        };
+        let (hints, tint) = self.project.feedback(ui).unwrap_or((hints, MUTED));
+        label(p, start + vec2(16., 0.), hints, 12.5, tint);
+        let name = right(
+            p,
+            rect.right_center() - vec2(15., 0.),
+            &self.gpu,
+            12.5,
+            MUTED,
+        );
+        divider(p, name.left() - 14., name.center().y);
+        let vk = right(p, name.left_center() - vec2(28., 0.), "Vulkan", 12.5, LABEL);
+        p.circle_filled(vk.left_center() - vec2(10., 0.), 3.5, MINT);
+    }
+
+    fn viewport(&mut self, ui: &mut Ui, area: Rect) {
+        let active = self.selected.last().copied();
+        let count = self.graph.nodes.len();
+        self.camera.show(
+            ui,
+            area,
+            &mut self.graph,
+            &mut self.selected,
+            &mut self.objects,
+        );
+        if self.graph.nodes.len() != count {
+            self.editor.reset_view();
+        } else if active != self.selected.last().copied()
+            && let Some(&id) = self.selected.last()
+        {
+            self.editor.reveal(id);
+        }
+    }
+
+    fn panels(&mut self, ui: &mut Ui, area: Rect) -> bool {
+        if self.workspace == Workspace::Viewport {
+            self.viewport(ui, area);
+            return false;
+        }
+
+        let width = self
+            .sidebar_width
+            .unwrap_or((area.width() * 0.35).clamp(360., 540.))
+            .clamp(310., (area.width() - 510.).max(310.));
+        let mut sidebar = area;
+        sidebar.set_left(area.right() - width);
+        let mut left = area;
+        left.set_right(sidebar.left() - 3.);
+        let split = Rect::from_min_max(
+            pos2(left.right() - 2., area.top()),
+            pos2(sidebar.left() + 2., area.bottom()),
+        );
+        let response = ui
+            .interact(split, Id::unique("width"), Sense::drag())
+            .on_hover_cursor(CursorIcon::ResizeHorizontal);
+        if response.dragged() {
+            self.sidebar_width = Some(width - response.drag_delta().x);
+        }
+        if response.hovered() || response.dragged() {
+            ui.painter().rect_filled(split, 0, PURPLE);
+        }
+
+        // The focused Nodes workspace can use the entire left pane for the graph.
+        let mut props = sidebar;
+        let nodes = if self.workspace == Workspace::Layout {
+            let height = (sidebar.height() * self.editor_fraction.unwrap_or(0.5))
+                .clamp(210., (sidebar.height() - 210.).max(210.));
+            let mut nodes = sidebar;
+            nodes.set_bottom(sidebar.top() + height);
+            props.set_top(nodes.bottom() + 3.);
+            let split =
+                Rect::from_min_size(nodes.left_bottom() - vec2(0., 2.), vec2(nodes.width(), 7.));
+            let response = ui
+                .interact(split, Id::unique("height"), Sense::drag())
+                .on_hover_cursor(CursorIcon::ResizeVertical);
+            if response.dragged() {
+                self.editor_fraction = Some((height + response.drag_delta().y) / sidebar.height());
+            }
+            if response.hovered() || response.dragged() {
+                ui.painter().rect_filled(split, 0, PURPLE);
+            }
+            nodes
+        } else {
+            left
+        };
+        let nodes_hovered = ui.rect_contains_pointer(nodes);
+        let changed_visibility = self.editor.show(
+            ui,
+            nodes,
+            &mut self.graph,
+            &mut self.selected,
+            &mut self.objects,
+        );
+        // An explicit visibility choice takes priority over a local edit preview.
+        if changed_visibility
+            && let Some(&id) = self.selected.last()
+            && self.objects.editing(id)
+            && self.graph.get(id).is_some_and(|n| !n.visible)
+        {
+            self.objects.toggle(id);
+        }
+        properties::show(
+            ui,
+            props,
+            &mut self.graph,
+            &mut self.selected,
+            &mut self.objects,
+            &mut self.rename,
+        );
+        if self.workspace == Workspace::Layout {
+            self.viewport(ui, left);
+        }
+        nodes_hovered
+    }
+}
+
+impl eframe::App for Studio {
+    fn logic(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        // eframe can receive a close request while minimized, without running ui.
+        if !self.project.closing
+            && ctx.input(|i| i.viewport().close_requested())
+            && (self.dirty() || self.project.pending.is_some() || self.rename.active())
+        {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
+        }
+    }
+
+    fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let full = ui.max_rect();
+        ui.painter().rect_filled(full, 0, BORDER);
+        if self.project.pending.is_none()
+            && !self.objects.busy()
+            && !self.editor.placing()
+            && !ctx.egui_wants_keyboard_input()
+            && !Popup::is_any_open(&ctx)
+            && !ui.input(|i| i.pointer.any_down())
+        {
+            if ui.input(|i| i.modifiers.command && i.key_pressed(Key::Z)) {
+                self.history_step(ui.input(|i| i.modifiers.shift));
+            }
+            if ui.input(|i| i.modifiers.command && i.key_pressed(Key::Y)) {
+                self.history_step(true);
+            }
+            let editing_mesh = self
+                .selected
+                .last()
+                .is_some_and(|&id| self.objects.editing(id))
+                && ctx
+                    .read_response(Id::unique("orbit"))
+                    .is_some_and(|view| ui.rect_contains_pointer(view.rect));
+            if self.workspace != Workspace::Viewport && !self.selected.is_empty() && !editing_mesh {
+                if ui.input(|i| i.key_pressed(Key::Delete)) {
+                    self.delete();
+                } else if ui.input(|i| {
+                    i.events.iter().any(|event| {
+                        matches!(event,
+                            Event::Key { key: Key::D, pressed: true, repeat: false, modifiers, .. }
+                                if modifiers.shift_only()
+                        )
+                    })
+                }) {
+                    self.editor.duplicate(&mut self.graph, &mut self.selected);
+                }
+            }
+            if ui.input(|i| i.key_pressed(Key::F1)) {
+                self.help = !self.help;
+            }
+        }
+
+        if self.editor.placing() || self.objects.busy() || self.project.pending.is_some() {
+            // Modal placement owns the next click, including over sockets and other panels.
+            ui.disable();
+            ui.set_opacity(1.);
+        }
+        let mut bar = full;
+        bar.set_height(48.);
+        let close_requested =
+            !self.project.closing && ctx.input(|i| i.viewport().close_requested());
+        if close_requested {
+            self.editor
+                .cancel_placement(&mut self.graph, &mut self.selected);
+            self.objects.end_interaction();
+        }
+        let action = self
+            .toolbar(ui, bar)
+            .or_else(|| ProjectAction::shortcut(ui));
+        let action = if close_requested {
+            Some(ProjectAction::Quit)
+        } else {
+            action
+        };
+        if action.is_some() {
+            ctx.memory_mut(|m| {
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
+                }
+            });
+        }
+        let mut status = full;
+        status.set_top(full.bottom() - 27.);
+        let panels = Rect::from_min_max(
+            bar.left_bottom() + vec2(0., 2.),
+            status.right_top() - vec2(0., 2.),
+        );
+        self.objects.retain(&self.graph);
+        let nodes_hovered = self.panels(ui, panels);
+        self.rename.finish(&ctx, &mut self.graph, &self.selected);
+        if close_requested && (self.dirty() || self.project.pending.is_some()) {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+        }
+        if let Some(action) = action {
+            self.project_action(action, &ctx);
+        }
+        self.update_project_title(&ctx);
+        self.status(ui, status, nodes_hovered);
+        self.save_prompt(&ctx);
+
+        Window::new("uv3D controls")
+            .open(&mut self.help)
+            .collapsible(false)
+            .resizable(false)
+            .vscroll(true)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(&ctx, |ui| {
+                ui.spacing_mut().item_spacing.y = 3.;
+                ui.label("Ctrl+N starts a blank project. Ctrl+O opens a project. File lists recent projects.");
+                ui.label("Ctrl+S saves the project. Ctrl+Shift+S saves to a new .uv file.");
+                ui.strong("3D Viewport");
+                ui.label("Click a mesh to select its node. Tab switches Object and Edit modes.");
+                ui.label("1 selects vertices, 2 edges and 3 faces. A selects all, Ctrl+I inverts and Alt+A clears.");
+                ui.label("Alt+Z toggles X-Ray. Click a face center dot to pick a face behind another.");
+                ui.label("Alt-click an edge for a loop or Ctrl+Alt-click for a ring. Hold Shift to toggle it.");
+                ui.label("Ctrl-click to extend a shortest path from the active vertex, edge or face.");
+                ui.label("Ctrl+Numpad + grows the selection by one layer. Ctrl+Numpad − shrinks it.");
+                ui.label("L selects linked geometry under the pointer. Ctrl+L expands from the selection.");
+                ui.label("H hides selected elements. Shift+H isolates them. Alt+H reveals and selects hidden elements.");
+                ui.label("T selects Tweak, B selects Box and C selects Circle. Lasso uses Shift+L in Edit Mode and L in Object Mode.");
+                ui.label("Shift-drag adds and Ctrl-drag subtracts. Use [ and ] to resize the circle. Esc cancels a drag.");
+                ui.label("G moves, R rotates and S scales. X, Y or Z locks an axis. Shift excludes it.");
+                ui.label("On a Transform node, Object Mode changes its existing transform.");
+                ui.label("In Transform Edit Mode, G moves the pivot and R rotates it. S is disabled.");
+                ui.label("Repeat the axis to switch Global / Local. A third press clears the constraint.");
+                ui.label("Type meters, degrees or a scale factor. Tab advances to the next axis.");
+                ui.label("Shift+Tab toggles snapping. Hold Ctrl during a transform to invert it.");
+                ui.label("The magnet menu offers increments, vertices, edges, midpoints and faces.");
+                ui.label("Click or Enter confirms. Right-click or Esc cancels. Delete clears the value.");
+                ui.label("Pick a tool on the left and drag a gizmo handle. Click the tool again to hide it.");
+                ui.label("Attribute reads a mesh from its green input. Its orange output masks Transform.");
+                ui.label("In Attribute Edit Mode, Enter assigns a value and Delete removes it.");
+                ui.label("Paint Mode offers Draw, Add, Subtract and Smooth. Hold Shift to smooth or Ctrl to erase.");
+                ui.label("Combine X, Y and Z to mirror strokes. Open Falloff to choose or edit a curve.");
+                ui.label("F adjusts brush radius and Shift+F adjusts strength. Click to accept or Esc to cancel.");
+                ui.label("Choose a pivot beside Global / Local. Shift-right-click places the 3D cursor.");
+                ui.label("Middle-drag orbits. Shift-middle-drag pans. Scroll zooms.");
+                ui.label("Shift+G toggles the grid and W toggles edges.");
+                ui.label("Use Show Overlays to toggle info, mesh statistics and live performance.");
+                ui.separator();
+                ui.strong("Node Editor");
+                ui.label("Drag a box to select. Shift-click toggles a node. Shift-drag adds a box.");
+                ui.label("Drag any selected node to move the group. Shift+D duplicates it. Del deletes it.");
+                ui.label("Middle- or right-drag to pan. Scroll to zoom. Tab or right-click opens node search.");
+                ui.label("Save Attribute writes a mask to JSON. Load Attribute reads it onto a matching mesh.");
+                ui.label("Type to filter, use the arrow keys to choose, then press Enter.");
+                ui.label("After Tab or Shift+D, left-click to place. Right-click or Esc cancels.");
+                ui.label(
+                    "The magnet toggles snapping. Use its arrow to set grid width and height.",
+                );
+                ui.label(
+                    "Click an eye to preview a node. Ctrl-click to show only that node.",
+                );
+                ui.label(
+                    "Join Mesh combines visible nodes. Connect more meshes to its free inputs.",
+                );
+                ui.label(
+                    "Drag from a bottom output to a top input. Right-click an input to disconnect.",
+                );
+                ui.label(
+                    "Click a name in Node Properties to rename it. Enter confirms and Esc cancels.",
+                );
+                ui.label("F frames the graph or mesh outside Paint Mode. Ctrl+Z / Ctrl+Y undo and redo.");
+            });
+        // A pause during a drag should never split a group move into two undos.
+        if !self.objects.busy() && !self.editor.placing() && !ui.input(|i| i.pointer.any_down()) {
+            self.history.feed_state(ui.input(|i| i.time), &self.graph);
+            self.history.add_undo(&self.graph);
+        }
+    }
+}

@@ -1,0 +1,346 @@
+use glam::{Vec2, Vec3};
+use serde::{Deserialize, Serialize};
+use std::f32::consts::TAU;
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Primitive {
+    Tube(Tube),
+    Cube { size: f32 },
+}
+
+impl Primitive {
+    pub const CUBE: Self = Self::Cube { size: 2. };
+
+    // Rebuild connectivity for a saved selection even if its source was deleted.
+    pub fn from_resolution(resolution: (u32, u32)) -> Result<Self, &'static str> {
+        let shape = match resolution {
+            (0, 0) => Self::CUBE,
+            (segments, sides) => Self::Tube(Tube {
+                segments,
+                sides,
+                ..Tube::TORUS
+            }),
+        };
+        shape.validate()?;
+        Ok(shape)
+    }
+
+    pub fn validate(self) -> Result<(), &'static str> {
+        let valid = match self {
+            Self::Cube { size } => size.is_finite() && size > 0.,
+            Self::Tube(t) => {
+                (3..=512).contains(&t.segments)
+                    && (3..=64).contains(&t.sides)
+                    && t.p > 0
+                    && t.p <= 12
+                    && t.q <= 16
+                    && t.radius.is_finite()
+                    && t.radius > 0.
+                    && t.thickness.is_finite()
+                    && t.thickness > 0.
+                    && t.height.is_finite()
+            }
+        };
+        valid
+            .then_some(())
+            .ok_or("Invalid mesh dimensions or resolution.")
+    }
+
+    pub fn counts(self) -> (u32, u32) {
+        match self {
+            Self::Tube(tube) => tube.counts(),
+            Self::Cube { .. } => (8, 12),
+        }
+    }
+
+    pub fn radius(self) -> f32 {
+        match self {
+            Self::Tube(tube) => {
+                let width = if tube.q == 0 {
+                    tube.radius
+                } else {
+                    tube.radius * 1.58
+                };
+                width.hypot(tube.height) + tube.thickness
+            }
+            Self::Cube { size } => size * 0.5 * 3f32.sqrt(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Tube {
+    pub radius: f32,
+    pub thickness: f32,
+    pub height: f32,
+    pub p: u32,
+    pub q: u32,
+    pub segments: u32,
+    pub sides: u32,
+}
+
+impl Tube {
+    pub const KNOT: Self = Self {
+        radius: 1.40,
+        thickness: 0.44,
+        height: 0.78,
+        p: 2,
+        q: 3,
+        segments: 256,
+        sides: 32,
+    };
+
+    pub const TORUS: Self = Self {
+        height: 0.0,
+        p: 1,
+        q: 0,
+        segments: 96,
+        ..Self::KNOT
+    };
+
+    pub fn counts(self) -> (u32, u32) {
+        let vertices = self.segments * self.sides;
+        (vertices, vertices * 2)
+    }
+
+    fn center(self, t: f32) -> Vec3 {
+        if self.q == 0 {
+            return self.radius * Vec3::new(t.cos(), t.sin(), 0.0);
+        }
+        let a = self.p as f32 * t;
+        let b = self.q as f32 * t;
+        let radial = Vec2::from_angle(a) + 0.58 * Vec2::from_angle(a - b);
+        Vec3::new(
+            radial.y * self.radius,
+            self.height * b.sin(),
+            radial.x * self.radius,
+        )
+    }
+
+    // Sample the rest of the tube as small spheres to approximate ambient
+    // occlusion in the folds. This only runs when the source mesh changes.
+    pub fn mesh(mut self) -> Mesh {
+        // For a single closed path, reduce winding ratios such as 4:6 to
+        // 2:3 so we don't draw coincident surfaces over the same curve.
+        let (mut a, mut b) = (self.p, self.q);
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        self.p /= a;
+        self.q /= a;
+        let (vertices, triangles) = self.counts();
+        let mut mesh = Mesh {
+            vertices: Vec::with_capacity(vertices as usize),
+            indices: Vec::with_capacity(triangles as usize * 3),
+            edges: Vec::with_capacity(vertices as usize * 4),
+            ..Default::default()
+        };
+        let samples: [_; 64] = std::array::from_fn(|i| self.center(TAU * i as f32 / 64.0));
+        let axis = if self.q == 0 { Vec3::Z } else { Vec3::Y };
+        for ring in 0..self.segments {
+            let t = TAU * ring as f32 / self.segments as f32;
+            let center = self.center(t);
+            let tangent = (self.center(t + 0.001) - self.center(t - 0.001)).normalize_or_zero();
+            let u = tangent.cross(axis).try_normalize().unwrap_or(Vec3::X);
+            let v = u.cross(tangent);
+            for side in 0..self.sides {
+                let (s, c) = (TAU * side as f32 / self.sides as f32).sin_cos();
+                let normal = u * c + v * s;
+                let position = center + normal * self.thickness;
+                let mut occlusion = 0.0;
+                for &sample in &samples {
+                    let d = sample - position;
+                    let r2 = d.length_squared().max(0.001);
+                    occlusion += normal.dot(d).max(0.0) / (r2 * r2.sqrt());
+                }
+                let ao = 1.0 / (1.0 + occlusion * self.thickness.powi(2) * 0.45);
+                mesh.vertices.push(Vertex {
+                    position: position.to_array(),
+                    normal: normal.to_array(),
+                    ao,
+                    part: 0,
+                    selected: 0,
+                    weight: -1.,
+                });
+
+                let next_ring = (ring + 1) % self.segments;
+                let next_side = (side + 1) % self.sides;
+                let a = ring * self.sides + side;
+                let b = next_ring * self.sides + side;
+                let c = next_ring * self.sides + next_side;
+                let d = ring * self.sides + next_side;
+                mesh.indices.extend([a, b, c, a, c, d]);
+                mesh.edges.extend([a, b, a, d]);
+            }
+        }
+        mesh
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct Vertex {
+    pub position: [f32; 3],
+    normal: [f32; 3],
+    ao: f32,
+    pub part: u32,
+    pub selected: u32,
+    pub weight: f32,
+}
+
+// Edit visibility never renumbers the mesh used by evaluation or picking.
+// Empty masks mean the whole mesh is visible.
+#[derive(Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Hidden {
+    pub vertices: Vec<bool>,
+    pub edges: Vec<bool>,
+    pub faces: Vec<bool>,
+}
+
+#[derive(Default, Clone)]
+pub struct Mesh {
+    pub vertices: Vec<Vertex>,
+    pub indices: Vec<u32>,
+    pub edges: Vec<u32>,
+    pub highlights: Vec<u32>,
+    pub edge_weights: Vec<f32>,
+    pub hidden: Hidden,
+}
+
+impl Mesh {
+    pub fn recompute_normals(&mut self, changed: impl Fn(usize) -> bool) {
+        let mut normals = vec![Vec3::ZERO; self.vertices.len()];
+        for &[a, b, c] in self.indices.as_chunks::<3>().0 {
+            if !changed(self.vertices[a as usize].part as usize) {
+                continue;
+            }
+            let [p, q, r] = [a, b, c].map(|i| Vec3::from(self.vertices[i as usize].position));
+            let face = (q - p).cross(r - p);
+            for i in [a, b, c] {
+                normals[i as usize] += face;
+            }
+        }
+        for (v, normal) in self.vertices.iter_mut().zip(normals) {
+            if let Some(n) = normal.try_normalize() {
+                v.normal = n.to_array();
+            }
+        }
+    }
+
+    fn cube(size: f32) -> Self {
+        let mut mesh = Self::default();
+        for z in [-1., 1.] {
+            for y in [-1., 1.] {
+                for x in [-1., 1.] {
+                    let corner = Vec3::new(x, y, z);
+                    mesh.vertices.push(Vertex {
+                        position: (corner * (size * 0.5)).to_array(),
+                        normal: corner.normalize().to_array(),
+                        ao: 1.,
+                        part: 0,
+                        selected: 0,
+                        weight: -1.,
+                    });
+                }
+            }
+        }
+        for [a, b, c, d] in [
+            [0, 2, 3, 1],
+            [4, 5, 7, 6],
+            [0, 1, 5, 4],
+            [2, 6, 7, 3],
+            [0, 4, 6, 2],
+            [1, 3, 7, 5],
+        ] {
+            mesh.indices.extend([a, b, c, a, c, d]);
+        }
+        // Opposite corners along one axis differ by exactly one bit.
+        for i in 0..8 {
+            for axis in [1, 2, 4] {
+                if i & axis == 0 {
+                    mesh.edges.extend([i, i | axis]);
+                }
+            }
+        }
+        mesh
+    }
+
+    // Keep vertices in local space. The part index selects the transform
+    // and material so those can change without rebuilding the joined mesh.
+    pub fn join(shapes: &[Primitive]) -> Self {
+        let mut result = Self::default();
+        for (index, shape) in shapes.iter().enumerate() {
+            let mut mesh = match *shape {
+                Primitive::Tube(tube) => tube.mesh(),
+                Primitive::Cube { size } => Self::cube(size),
+            };
+            if index == 0 {
+                result = mesh;
+                continue;
+            }
+            let offset = result.vertices.len() as u32;
+            for v in &mut mesh.vertices {
+                v.part = index as u32;
+            }
+            result.vertices.append(&mut mesh.vertices);
+            result
+                .indices
+                .extend(mesh.indices.into_iter().map(|i| i + offset));
+            result
+                .edges
+                .extend(mesh.edges.into_iter().map(|i| i + offset));
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn joined_cubes_have_outward_faces_and_separate_indices() {
+        let mesh = Mesh::join(&[Primitive::CUBE, Primitive::Cube { size: 4. }]);
+        assert_eq!(mesh.vertices.len(), 16);
+        assert_eq!(mesh.indices.len(), 72);
+        assert_eq!(mesh.edges.len(), 48);
+        for (part, triangles) in mesh.indices.as_chunks::<36>().0.iter().enumerate() {
+            for tri in triangles.as_chunks::<3>().0 {
+                let [a, b, c] = tri.map(|i| {
+                    let vertex = mesh.vertices[i as usize];
+                    assert_eq!(vertex.part, part as u32);
+                    let p = Vec3::from(vertex.position);
+                    assert_eq!(p.abs(), Vec3::splat(1. + part as f32));
+                    p
+                });
+                assert!((b - a).cross(c - a).dot(a) > 0.);
+            }
+            for &i in &mesh.edges[part * 24..(part + 1) * 24] {
+                assert_eq!(i / 8, part as u32);
+            }
+        }
+    }
+
+    #[test]
+    fn tubes_are_closed_and_normals_point_out() {
+        for tube in [Tube::KNOT, Tube::TORUS] {
+            let mesh = tube.mesh();
+            let (v, t) = tube.counts();
+            assert_eq!(mesh.vertices.len(), v as usize);
+            assert_eq!(mesh.indices.len(), 3 * t as usize);
+            let mut edges = HashMap::new();
+            for tri in mesh.indices.as_chunks::<3>().0 {
+                let [a, b, c] = [tri[0], tri[1], tri[2]].map(|i| mesh.vertices[i as usize]);
+                let p = Vec3::from(a.position);
+                let face = (Vec3::from(b.position) - p).cross(Vec3::from(c.position) - p);
+                assert!(face.dot(Vec3::from(a.normal)) > 0.0);
+                assert!((0.0..=1.0).contains(&a.ao));
+                for (i, j) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+                    *edges.entry((i.min(j), i.max(j))).or_insert(0) += 1;
+                }
+            }
+            assert!(edges.values().all(|&count| count == 2));
+        }
+    }
+}

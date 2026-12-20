@@ -1,0 +1,205 @@
+struct Uniforms {
+    view_proj: mat4x4f,
+    inverse: mat4x4f,
+    eye: vec4f, // camera position, surface opacity
+    settings: vec4f, // grid, wire, NDC units per UI point
+}
+
+struct Part {
+    model: mat4x4f,
+    normal: mat4x4f,
+    color: vec4f,    // RGB, metallic
+    settings: vec4f, // roughness, smooth shading, selection mode, orientation
+}
+@group(0) @binding(0) var<uniform> scene: Uniforms;
+@group(0) @binding(1) var<storage, read> parts: array<Part>;
+
+struct Screen {
+    @builtin(position) clip: vec4f,
+    @location(0) ndc: vec2f,
+}
+
+@vertex
+fn screen_vs(@builtin(vertex_index) index: u32) -> Screen {
+    let uv = array(vec2f(-1, -1), vec2f(3, -1), vec2f(-1, 3));
+    return Screen(vec4f(uv[index], 1, 1), uv[index]);
+}
+
+fn unproject(ndc: vec2f, depth: f32) -> vec3f {
+    let p = scene.inverse * vec4f(ndc, depth, 1);
+    return p.xyz / p.w;
+}
+
+fn grid(xy: vec2f, pixel: vec2f) -> f32 {
+    let cell = abs(fract(xy + 0.5) - 0.5) / pixel;
+    let fade = 1 - smoothstep(0.10, 0.44, max(pixel.x, pixel.y));
+    return fade * (1 - smoothstep(0.0, 1.0, min(cell.x, cell.y)));
+}
+
+@fragment
+fn background_fs(input: Screen) -> @location(0) vec4f {
+    let ndc = input.ndc;
+    let glow = max(0.0, 1.0 - 0.48 * dot(ndc, ndc) - ndc.y * 0.3);
+    var color = vec3f(0.124, 0.134, 0.162) + vec3f(0.066, 0.072, 0.09) * glow;
+    let near = unproject(ndc, 0);
+    let ray = normalize(unproject(ndc, 0.95) - near);
+    let d = -near.z / select(ray.z, 0.00001, abs(ray.z) < 0.00001);
+    let xy = near.xy + d * ray.xy;
+    let px = max(fwidth(xy), vec2f(0.00001));
+    let minor = grid(xy * 2, px * 2);
+    let major = grid(xy * 0.5, px * 0.5);
+    let axes = 1 - smoothstep(vec2f(0.1), vec2f(1.25), abs(xy) / px);
+    let fade = (1 - smoothstep(6.0, 35.0, d)) * scene.settings.x * step(0.0, d) * smoothstep(0.0, 0.02, abs(ray.z));
+    color += (minor * 0.063 + major * 0.052) * fade;
+    color = mix(color, vec3f(0.70,0.27,0.32), axes.y * fade * 0.69);
+    color = mix(color, vec3f(0.28,0.61,0.44), axes.x * fade * 0.69);
+    return vec4f(color, 1);
+}
+
+struct Surface {
+    @builtin(position) clip: vec4f,
+    @location(0) position: vec3f,
+    @location(1) normal: vec3f,
+    @location(2) ao: f32,
+    @location(3) @interpolate(flat) color: vec4f,
+    @location(4) @interpolate(flat) settings: vec3f,
+    @location(5) weight: f32,
+}
+
+@vertex
+fn mesh_vs(@location(0) position: vec3f, @location(1) normal: vec3f, @location(2) ao: f32, @location(3) part_index: u32, @location(5) weight: f32) -> Surface {
+    let part = parts[part_index];
+    let world = part.model * vec4f(position, 1);
+    let n = normalize((part.normal * vec4f(normal, 0)).xyz);
+    return Surface(scene.view_proj * world, world.xyz, n, ao, part.color, part.settings.xyz, weight);
+}
+
+fn weight_color(w: f32) -> vec3f {
+    let blue = vec3f(0.19, 0.26, 0.55);
+    let aqua = vec3f(0.08, 0.86, 0.81);
+    let yellow = vec3f(1.0, 0.94, 0.36);
+    return mix(mix(blue, aqua, saturate(2. * w)), yellow, saturate(2. * w - 1.));
+}
+
+@fragment
+fn solid_fs(input: Surface) -> @location(0) vec4f {
+    let face = normalize(cross(dpdy(input.position), dpdx(input.position)));
+    let n = select(face, normalize(input.normal), input.settings.y > 0.5);
+    let v = normalize(scene.eye.xyz - input.position);
+    let l = normalize(vec3f(-0.55,-0.60,0.86));
+    let fill = normalize(vec3f(0.85,0.35,0.45));
+    let roughness = input.settings.x;
+    let metal = input.color.a;
+    let diffuse = max(dot(n,l), 0.0);
+    let bounce = max(dot(n,fill), 0.0);
+    let rim = pow(1.0 - saturate(dot(n,v)), 3.0);
+    // MSAA can extrapolate slightly beyond a triangle at its boundary.
+    // Only the -1 sentinel should fall back to material shading.
+    if input.weight > -0.5 {
+        let light = (0.62 + 0.34 * diffuse + 0.16 * bounce) * input.ao;
+        return vec4f(weight_color(input.weight) * light + vec3f(0.13 * rim), scene.eye.w);
+    }
+    let reflected = reflect(-v,n);
+    let shine = pow(saturate(dot(reflected,l)), mix(110.,4.,sqrt(roughness)));
+    let softbox = pow(saturate(dot(reflected,fill)), 10.);
+    let sky = 0.32 + 0.12 * n.z;
+    let base = input.color.rgb;
+    let tint = mix(vec3f(1), base, metal);
+    var color = base * (sky + 0.65 * diffuse + 0.30 * bounce) * (1 - 0.36 * metal);
+    color += tint * (0.50 * shine + 0.39 * softbox) * (1 - 0.85 * roughness + metal);
+    color += vec3f(0.60,0.72,1.0) * (0.25 * rim + 0.35 * pow(bounce, 5.0));
+    color += vec3f(0.11,0.065,0.16) * max(0.0, -n.z);
+    return vec4f(color * input.ao, scene.eye.w);
+}
+
+@fragment
+fn wire_fs(input: Surface) -> @location(0) vec4f {
+    if input.settings.z < 1.5 && scene.settings.y < 0.5 { discard; }
+    if scene.eye.w < 1. && input.settings.z == 1. { return vec4f(1.,0.66,0.27,1.); }
+    return vec4f(0.10, 0.09, 0.16, 1);
+}
+
+// Mirroring reverses the winding of the selected object's outline.
+struct Outline {
+    @builtin(position) clip: vec4f,
+    @location(0) @interpolate(flat) orientation: f32,
+}
+@vertex
+fn outline_vs(@location(0) position:vec3f, @location(1) normal:vec3f, @location(3) index:u32) -> Outline {
+    let part = parts[index];
+    if part.settings.z != 1. { return Outline(vec4f(0.,0.,-1.,1.),1.); }
+    let mvp = scene.view_proj * part.model;
+    let clip = mvp * vec4f(position,1);
+    let direction = scene.view_proj * vec4f((part.normal * vec4f(normal,0)).xyz,0);
+    let outward = (direction.xy * clip.w - clip.xy * direction.w) / scene.settings.zw;
+    let offset = outward / max(length(outward), 0.00001) * scene.settings.zw * 2. * clip.w;
+    return Outline(vec4f(clip.xy + offset, clip.zw), part.settings.w);
+}
+
+@fragment
+fn outline_fs(input:Outline, @builtin(front_facing) front:bool) -> @location(0) vec4f {
+    if front == (input.orientation > 0.) { discard; }
+    return vec4f(1.,0.66,0.27,1.);
+}
+
+struct Handle {
+    @builtin(position) clip: vec4f,
+    @location(0) uv: vec2f,
+    @location(1) @interpolate(flat) selected: u32,
+}
+
+@vertex
+fn handle_vs(@builtin(vertex_index) corner:u32, @location(0) position:vec3f, @location(3) index:u32, @location(4) selected:u32) -> Handle {
+    let part = parts[index];
+    let uv = array(vec2f(-1,-1),vec2f(1,-1),vec2f(1,1),vec2f(-1,-1),vec2f(1,1),vec2f(-1,1))[corner];
+    if part.settings.z < 1.5 { return Handle(vec4f(0.,0.,-1.,1.),uv,selected); }
+    let clip = scene.view_proj * part.model * vec4f(position,1);
+    let size = select(2.6,4.0,selected != 0u);
+    let xy = clip.xy + uv * scene.settings.zw * size * clip.w;
+    return Handle(vec4f(xy, clip.z - 0.000001 * clip.w, clip.w),uv,selected);
+}
+
+@fragment
+fn handle_fs(input:Handle) -> @location(0) vec4f {
+    let distance = length(input.uv);
+    if distance > 1. { discard; }
+    let fill = select(vec3f(0.89,0.86,1.),vec3f(1.,0.62,0.15),input.selected != 0u);
+    return vec4f(select(fill,vec3f(0.07,0.06,0.11),distance>0.74),1.);
+}
+
+
+@fragment
+fn selection_fs(input: Surface) -> @location(0) vec4f {
+    let face = normalize(cross(dpdy(input.position),dpdx(input.position)));
+    let normal = select(face, normalize(input.normal), input.settings.y > 0.5);
+    let light = 0.85 + 0.15 * abs(dot(normal, normalize(scene.eye.xyz - input.position)));
+    var color = vec3f(1.,0.61,0.17);
+    if input.weight > -0.5 {
+        color = mix(weight_color(input.weight), color, 0.64);
+    }
+    return vec4f(color * light, max(0.56, scene.eye.w));
+}
+
+struct Edge {
+    @builtin(position) clip: vec4f,
+    @location(0) @interpolate(flat) weight: f32,
+}
+
+@fragment
+fn edge_fs(input: Edge) -> @location(0) vec4f {
+    return vec4f(select(vec3f(1.,0.57,0.16), weight_color(input.weight), input.weight >= 0.), 1.);
+}
+
+// Draw a screen-space strip so the selection remains visible at any zoom.
+@vertex
+fn edge_vs(@builtin(vertex_index) corner:u32, @location(0) start:vec3f, @location(1) end:vec3f, @location(3) index:u32, @location(5) weight:f32) -> Edge {
+    let mvp = scene.view_proj * parts[index].model;
+    let a = mvp * vec4f(start, 1.);
+    let b = mvp * vec4f(end, 1.);
+    let d = (b.xy * a.w - a.xy * b.w) / scene.settings.zw;
+    let normal = vec2f(-d.y,d.x) / max(length(d),0.00001);
+    let uv = array(vec2f(0,-1),vec2f(1,-1),vec2f(1,1),vec2f(0,-1),vec2f(1,1),vec2f(0,1))[corner];
+    let p = mix(a,b,uv.x);
+    let size = select(1.7, 2.8, weight < -1.);
+    return Edge(vec4f(p.xy + normal * uv.y * scene.settings.zw * size * p.w, p.z - 0.000001 * p.w, p.w),weight);
+}

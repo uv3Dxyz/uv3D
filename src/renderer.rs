@@ -1,0 +1,568 @@
+use eframe::{
+    egui,
+    egui_wgpu::{self, CallbackResources, RenderState},
+};
+use glam::{Mat4, Vec3};
+use std::sync::Arc;
+use wgpu::{
+    util::{BufferInitDescriptor, DeviceExt},
+    *,
+};
+
+use crate::{
+    geometry::{Mesh, Primitive, Vertex},
+    graph::{Element, NodeId, Scene},
+};
+
+pub const SAMPLES: u16 = 4;
+pub const DEPTH_BITS: u8 = 32;
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct Uniforms {
+    view_proj: [[f32; 4]; 4],
+    inverse: [[f32; 4]; 4],
+    eye: [f32; 4],
+    settings: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct PartUniforms {
+    model: [[f32; 4]; 4],
+    normal: [[f32; 4]; 4],
+    color: [f32; 4],
+    settings: [f32; 4],
+}
+
+struct Draw {
+    uniforms: Uniforms,
+    mesh: Arc<Mesh>,
+    parts: Vec<PartUniforms>,
+    xray: bool,
+    wire: bool,
+    outline: bool,
+    domain: Option<Element>,
+}
+
+pub struct Display<'a> {
+    pub view_proj: Mat4,
+    pub eye: Vec3,
+    pub grid: bool,
+    pub xray: bool,
+    pub wire: bool,
+    pub selected: &'a [NodeId],
+    pub edit: Option<NodeId>,
+    pub domain: Option<Element>,
+}
+
+pub fn paint(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    scene: &Scene,
+    mesh: Arc<Mesh>,
+    display: Display<'_>,
+) {
+    let Display {
+        view_proj,
+        eye,
+        grid,
+        xray,
+        wire,
+        selected,
+        edit,
+        domain,
+    } = display;
+    let uniforms = Uniforms {
+        view_proj: view_proj.to_cols_array_2d(),
+        inverse: view_proj.inverse().to_cols_array_2d(),
+        eye: eye.extend(if xray { 0.42 } else { 1. }).to_array(),
+        settings: [
+            grid as u8 as f32,
+            wire as u8 as f32,
+            2. / rect.width(),
+            2. / rect.height(),
+        ],
+    };
+    let mut outline = false;
+    let parts = scene
+        .parts
+        .iter()
+        .map(|part| {
+            let mat = part.material;
+            let [r, g, b] = mat.color.map(|c| c as f32 / 255.);
+            let smooth = mat.smooth && !matches!(part.shape, Primitive::Cube { .. });
+            let mode = if edit == Some(part.owner) {
+                2.
+            } else if selected.contains(&part.owner) {
+                outline = true;
+                1.
+            } else {
+                0.
+            };
+            PartUniforms {
+                model: part.model.to_cols_array_2d(),
+                normal: part.model.inverse().transpose().to_cols_array_2d(),
+                color: [r, g, b, mat.metallic],
+                settings: [
+                    mat.roughness,
+                    smooth as u8 as f32,
+                    mode,
+                    part.model.determinant().signum(),
+                ],
+            }
+        })
+        .collect();
+    painter.add(egui_wgpu::Callback::new_paint_callback(
+        rect,
+        Draw {
+            uniforms,
+            mesh,
+            parts,
+            xray,
+            wire: wire || edit.is_some(),
+            outline,
+            domain,
+        },
+    ));
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct Segment {
+    start: [f32; 3],
+    end: [f32; 3],
+    part: u32,
+    weight: f32,
+}
+
+struct MeshBuffers {
+    mesh: Arc<Mesh>,
+    domain: Option<Element>,
+    vertices: Buffer,
+    triangles: Buffer,
+    edges: Buffer,
+    highlight: Option<Buffer>,
+    face_dots: Option<Buffer>,
+    triangle_indices: u32,
+    edge_indices: u32,
+}
+
+impl MeshBuffers {
+    fn new(device: &Device, mesh: &Arc<Mesh>, domain: Option<Element>) -> Self {
+        let upload = |name, usage, contents: &[u8]| {
+            // An isolated vertex or edge has no triangles. Keep empty
+            // bindings valid while their draw counts stay at zero.
+            let contents = if contents.is_empty() {
+                &[0; 4]
+            } else {
+                contents
+            };
+            device.create_buffer_init(&BufferInitDescriptor {
+                label: Some(name),
+                usage,
+                contents,
+            })
+        };
+        Self {
+            mesh: mesh.clone(),
+            domain,
+            triangle_indices: mesh.indices.len() as u32,
+            edge_indices: mesh.edges.len() as u32,
+            vertices: upload(
+                "Vertices",
+                BufferUsages::VERTEX,
+                bytemuck::cast_slice(&mesh.vertices),
+            ),
+            triangles: upload(
+                "Triangles",
+                BufferUsages::INDEX,
+                bytemuck::cast_slice(&mesh.indices),
+            ),
+            face_dots: (domain == Some(Element::Face)).then(|| {
+                // Both lists are in mesh order. The attribute preview may
+                // have split vertices, so use its final triangle indices.
+                let mut selected = mesh.highlights.as_chunks::<6>().0.iter().peekable();
+                let dots = mesh
+                    .indices
+                    .as_chunks::<6>()
+                    .0
+                    .iter()
+                    .map(|quad| {
+                        let mut dot = mesh.vertices[quad[0] as usize];
+                        let center = [0, 1, 2, 5]
+                            .map(|i| Vec3::from(mesh.vertices[quad[i] as usize].position))
+                            .into_iter()
+                            .sum::<Vec3>()
+                            * 0.25;
+                        dot.position = center.to_array();
+                        dot.selected = selected.next_if(|h| *h == quad).is_some() as u32;
+                        dot
+                    })
+                    .collect::<Vec<_>>();
+                upload(
+                    "Face centers",
+                    BufferUsages::VERTEX,
+                    bytemuck::cast_slice(&dots),
+                )
+            }),
+            highlight: (!mesh.highlights.is_empty()).then(|| {
+                if domain == Some(Element::Edge) {
+                    let segments = mesh
+                        .highlights
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &[a, b])| {
+                            let start = mesh.vertices[a as usize];
+                            Segment {
+                                start: start.position,
+                                end: mesh.vertices[b as usize].position,
+                                part: start.part,
+                                weight: mesh.edge_weights.get(i).copied().unwrap_or(-1.),
+                            }
+                        })
+                        .collect::<Vec<_>>();
+                    return upload(
+                        "Selected edge endpoints",
+                        BufferUsages::VERTEX,
+                        bytemuck::cast_slice(&segments),
+                    );
+                }
+                upload(
+                    "Selected elements",
+                    BufferUsages::INDEX,
+                    bytemuck::cast_slice(&mesh.highlights),
+                )
+            }),
+            edges: upload(
+                "Edges",
+                BufferUsages::INDEX,
+                bytemuck::cast_slice(&mesh.edges),
+            ),
+        }
+    }
+}
+
+struct OverlayPipelines {
+    wire: RenderPipeline,
+    handles: RenderPipeline,
+    selected_faces: RenderPipeline,
+    selected_edges: RenderPipeline,
+}
+
+struct Renderer {
+    background: RenderPipeline,
+    depth: RenderPipeline,
+    solid: RenderPipeline,
+    outline: RenderPipeline,
+    visible: OverlayPipelines,
+    hidden: OverlayPipelines,
+    uniforms: Buffer,
+    parts: Buffer,
+    group: BindGroup,
+    mesh: Option<MeshBuffers>,
+}
+
+fn part_bindings(
+    device: &Device,
+    layout: &BindGroupLayout,
+    uniforms: &Buffer,
+    count: usize,
+) -> (Buffer, BindGroup) {
+    let parts = device.create_buffer(&BufferDescriptor {
+        label: Some("Mesh transforms and materials"),
+        size: (count * size_of::<PartUniforms>()) as u64,
+        usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let group = device.create_bind_group(&BindGroupDescriptor {
+        label: Some("Viewport bindings"),
+        layout,
+        entries: &[
+            BindGroupEntry {
+                binding: 0,
+                resource: uniforms.as_entire_binding(),
+            },
+            BindGroupEntry {
+                binding: 1,
+                resource: parts.as_entire_binding(),
+            },
+        ],
+    });
+    (parts, group)
+}
+
+pub fn install(state: &RenderState) {
+    let device = &state.device;
+    let shader = device.create_shader_module(include_wgsl!("viewport.wgsl"));
+    let uniforms = device.create_buffer(&BufferDescriptor {
+        label: Some("Viewport uniforms"),
+        size: size_of::<Uniforms>() as u64,
+        usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let bindings = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+        label: Some("Viewport bindings"),
+        entries: &[
+            BindGroupLayoutEntry {
+                binding: 0,
+                visibility: ShaderStages::VERTEX_FRAGMENT,
+                ty: BindingType::Buffer {
+                    ty: BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            BindGroupLayoutEntry {
+                binding: 1,
+                visibility: ShaderStages::VERTEX,
+                ty: BindingType::Buffer {
+                    ty: BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+        ],
+    });
+    let (parts, group) = part_bindings(device, &bindings, &uniforms, 1);
+    let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+        label: Some("Viewport layout"),
+        bind_group_layouts: &[Some(&bindings)],
+        immediate_size: 0,
+    });
+    #[derive(PartialEq)]
+    enum Pass {
+        Background,
+        Depth,
+        Solid,
+        Wire,
+        Outline,
+        Handles,
+        SelectedFaces,
+        SelectedEdges,
+    }
+
+    let pipeline = |vertex, fragment, pass: Pass, hidden: bool| {
+        let background = pass == Pass::Background;
+        let solid = matches!(pass, Pass::Solid | Pass::Depth);
+        let mut target: ColorTargetState = state.target_format.into();
+        if pass == Pass::Depth {
+            target.write_mask = ColorWrites::empty();
+        } else if hidden {
+            target.blend = Some(BlendState {
+                color: BlendComponent {
+                    src_factor: BlendFactor::Constant,
+                    dst_factor: BlendFactor::OneMinusConstant,
+                    operation: BlendOperation::Add,
+                },
+                alpha: BlendComponent::OVER,
+            });
+        } else if matches!(pass, Pass::Solid | Pass::SelectedFaces) {
+            target.blend = Some(BlendState::ALPHA_BLENDING);
+        }
+        let vertex_layout = [Some(if pass == Pass::SelectedEdges {
+            VertexBufferLayout {
+                array_stride: size_of::<Segment>() as u64,
+                step_mode: VertexStepMode::Instance,
+                attributes: &vertex_attr_array![0=>Float32x3,1=>Float32x3,3=>Uint32,5=>Float32],
+            }
+        } else {
+            VertexBufferLayout {
+                array_stride: size_of::<Vertex>() as u64,
+                step_mode: if pass == Pass::Handles {
+                    VertexStepMode::Instance
+                } else {
+                    VertexStepMode::Vertex
+                },
+                attributes: &vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32, 3 => Uint32, 4 => Uint32, 5 => Float32],
+            }
+        })];
+
+        device.create_render_pipeline(&RenderPipelineDescriptor {
+            label: Some(fragment),
+            layout: Some(&layout),
+            vertex: VertexState {
+                module: &shader,
+                entry_point: Some(vertex),
+                buffers: if background { &[] } else { &vertex_layout },
+                compilation_options: Default::default(),
+            },
+            fragment: Some(FragmentState {
+                module: &shader,
+                entry_point: Some(fragment),
+                targets: &[Some(target)],
+                compilation_options: Default::default(),
+            }),
+            primitive: PrimitiveState {
+                topology: if pass == Pass::Wire {
+                    PrimitiveTopology::LineList
+                } else {
+                    PrimitiveTopology::TriangleList
+                },
+                ..Default::default()
+            },
+            depth_stencil: Some(DepthStencilState {
+                format: TextureFormat::Depth32Float,
+                depth_write_enabled: Some(solid),
+                depth_compare: Some(if hidden {
+                    CompareFunction::Greater
+                } else {
+                    CompareFunction::LessEqual
+                }),
+                stencil: Default::default(),
+                // Offset filled triangles slightly so their edges remain visible.
+                bias: if solid {
+                    DepthBiasState {
+                        constant: 2,
+                        slope_scale: 1.,
+                        clamp: 0.,
+                    }
+                } else {
+                    Default::default()
+                },
+            }),
+            multisample: MultisampleState {
+                count: SAMPLES as u32,
+                ..Default::default()
+            },
+            multiview_mask: None,
+            cache: None,
+        })
+    };
+    let overlays = |hidden| OverlayPipelines {
+        wire: pipeline("mesh_vs", "wire_fs", Pass::Wire, hidden),
+        handles: pipeline("handle_vs", "handle_fs", Pass::Handles, hidden),
+        selected_faces: pipeline("mesh_vs", "selection_fs", Pass::SelectedFaces, hidden),
+        selected_edges: pipeline("edge_vs", "edge_fs", Pass::SelectedEdges, hidden),
+    };
+    let renderer = Renderer {
+        background: pipeline("screen_vs", "background_fs", Pass::Background, false),
+        depth: pipeline("mesh_vs", "solid_fs", Pass::Depth, false),
+        solid: pipeline("mesh_vs", "solid_fs", Pass::Solid, false),
+        outline: pipeline("outline_vs", "outline_fs", Pass::Outline, false),
+        visible: overlays(false),
+        hidden: overlays(true),
+        uniforms,
+        parts,
+        group,
+        mesh: None,
+    };
+    state.renderer.write().callback_resources.insert(renderer);
+}
+
+impl egui_wgpu::CallbackTrait for Draw {
+    fn prepare(
+        &self,
+        device: &Device,
+        queue: &Queue,
+        _: &egui_wgpu::ScreenDescriptor,
+        _: &mut CommandEncoder,
+        resources: &mut CallbackResources,
+    ) -> Vec<CommandBuffer> {
+        let renderer = resources.get_mut::<Renderer>().unwrap();
+        queue.write_buffer(&renderer.uniforms, 0, bytemuck::bytes_of(&self.uniforms));
+        if !self.parts.is_empty() && !self.mesh.vertices.is_empty() {
+            let bytes = bytemuck::cast_slice(&self.parts);
+            if renderer.parts.size() < bytes.len() as u64 {
+                (renderer.parts, renderer.group) = part_bindings(
+                    device,
+                    &renderer.solid.get_bind_group_layout(0),
+                    &renderer.uniforms,
+                    self.parts.len(),
+                );
+            }
+            queue.write_buffer(&renderer.parts, 0, bytes);
+            if renderer
+                .mesh
+                .as_ref()
+                .is_none_or(|m| !Arc::ptr_eq(&m.mesh, &self.mesh) || m.domain != self.domain)
+            {
+                renderer.mesh = Some(MeshBuffers::new(device, &self.mesh, self.domain));
+            }
+        }
+        Vec::new()
+    }
+
+    fn paint(
+        &self,
+        _: egui::epaint::PaintCallbackInfo,
+        pass: &mut RenderPass<'static>,
+        resources: &CallbackResources,
+    ) {
+        let renderer = resources.get::<Renderer>().unwrap();
+        pass.set_pipeline(&renderer.background);
+        pass.set_bind_group(0, &renderer.group, &[]);
+        pass.draw(0..3, 0..1);
+        if self.parts.is_empty() || self.mesh.vertices.is_empty() {
+            return;
+        }
+        let mesh = renderer.mesh.as_ref().unwrap();
+        pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+        pass.set_index_buffer(mesh.triangles.slice(..), IndexFormat::Uint32);
+        if self.xray {
+            // Resolve the nearest surface before blending it over the grid.
+            // This keeps opacity independent of triangle submission order.
+            pass.set_pipeline(&renderer.depth);
+            pass.draw_indexed(0..mesh.triangle_indices, 0, 0..1);
+            pass.set_blend_constant(Color {
+                r: 0.44,
+                g: 0.44,
+                b: 0.44,
+                a: 1.,
+            });
+        }
+        pass.set_pipeline(&renderer.solid);
+        pass.draw_indexed(0..mesh.triangle_indices, 0, 0..1);
+        if self.outline {
+            pass.set_pipeline(&renderer.outline);
+            pass.draw_indexed(0..mesh.triangle_indices, 0, 0..1);
+        }
+        // Dim occluded geometry against the same depth buffer as the
+        // regular overlays. Draw dots last so a face never hides its target.
+        let layers = [
+            self.xray.then_some(&renderer.hidden),
+            Some(&renderer.visible),
+        ];
+        for layer in layers.into_iter().flatten() {
+            pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+            if self.domain == Some(Element::Face)
+                && let Some(indices) = &mesh.highlight
+            {
+                pass.set_pipeline(&layer.selected_faces);
+                pass.set_index_buffer(indices.slice(..), IndexFormat::Uint32);
+                pass.draw_indexed(0..self.mesh.highlights.len() as u32, 0, 0..1);
+            }
+            if self.wire {
+                pass.set_pipeline(&layer.wire);
+                pass.set_index_buffer(mesh.edges.slice(..), IndexFormat::Uint32);
+                pass.draw_indexed(0..mesh.edge_indices, 0, 0..1);
+            }
+            if self.domain == Some(Element::Edge)
+                && let Some(indices) = &mesh.highlight
+            {
+                pass.set_pipeline(&layer.selected_edges);
+                pass.set_vertex_buffer(0, indices.slice(..));
+                pass.draw(0..6, 0..self.mesh.highlights.len() as u32 / 2);
+            }
+        }
+        let handles = match self.domain {
+            Some(Element::Vertex) => Some((&mesh.vertices, self.mesh.vertices.len() as u32)),
+            Some(Element::Face) if self.xray => mesh
+                .face_dots
+                .as_ref()
+                .map(|dots| (dots, mesh.triangle_indices / 6)),
+            _ => None,
+        };
+        if let Some((vertices, count)) = handles {
+            pass.set_vertex_buffer(0, vertices.slice(..));
+            for layer in layers.into_iter().flatten() {
+                pass.set_pipeline(&layer.handles);
+                pass.draw(0..6, 0..count);
+            }
+        }
+    }
+}

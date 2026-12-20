@@ -1,0 +1,637 @@
+mod controls;
+mod elements;
+pub(crate) use elements::{MeshCache, Values, ranges};
+mod gizmo;
+mod objects;
+mod operation;
+mod paint;
+mod pick;
+mod selection;
+mod snap;
+mod topology;
+mod visibility;
+use eframe::egui::*;
+use glam::{Mat4, Vec3};
+pub use objects::{Mode, Objects, SavedTools};
+use pick::View;
+use std::f32::consts::FRAC_PI_2;
+
+use crate::{
+    graph::{Element, Graph, Kind, NodeId, Scene},
+    renderer,
+    ui::*,
+};
+
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Viewport {
+    yaw: f32,
+    pitch: f32,
+    distance: f32,
+    target: Vec3,
+    ortho: bool,
+    grid: bool,
+    wire: bool,
+}
+
+impl Default for Viewport {
+    fn default() -> Self {
+        Self {
+            yaw: 0.22,
+            pitch: 0.255,
+            distance: 9.4,
+            target: Vec3::Z * 0.30,
+            ortho: false,
+            grid: true,
+            wire: false,
+        }
+    }
+}
+
+impl Viewport {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if !self.target.is_finite()
+            || !self.pitch.is_finite()
+            || !self.yaw.is_finite()
+            || !(0.1..=150.).contains(&self.distance)
+        {
+            return Err("Invalid viewport camera.");
+        }
+        Ok(())
+    }
+
+    const FOV: f32 = 0.63;
+
+    fn axes(&self) -> (Vec3, Vec3, Vec3) {
+        let (sy, cy) = self.yaw.sin_cos();
+        let (sp, cp) = self.pitch.sin_cos();
+        let back = Vec3::new(sy * cp, -cy * cp, sp);
+        let right = Vec3::new(cy, sy, 0.);
+        (right, back.cross(right), back)
+    }
+
+    fn frame(&mut self, scene: &Scene, aspect: f32) {
+        let Some((center, radius)) = scene.bounds() else {
+            return;
+        };
+        self.target = center;
+        self.distance =
+            (radius * 1.1 / ((Self::FOV * 0.5).sin() * aspect.min(1.))).clamp(0.1, 150.);
+    }
+
+    fn view(&self, body: Rect) -> View {
+        let aspect = body.aspect_ratio();
+        let (right, up, back) = self.axes();
+        let eye = self.target + back * self.distance;
+        let view = Mat4::look_at_rh(eye, self.target, up);
+        let proj = if self.ortho {
+            let h = self.distance * (Self::FOV * 0.5).tan();
+            Mat4::orthographic_rh(-h * aspect, h * aspect, -h, h, 0.01, 500.)
+        } else {
+            Mat4::perspective_rh(Self::FOV, aspect, 0.01, 500.)
+        };
+        View {
+            rect: body,
+            vp: proj * view,
+            right,
+            up,
+            scale: 2. / (body.height() * proj.y_axis.y),
+        }
+    }
+
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        rect: Rect,
+        graph: &mut Graph,
+        selected: &mut Vec<NodeId>,
+        objects: &mut Objects,
+    ) {
+        let compact = rect.width() < 580.;
+        let head = header(
+            ui,
+            rect,
+            Icon::Cube,
+            if compact { "" } else { "3D Viewport" },
+        );
+        let body = Rect::from_min_max(head.left_bottom(), rect.max);
+        let aspect = body.aspect_ratio();
+        let p = ui.painter();
+        let y = head.center().y;
+        let start = if compact { 42. } else { 151. };
+        divider(p, head.left() + start, y);
+        let projection = hit(
+            ui,
+            Rect::from_center_size(head.left_center() + vec2(start + 67., 0.), vec2(118., 28.)),
+            "projection",
+        );
+        let color = highlight(p, &projection, false);
+        label(
+            p,
+            projection.rect.left_center() + vec2(8., 0.),
+            if self.ortho {
+                "Orthographic"
+            } else {
+                "Perspective"
+            },
+            14.,
+            color,
+        );
+        Icon::Down.draw(
+            p,
+            projection.rect.right_center() - vec2(13., 0.),
+            14.,
+            color,
+        );
+        Popup::menu(&projection).show(|ui| {
+            ui.selectable_value(&mut self.ortho, false, "Perspective");
+            ui.selectable_value(&mut self.ortho, true, "Orthographic");
+        });
+
+        let active = selected.last().copied().filter(|&id| {
+            if objects.selecting_objects() {
+                return false;
+            }
+            graph
+                .get(id)
+                .is_some_and(|node| node.mesh() || node.kind.attribute_data().is_some())
+        });
+        let is_attribute = active.is_some_and(|id| graph.attribute(id).is_some());
+        let editable =
+            active.is_some_and(|id| !is_attribute || graph.get(id).unwrap().inputs[0].is_some());
+        let mode = active.map_or(Mode::Object, |id| objects.mode(id));
+        let editing = mode != Mode::Object;
+        let button = hit(
+            ui,
+            Rect::from_center_size(head.left_center() + vec2(start + 197., 0.), vec2(122., 28.)),
+            "object mode",
+        )
+        .on_hover_text(if is_attribute && !editable {
+            "Connect a mesh to the green input."
+        } else if active.is_some() {
+            "Switch mode  (Tab)"
+        } else {
+            "Select an object to edit it"
+        });
+        let color = highlight(p, &button, editing);
+        label(
+            p,
+            button.rect.left_center() + vec2(9., 0.),
+            mode.name(),
+            14.,
+            color,
+        );
+        Icon::Down.draw(p, button.rect.right_center() - vec2(14., 0.), 14., color);
+        let mut next = mode;
+        Popup::menu(&button).show(|ui| {
+            ui.selectable_value(&mut next, Mode::Object, Mode::Object.name());
+            ui.add_enabled_ui(editable, |ui| {
+                ui.selectable_value(&mut next, Mode::Edit, Mode::Edit.name());
+                if is_attribute {
+                    ui.selectable_value(&mut next, Mode::Paint, Mode::Paint.name());
+                }
+            });
+        });
+        let shortcuts = ui.is_enabled()
+            && ui.rect_contains_pointer(rect)
+            && !Popup::is_any_open(ui.ctx())
+            && !ui.ctx().text_edit_focused();
+        let snap_toggle = (objects.busy() || shortcuts)
+            && objects.adjustment.is_none()
+            && ui.input_mut(|i| {
+                pressed_once(i, Key::Tab, Modifiers::SHIFT)
+                    && i.consume_key(Modifiers::SHIFT, Key::Tab)
+            });
+        if snap_toggle {
+            objects.snapping.enabled = !objects.snapping.enabled;
+            ui.ctx().request_repaint();
+        }
+        let mode_toggle = shortcuts
+            && ui.rect_contains_pointer(body)
+            && ui.input_mut(|i| {
+                !i.pointer.any_down()
+                    && !i.modifiers.any()
+                    && i.consume_key(Modifiers::NONE, Key::Tab)
+            });
+        if snap_toggle || mode_toggle {
+            ui.memory_mut(|m| {
+                m.move_focus(FocusDirection::None);
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
+                }
+            });
+            if mode_toggle && editable {
+                next = if editing { Mode::Object } else { Mode::Edit };
+            }
+        }
+        if next != mode
+            && let Some(id) = active
+        {
+            objects.set_mode(graph, id, next);
+            ui.ctx().request_repaint();
+        }
+        let edit = active.filter(|&id| editable && objects.editing(id));
+        let attribute = edit.filter(|_| is_attribute);
+        let painting = attribute.is_some() && next == Mode::Paint;
+        let pivot_edit =
+            edit.is_some_and(|id| matches!(graph.get(id).unwrap().kind, Kind::Transform(_)));
+        let mut scene = graph.viewport_scene(edit, &[]);
+        let pos = |dx| head.right_center() - vec2(dx, 0.);
+        if tool(
+            ui,
+            pos(141.),
+            Icon::Grid,
+            "Toggle grid  (Shift+G)",
+            self.grid,
+        )
+        .clicked()
+        {
+            self.grid = !self.grid;
+        }
+        if !painting {
+            let button = tool(
+                ui,
+                pos(110.),
+                Icon::Xray,
+                "X-Ray · Select through meshes  (Alt+Z)",
+                objects.selection.xray,
+            );
+            let toggle = shortcuts
+                && !objects.busy()
+                && ui.input(|i| !i.pointer.any_down() && pressed_once(i, Key::Z, Modifiers::ALT));
+            if button.clicked() || toggle {
+                objects.selection.xray = !objects.selection.xray;
+                ui.ctx().request_repaint();
+            }
+        }
+        let xray = objects.selection.xray && !painting;
+        if tool(ui, pos(79.), Icon::Solid, "Solid shading", !self.wire).clicked() {
+            self.wire = false;
+        }
+        if tool(ui, pos(48.), Icon::Cube, "Wire overlay  (W)", self.wire).clicked() {
+            self.wire = true;
+        }
+        let fit_hint = if painting {
+            "Frame visible meshes"
+        } else {
+            "Frame visible meshes  (F)"
+        };
+        let fit = tool(ui, pos(17.), Icon::Fit, fit_hint, false);
+        let response = ui.interact(body, Id::unique("orbit"), Sense::click_and_drag());
+        if fit.clicked()
+            || (edit.is_none() && objects.selection.uses_gizmo() && response.double_clicked())
+        {
+            self.frame(&scene, aspect);
+        }
+        if response.hovered() && ui.is_enabled() {
+            let shortcuts = !ui.ctx().egui_wants_keyboard_input();
+            ui.input(|i| {
+                self.distance =
+                    (self.distance * (-i.smooth_scroll_delta().y * 0.0025).exp()).clamp(0.1, 150.);
+                if shortcuts && i.modifiers.shift_only() && i.key_pressed(Key::G) {
+                    self.grid = !self.grid;
+                }
+                if !i.modifiers.any() && shortcuts {
+                    if !painting && i.key_pressed(Key::F) {
+                        self.frame(&scene, aspect);
+                    }
+                    if i.key_pressed(Key::W) {
+                        self.wire = !self.wire;
+                    }
+                }
+            });
+        }
+        let delta = response.drag_delta();
+        let interacting =
+            objects.interact(&response, &self.view(body), &mut scene, graph, selected);
+        if !interacting && response.dragged_by(PointerButton::Middle) {
+            if ui.input(|i| i.modifiers.shift) {
+                let (right, up, _) = self.axes();
+                self.target += (up * delta.y - right * delta.x)
+                    * (2. * self.distance * (Self::FOV * 0.5).tan() / body.height());
+            } else {
+                self.yaw -= delta.x * 0.008;
+                self.pitch = (self.pitch + delta.y * 0.008).clamp(-FRAC_PI_2, FRAC_PI_2);
+            }
+        }
+
+        let p = p.with_clip_rect(body);
+        let eye = self.target + self.axes().2 * if self.ortho { 10000. } else { self.distance };
+        let overlays = objects.overlays.enabled;
+        // Sparse meshes need visible vertex targets even in Paint Mode.
+        let show_points = painting
+            && edit.is_some_and(|id| objects.domain(id) == Element::Vertex)
+            && (self.wire || scene.counts().0 <= 128);
+        let visible_edit = edit.filter(|_| overlays && (!painting || show_points));
+        let mesh = objects.display_mesh(
+            &scene,
+            edit.filter(|_| !painting),
+            attribute.and_then(|id| graph.attribute(id)),
+        );
+        let hidden_count = objects.hidden_count();
+        let edge_count = mesh.edges.len() / 2;
+        let triangle_count = mesh.indices.len() / 3;
+        renderer::paint(
+            &p,
+            body,
+            &scene,
+            mesh,
+            renderer::Display {
+                view_proj: self.view(body).vp,
+                eye,
+                grid: overlays && self.grid,
+                xray,
+                wire: overlays
+                    && (self.wire
+                        || (xray && edit.is_none())
+                        || attribute.is_some_and(|id| objects.domain(id) == Element::Edge)),
+                selected: if overlays && !painting { selected } else { &[] },
+                edit: visible_edit,
+                domain: visible_edit
+                    .or(attribute.filter(|&id| objects.domain(id) == Element::Edge))
+                    .map(|id| objects.domain(id)),
+            },
+        );
+        let view = self.view(body);
+        objects.overlay(&p, &view, &scene, selected, graph);
+        let menus_in_header = head.width() >= 930.;
+        let menus = if menus_in_header {
+            head.left_center() + vec2(420., 0.)
+        } else {
+            let at = body.left_top() + vec2(12., 52.);
+            p.rect_filled(
+                Rect::from_min_size(at - vec2(4., 18.), vec2(360., 36.)),
+                7,
+                BAR,
+            );
+            at
+        };
+        if let Some(id) = attribute {
+            let a = graph.attribute(id).unwrap();
+            let brush = objects.brushes.get_mut(&id).unwrap();
+            brush.menu(ui, menus, a.data_type, painting);
+            if overlays && objects.overlays.general {
+                let height = if body.width() < 610. && objects.overlays.statistics {
+                    44.
+                } else {
+                    18.
+                };
+                paint::legend(&p, body.right_bottom() - vec2(16., height), a.data_type);
+            }
+            if let Some(control) = &objects.adjustment {
+                control.show(&p, *brush);
+            } else if painting {
+                let brush = *brush;
+                if brush.symmetry.contains(&true)
+                    && (paint::over_canvas(&response) || objects.busy())
+                    && let Some(pos) = ui.ctx().pointer_interact_pos()
+                    && let Some(hit) = objects.paint_picker(&scene, &view).surface(pos)
+                {
+                    brush.mirror_cursors(&p, &scene, &view, hit);
+                }
+                brush.cursor(&p, &response, a.data_type, objects.busy());
+            }
+        } else {
+            objects.settings.menus(ui, menus);
+            objects
+                .snapping
+                .menu(ui, menus + vec2(261., 0.), objects.busy());
+        }
+        objects.overlays.menu(ui, menus + vec2(316., 0.));
+        let extra_row = !menus_in_header && edit.is_some();
+        let tools = body.left_top() + vec2(30., if extra_row { 128. } else { 94. });
+        if attribute.is_none()
+            && objects
+                .gizmo
+                .toolbar(ui, tools, objects.selection.uses_gizmo(), pivot_edit)
+        {
+            objects.selection.active = selection::SelectTool::Box;
+        }
+        if !painting {
+            let offset = if attribute.is_some() {
+                0.
+            } else if pivot_edit {
+                78.
+            } else {
+                110.
+            };
+            objects
+                .selection
+                .toolbar(ui, tools + vec2(0., offset), edit.is_some());
+            if !objects.busy() || objects.selecting() {
+                objects.selection.cursor(&p, &response, objects.selecting());
+            }
+        }
+        if overlays
+            && objects.overlays.general
+            && let Some(node) = selected
+                .last()
+                .and_then(|&id| graph.get(id))
+                .filter(|n| n.mesh() || attribute.is_some())
+        {
+            let at = body.left_top() + vec2(16., 21.);
+            let mut name = if let Some(id) = attribute {
+                let a = graph.attribute(id).unwrap();
+                let count = if painting {
+                    format!("{} assigned", a.count())
+                } else {
+                    format!("{} selected", objects.count())
+                };
+                format!("{}   •   {}   •   {count}", node.name, a.domain.name())
+            } else if edit == Some(node.id) {
+                let info = if node.visible {
+                    ""
+                } else {
+                    "   •   Local preview"
+                };
+                if pivot_edit && objects.count() == 0 {
+                    format!("{}   •   Edit Pivot{info}", node.name)
+                } else {
+                    let mode = if pivot_edit {
+                        "Edit Pivot"
+                    } else {
+                        objects.domain(node.id).name()
+                    };
+                    format!(
+                        "{}   •   {mode}   •   {} selected{info}",
+                        node.name,
+                        objects.count()
+                    )
+                }
+            } else {
+                node.name.clone()
+            };
+            if edit.is_some() && !painting && hidden_count > 0 {
+                name.push_str(&format!("   •   {hidden_count} hidden  (Alt+H)"));
+            } else if edit.is_some() && !painting && triangle_count < scene.counts().1 as usize {
+                name.push_str("   •   Hidden geometry  (Alt+H)");
+            }
+            if xray {
+                name.push_str("   •   X-Ray");
+            }
+            label(
+                &p,
+                at,
+                name,
+                13.5,
+                if edit.is_some() { MINT } else { LABEL },
+            );
+        }
+        let mut row = body.left_top() + vec2(12., if extra_row { 86. } else { 52. });
+        if painting && let Some(id) = attribute {
+            let brush = objects.brushes.get_mut(&id).unwrap();
+            p.rect_filled(
+                Rect::from_min_size(row - vec2(4., 17.), vec2(318., 34.)),
+                6,
+                BAR,
+            );
+            label(&p, row + vec2(5., 0.), "Symmetry", 13., LABEL);
+            brush.symmetry_buttons(
+                ui,
+                Rect::from_min_size(row + vec2(74., -13.), vec2(94., 26.)),
+            );
+            let field = Rect::from_min_size(row + vec2(176., -13.), vec2(134., 26.));
+            brush
+                .falloff
+                .button(ui, field, graph.attribute(id).unwrap().data_type);
+            row += if body.width() > 660. {
+                vec2(325., 0.)
+            } else {
+                vec2(0., 36.)
+            };
+        }
+        if let Some(id) = edit
+            && graph.attribute(id).is_none_or(|a| a.parts.is_empty())
+        {
+            let p = ui.painter();
+            let at = if head.width() >= 1164. {
+                head.left_center() + vec2(786., 0.)
+            } else {
+                row
+            };
+            for (i, domain) in [Element::Vertex, Element::Edge, Element::Face]
+                .into_iter()
+                .enumerate()
+            {
+                let left = at + vec2(i as f32 * 72., 0.);
+                let area = Rect::from_center_size(left + vec2(35., 0.), vec2(70., 26.));
+                let mode = hit(ui, area, ("element", i)).on_hover_text(format!(
+                    "{} select  ({})",
+                    domain.name(),
+                    i + 1
+                ));
+                let active = objects.domain(id) == domain;
+                p.rect_filled(
+                    area,
+                    4,
+                    if active {
+                        ACTIVE
+                    } else if mode.hovered() {
+                        HOVER
+                    } else {
+                        PANEL
+                    },
+                );
+                label(
+                    p,
+                    left + vec2(8., 0.),
+                    i + 1,
+                    12.,
+                    if active { PURPLE } else { MUTED },
+                );
+                label(
+                    p,
+                    left + vec2(23., 0.),
+                    domain.name(),
+                    13.,
+                    if active { TEXT } else { LABEL },
+                );
+                if mode.clicked() {
+                    objects.switch(graph, &scene, id, domain);
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
+        self.orientation(ui, &p, body.right_top() + vec2(-60., 60.));
+
+        objects.overlays.performance(&p, body);
+        if overlays && objects.overlays.statistics && !scene.parts.is_empty() {
+            let (v, t) = (
+                scene.counts().0 as usize - objects.hidden_vertices(),
+                triangle_count,
+            );
+            let mut at = body.left_bottom() + vec2(16., -18.);
+            let compact_stats = body.width() < 700.;
+            let gap = if compact_stats { 7. } else { 10. };
+            let stats = [
+                (if compact_stats { "Verts" } else { "Vertices" }, v),
+                ("Edges", edge_count),
+                ("Faces", t / 2),
+                (if compact_stats { "Tris" } else { "Triangles" }, t),
+            ];
+            for (i, (name, count)) in stats.into_iter().enumerate() {
+                if i > 0 {
+                    divider(&p, at.x + gap, at.y);
+                    at.x += gap * 2.;
+                }
+                at.x = label(&p, at, format!("{name}  {count}"), 13., LABEL).right();
+            }
+        } else if scene.parts.is_empty() {
+            p.text(
+                body.center(),
+                Align2::CENTER_CENTER,
+                "No visible mesh",
+                FontId::proportional(16.),
+                LABEL,
+            );
+        }
+    }
+
+    fn orientation(&mut self, ui: &Ui, p: &Painter, center: Pos2) {
+        let (right, up, back) = self.axes();
+        let mut axes = [
+            (
+                Vec3::X,
+                "X",
+                Color32::from_rgb(240, 103, 122),
+                FRAC_PI_2,
+                0.,
+            ),
+            (
+                Vec3::Y,
+                "Y",
+                Color32::from_rgb(125, 215, 132),
+                std::f32::consts::PI,
+                0.,
+            ),
+            (Vec3::Z, "Z", BLUE, 0., FRAC_PI_2),
+        ];
+        axes.sort_by(|a, b| back.dot(a.0).total_cmp(&back.dot(b.0)));
+        for (axis, name, color, yaw, pitch) in axes {
+            let offset = vec2(right.dot(axis), -up.dot(axis)) * 35.;
+            let to = center + offset;
+            p.line_segment(
+                [center - offset, center],
+                Stroke::new(1.5, color.gamma_multiply(0.48)),
+            );
+            p.circle_filled(center - offset, 3.8, color.gamma_multiply(0.65));
+            p.line_segment([center, to], Stroke::new(2., color));
+            let response = hit(
+                ui,
+                Rect::from_center_size(to, Vec2::splat(21.)),
+                ("gizmo", name),
+            );
+            p.circle_filled(to, 10., if response.hovered() { TEXT } else { color });
+            p.text(
+                to,
+                Align2::CENTER_CENTER,
+                name,
+                FontId::proportional(13.),
+                BAR,
+            );
+            if response.clicked() {
+                self.yaw = yaw;
+                self.pitch = pitch;
+            }
+        }
+    }
+}

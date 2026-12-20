@@ -1,0 +1,860 @@
+use super::{
+    controls::Overlays,
+    elements::{Edit, MeshCache},
+    gizmo::Gizmo,
+    operation::{Frame as TransformFrame, NodeTransform, Operation, Pivot, Settings, Target, Tool},
+    paint::{Adjustment, Brush, Stroke as PaintStroke},
+    pick::{Picker, View},
+    selection::{EditCommand, Gesture, SelectTool, SelectionTools},
+    snap::Snapping,
+    topology::{Step, Strip},
+};
+use crate::{
+    geometry::Mesh,
+    graph::{Attribute, Element, Graph, Kind, NodeId, Scene, Transform},
+    ui::SelectionCommand,
+};
+use eframe::egui::*;
+use glam::Vec3;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mode {
+    Object,
+    Edit,
+    Paint,
+}
+
+impl Mode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Object => "Object Mode",
+            Self::Edit => "Edit Mode",
+            Self::Paint => "Paint Mode",
+        }
+    }
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub struct Objects {
+    #[serde(default)]
+    pub selection: SelectionTools,
+    pub gizmo: Gizmo,
+    pub settings: Settings,
+    pub snapping: Snapping,
+    pub overlays: Overlays,
+    editing: BTreeMap<NodeId, Edit>,
+    pub brushes: BTreeMap<NodeId, Brush>,
+    #[serde(skip)]
+    projection: Option<(Arc<Picker>, Vec<glam::Mat4>)>,
+    #[serde(skip)]
+    stroke: Option<PaintStroke>,
+    #[serde(skip)]
+    pub(super) adjustment: Option<Adjustment>,
+    #[serde(skip)]
+    operation: Option<Operation>,
+    #[serde(skip)]
+    marquee: Option<Gesture>,
+    #[serde(skip)]
+    cache: MeshCache,
+}
+
+// Compare persistent settings without cloning render buffers, picks, or
+// temporary selections on each frame. Entering Paint creates a default brush.
+pub struct SavedTools {
+    selection: SelectionTools,
+    settings: Settings,
+    snapping: Snapping,
+    overlays: [bool; 4],
+    brushes: BTreeMap<NodeId, Brush>,
+}
+
+impl Default for SavedTools {
+    fn default() -> Self {
+        Self::capture(&Objects::default())
+    }
+}
+
+impl SavedTools {
+    pub fn capture(tools: &Objects) -> Self {
+        Self {
+            selection: tools.selection,
+            settings: tools.settings,
+            snapping: tools.snapping,
+            overlays: tools.overlays.flags(),
+            brushes: tools.brushes.clone(),
+        }
+    }
+
+    pub fn matches(&self, tools: &Objects) -> bool {
+        self.selection == tools.selection
+            && self.settings == tools.settings
+            && self.snapping == tools.snapping
+            && self.overlays == tools.overlays.flags()
+            && tools
+                .brushes
+                .iter()
+                .all(|(id, b)| self.brushes.get(id).copied().unwrap_or_default() == *b)
+            && self
+                .brushes
+                .iter()
+                .all(|(id, b)| tools.brushes.get(id).copied().unwrap_or_default() == *b)
+    }
+}
+
+impl Objects {
+    pub fn end_interaction(&mut self) {
+        self.stroke = None;
+        self.operation = None;
+        self.adjustment = None;
+        self.marquee = None;
+    }
+
+    pub fn validate(&self, graph: &Graph) -> Result<(), &'static str> {
+        if !(4.0..=300.).contains(&self.selection.radius) {
+            return Err("Invalid selection radius.");
+        }
+        for (&id, edit) in &self.editing {
+            if edit.painting && graph.attribute(id).is_none() {
+                return Err("Paint mode requires an attribute.");
+            }
+            edit.validate()?;
+        }
+        if [
+            self.snapping.distance,
+            self.snapping.angle,
+            self.snapping.scale,
+        ]
+        .into_iter()
+        .any(|step| !step.is_finite() || step <= 0.)
+            || !self.settings.cursor.is_finite()
+        {
+            return Err("Invalid viewport settings.");
+        }
+        if self.brushes.values().any(|b| {
+            !(0.0..=1.).contains(&b.weight)
+                || !(0.0..=1.).contains(&b.strength)
+                || !(2.0..=300.).contains(&b.radius)
+                || !b.falloff.valid()
+        }) {
+            return Err("Invalid paint settings.");
+        }
+        Ok(())
+    }
+
+    pub fn retain(&mut self, graph: &Graph) {
+        self.brushes.retain(|id, _| graph.attribute(*id).is_some());
+        if self.brushes.is_empty() {
+            self.projection = None;
+        }
+        self.editing.retain(|id, edit| {
+            let Some(node) = graph.get(*id) else {
+                return false;
+            };
+            if let Some(a) = node.kind.attribute_data() {
+                if a.domain != edit.domain {
+                    edit.domain = a.domain;
+                    edit.clear();
+                }
+                return node.inputs[0].is_some();
+            }
+            node.mesh()
+        });
+    }
+
+    pub fn editing(&self, id: NodeId) -> bool {
+        self.editing.contains_key(&id)
+    }
+    pub fn selecting(&self) -> bool {
+        self.marquee.is_some()
+    }
+    pub fn selecting_objects(&self) -> bool {
+        self.marquee.as_ref().is_some_and(Gesture::objects)
+    }
+    pub fn busy(&self) -> bool {
+        self.operation.is_some()
+            || self.stroke.is_some()
+            || self.adjustment.is_some()
+            || self.selecting()
+    }
+    pub fn hint(&self) -> Option<String> {
+        if self.adjustment.is_some() {
+            return Some("Move mouse  Adjust     •     Left click or Enter  Confirm     •     Right click or Esc  Cancel".to_owned());
+        }
+        self.operation.as_ref().map(Operation::hint)
+    }
+
+    pub fn preview_transform(&self, id: NodeId) -> Option<Transform> {
+        let op = self.operation.as_ref()?;
+        let target = op
+            .frame
+            .targets
+            .iter()
+            .find(|t| t.id == id && t.node.is_some())?;
+        Some(op.for_target(target))
+    }
+    pub fn domain(&self, id: NodeId) -> Element {
+        self.editing.get(&id).map_or(Element::Vertex, |s| s.domain)
+    }
+
+    pub fn inherit_edit(&mut self, parent: NodeId, output: NodeId) {
+        if let Some(edit) = self.editing.get(&parent).cloned() {
+            self.editing.insert(output, edit);
+        }
+    }
+
+    pub fn toggle(&mut self, id: NodeId) {
+        if self.editing.remove(&id).is_none() {
+            self.editing.insert(id, Edit::default());
+        }
+        self.marquee = None;
+    }
+
+    pub fn mode(&self, id: NodeId) -> Mode {
+        match self.editing.get(&id) {
+            None => Mode::Object,
+            Some(edit) if edit.painting => Mode::Paint,
+            Some(_) => Mode::Edit,
+        }
+    }
+
+    pub fn set_mode(&mut self, graph: &Graph, id: NodeId, mode: Mode) {
+        if mode == Mode::Object {
+            self.editing.remove(&id);
+        } else {
+            let edit = self.editing.entry(id).or_default();
+            if let Some(attribute) = graph.attribute(id) {
+                edit.domain = attribute.domain;
+                edit.painting = mode == Mode::Paint;
+                self.brushes.entry(id).or_default();
+            }
+        }
+        self.marquee = None;
+    }
+
+    pub fn assign(&mut self, graph: &mut Graph, scene: &Scene, id: NodeId, value: f32) {
+        let Some(attribute) = graph.attribute_mut(id) else {
+            return;
+        };
+        let mesh = self.mesh(scene, Some(id));
+        if let Some(edit) = self.editing.get(&id) {
+            attribute.write(scene, &mesh, id, edit.values(value));
+        }
+    }
+
+    pub fn count(&self) -> usize {
+        self.cache.count
+    }
+
+    pub fn hidden_count(&self) -> usize {
+        self.cache.hidden_count
+    }
+
+    pub fn hidden_vertices(&self) -> usize {
+        self.cache.hidden_vertices
+    }
+
+    pub fn can_capture(&self, scene: &Scene, id: NodeId) -> bool {
+        self.editing.get(&id).is_some_and(|edit| {
+            scene
+                .parts
+                .iter()
+                .any(|p| edit.selected.get(&p.key).is_some_and(|set| !set.is_empty()))
+        })
+    }
+
+    pub fn capture(&mut self, scene: &Scene, id: NodeId, individual: bool) -> Attribute {
+        let mesh = self.mesh(scene, Some(id));
+        let Some(edit) = self.editing.get(&id) else {
+            return Attribute::default();
+        };
+        let mut attribute = edit.attribute(scene, &mesh, id);
+        if individual && let Some(pivot) = self.cache.selection_center(scene) {
+            attribute.group_islands(scene, &mesh, id, pivot);
+        }
+        attribute
+    }
+
+    pub fn show_selection(&mut self, id: NodeId, attribute: &Attribute) {
+        let edit = self.editing.entry(id).or_default();
+        if !attribute.parts.is_empty() {
+            edit.domain = attribute.domain;
+            edit.hidden.clear();
+            edit.history.clear();
+            edit.selected = attribute
+                .parts
+                .iter()
+                .map(|(key, part)| (key.clone(), part.elements.iter().copied().collect()))
+                .collect();
+        }
+        self.marquee = None;
+    }
+
+    pub fn mesh(&mut self, scene: &Scene, edit: Option<NodeId>) -> Arc<Mesh> {
+        self.cache.update(
+            scene,
+            edit.and_then(|id| self.editing.get(&id).map(|state| (id, state))),
+        )
+    }
+
+    pub fn display_mesh(
+        &mut self,
+        scene: &Scene,
+        edit: Option<NodeId>,
+        attribute: Option<&Attribute>,
+    ) -> Arc<Mesh> {
+        let mesh = self.mesh(scene, edit);
+        let display = match attribute {
+            Some(a) => self.cache.preview(scene, mesh, a, self.overlays.enabled),
+            None => mesh,
+        };
+        self.cache.visible(display)
+    }
+
+    // Hover previews and strokes use the same uncolored mesh projection.
+    // Changing the painted values alone doesn't invalidate the depth tiles.
+    pub(super) fn paint_picker(&mut self, scene: &Scene, view: &View) -> Arc<Picker> {
+        let mesh = self.mesh(scene, None);
+        if let Some((picker, models)) = &self.projection
+            && picker.matches(view)
+            && std::ptr::eq(picker.mesh(), mesh.as_ref())
+            && scene.parts.iter().map(|p| &p.model).eq(models)
+        {
+            return picker.clone();
+        }
+        let picker = Arc::new(Picker::new(view, scene, mesh));
+        self.projection = Some((
+            picker.clone(),
+            scene.parts.iter().map(|p| p.model).collect(),
+        ));
+        picker
+    }
+
+    pub fn switch(&mut self, graph: &mut Graph, scene: &Scene, id: NodeId, to: Element) {
+        if let Some(attribute) = graph.attribute_mut(id) {
+            if !attribute.parts.is_empty() || attribute.domain == to {
+                return;
+            }
+            attribute.domain = to;
+        }
+        let mesh = self.mesh(scene, Some(id));
+        if let Some(state) = self.editing.get_mut(&id) {
+            state.switch(to, scene, &mesh, id);
+        }
+    }
+
+    fn update_operation(
+        &mut self,
+        ctx: &Context,
+        view: &View,
+        scene: &mut Scene,
+        graph: &mut Graph,
+        selected: &mut Vec<NodeId>,
+    ) {
+        let op = self.operation.as_mut().unwrap();
+        ctx.input(|i| op.input(&i.events));
+        let cancel = ctx.input(|i| {
+            i.key_pressed(Key::Escape) || i.pointer.button_pressed(PointerButton::Secondary)
+        });
+        let confirm = ctx.input(|i| {
+            if op.drag {
+                i.pointer.button_released(PointerButton::Primary)
+            } else {
+                i.pointer.primary_clicked() || i.key_pressed(Key::Enter)
+            }
+        });
+        if cancel
+            || (confirm && op.drag && !op.valid())
+            || ctx.input(|i| {
+                i.events
+                    .iter()
+                    .any(|e| matches!(e, Event::WindowFocused(false)))
+            })
+        {
+            self.operation = None;
+            ctx.request_repaint();
+            return;
+        }
+        let snap = self.snapping.effective(ctx.input(|i| i.modifiers.ctrl));
+        op.preview(view, ctx.pointer_interact_pos(), scene, graph, snap);
+        if confirm && op.valid() {
+            let op = self.operation.take().unwrap();
+            let mut outputs = Vec::new();
+            for target in &op.frame.targets {
+                let id = target.id;
+                let transform = op.for_target(target);
+                if target.node.is_some() {
+                    graph.get_mut(id).unwrap().kind = Kind::Transform(transform);
+                    outputs.push(id);
+                    continue;
+                }
+                let output = graph.add_transform(id, transform, op.mask.clone());
+                if op.mask.is_some() {
+                    self.inherit_edit(id, output);
+                }
+                outputs.push(output);
+            }
+            *selected = outputs;
+            ctx.request_repaint();
+        }
+    }
+
+    fn frame(
+        &self,
+        graph: &Graph,
+        scene: &Scene,
+        selected: &[NodeId],
+        drag_elements: bool,
+    ) -> Option<TransformFrame> {
+        let id = *selected.last()?;
+        let edit = self.editing.get(&id);
+        let mut targets = Vec::new();
+        for &owner in selected {
+            if edit.is_some() && owner != id {
+                continue;
+            }
+            if !drag_elements
+                && let Some(node) = graph.get(owner)
+                && let Kind::Transform(t) = node.kind
+            {
+                let input = graph.input_orientation(node);
+                let basis = t.orientation.basis(input);
+                let rotation = if edit.is_some() {
+                    basis * t.pivot_rotation()
+                } else {
+                    t.world_rotation(basis) * input * t.pivot_rotation()
+                };
+                targets.push(Target {
+                    id: owner,
+                    origin: Vec3::from(t.pivot) + basis * Vec3::from(t.translation),
+                    rotation: rotation.normalize(),
+                    node: Some(NodeTransform { initial: t, basis }),
+                });
+                continue;
+            }
+            let mut parts = scene.parts.iter().filter(|p| p.owner == owner);
+            let Some(first) = parts.next() else { continue };
+            let mut sum = first.model.w_axis.truncate();
+            let mut count = 1;
+            for part in parts {
+                sum += part.model.w_axis.truncate();
+                count += 1;
+            }
+            targets.push(Target {
+                id: owner,
+                origin: sum / count as f32,
+                rotation: first.orientation,
+                node: None,
+            });
+        }
+        let active = targets.last()?;
+        let local = active.rotation;
+        let pivot_edit = edit.is_some() && active.node.is_some();
+        let pivot = if pivot_edit {
+            active.origin
+        } else if let Some(state) = edit {
+            if self.cache.count == 0 {
+                return None;
+            }
+            match self.settings.pivot {
+                Pivot::Active => self.cache.active_center(scene, id, state)?,
+                Pivot::Cursor => self.settings.cursor,
+                _ => self.cache.selection_center(scene)?,
+            }
+        } else {
+            match self.settings.pivot {
+                Pivot::Cursor => self.settings.cursor,
+                Pivot::Active => active.origin,
+                _ => targets.iter().map(|t| t.origin).sum::<Vec3>() / targets.len() as f32,
+            }
+        };
+        Some(TransformFrame {
+            targets,
+            pivot,
+            local,
+            pivot_edit,
+        })
+    }
+
+    pub fn overlay(
+        &mut self,
+        p: &Painter,
+        view: &View,
+        scene: &Scene,
+        selected: &[NodeId],
+        graph: &Graph,
+    ) {
+        if let Some(m) = &self.marquee {
+            m.draw(p);
+        }
+        if selected
+            .last()
+            .is_some_and(|&id| self.editing(id) && graph.attribute(id).is_some())
+        {
+            return;
+        }
+        if self.overlays.enabled {
+            self.settings.draw_cursor(p, view);
+        }
+        let frame = if !self.busy() {
+            self.frame(graph, scene, selected, false)
+        } else {
+            None
+        };
+        self.gizmo.show(
+            p,
+            view,
+            frame.as_ref(),
+            self.settings.orientation,
+            self.selection.uses_gizmo(),
+            self.operation.as_ref(),
+        );
+    }
+
+    // True when the current interaction owns the pointer instead of the camera.
+    pub fn interact(
+        &mut self,
+        response: &Response,
+        view: &View,
+        scene: &mut Scene,
+        graph: &mut Graph,
+        selected: &mut Vec<NodeId>,
+    ) -> bool {
+        let ctx = &response.ctx;
+        if let Some(gesture) = &mut self.marquee {
+            if gesture.update(ctx, view.rect, scene, selected, &mut self.editing) {
+                self.marquee = None;
+            }
+            return true;
+        }
+        if self.operation.is_some() {
+            self.update_operation(ctx, view, scene, graph, selected);
+            return true;
+        }
+        let edit = selected.last().copied().filter(|&id| self.editing(id));
+        let attribute = edit.filter(|&id| graph.attribute(id).is_some());
+        if let Some(id) = attribute.filter(|&id| self.mode(id) == Mode::Paint) {
+            if let Some(adjustment) = &self.adjustment {
+                if adjustment.update(ctx, self.brushes.get_mut(&id).unwrap()) {
+                    self.adjustment = None;
+                }
+                return true;
+            }
+            let brush = self.brushes[&id];
+            if self.stroke.is_none()
+                && let Some(control) = Adjustment::begin(response, brush)
+            {
+                self.adjustment = Some(control);
+                return true;
+            }
+            if self.stroke.is_none()
+                && response.enabled()
+                && super::paint::over_canvas(response)
+                && (response.is_pointer_button_down_on() || response.clicked())
+                && ctx.input(|i| i.pointer.primary_pressed())
+            {
+                let picker = self.paint_picker(scene, view);
+                self.stroke = Some(PaintStroke::new(
+                    graph.attribute(id).unwrap(),
+                    brush,
+                    scene,
+                    picker,
+                ));
+            }
+            if let Some(stroke) = &mut self.stroke {
+                if stroke.update(ctx, scene, graph.attribute_mut(id).unwrap(), id) {
+                    self.stroke = None;
+                }
+                return true;
+            }
+        }
+        let shift = ctx.input(|i| i.modifiers.shift);
+        let ctrl = ctx.input(|i| i.modifiers.command || i.modifiers.ctrl);
+        let start = response.drag_started_by(PointerButton::Primary);
+        let press = ctx.input(|i| i.pointer.press_origin());
+        let pointer = ctx.pointer_interact_pos();
+        if attribute.is_none()
+            && shift
+            && response.secondary_clicked()
+            && let Some(pos) = pointer
+        {
+            let mesh = self.mesh(scene, edit);
+            self.settings.cursor = Picker::new(view, scene, mesh).cursor(pos, self.settings.cursor);
+            ctx.request_repaint();
+            return true;
+        }
+        let can_select = response.enabled()
+            && response.hovered()
+            && !ctx.egui_wants_keyboard_input()
+            && !Popup::is_any_open(ctx)
+            && ctx.input(|i| !i.pointer.any_down());
+        let painting = attribute.is_some_and(|id| self.mode(id) == Mode::Paint);
+        if can_select
+            && !painting
+            && let Some(id) = edit
+            && let Some(command) = EditCommand::shortcut(ctx)
+        {
+            let mesh = self.mesh(scene, edit);
+            let state = self.editing.get_mut(&id).unwrap();
+            match command {
+                EditCommand::LinkedUnderCursor => {
+                    let picker = Picker::new(view, scene, mesh).with_xray(self.selection.xray);
+                    if let Some(pos) = pointer
+                        && let Some(hit) = picker.linked_seed(scene, pos, id, state.domain)
+                    {
+                        state.select_linked(scene, picker.mesh(), id, Some(hit));
+                    }
+                }
+                EditCommand::LinkedToSelection => state.select_linked(scene, &mesh, id, None),
+                EditCommand::HideSelected => state.hide(scene, &mesh, id, false),
+                EditCommand::HideUnselected => state.hide(scene, &mesh, id, true),
+                EditCommand::Reveal => state.reveal(scene, id),
+                EditCommand::Lasso => self.selection.active = SelectTool::Lasso,
+            }
+            ctx.request_repaint();
+            return true;
+        }
+        if can_select
+            && !painting
+            && let Some(id) = edit
+            && let Some(step) = Step::shortcut(ctx)
+        {
+            let mesh = self.mesh(scene, edit);
+            self.editing
+                .get_mut(&id)
+                .unwrap()
+                .step_selection(scene, &mesh, id, step);
+            ctx.request_repaint();
+            return true;
+        }
+        if can_select
+            && !painting
+            && let Some(command) = SelectionCommand::shortcut(ctx)
+        {
+            if let Some(id) = edit {
+                let state = self.editing.get_mut(&id).unwrap();
+                match command {
+                    SelectionCommand::Invert => state.invert(scene, id),
+                    SelectionCommand::Deselect => state.clear(),
+                }
+            } else {
+                command.apply_to_nodes(selected, scene.parts.iter().map(|p| p.owner));
+            }
+            ctx.request_repaint();
+            return true;
+        }
+        let shortcuts = can_select && ctx.input(|i| !i.modifiers.any());
+        if shortcuts && !painting {
+            self.selection.shortcuts(ctx, edit.is_some());
+        }
+        let tool = if shortcuts && attribute.is_none() {
+            [
+                (Key::G, Tool::Move),
+                (Key::R, Tool::Rotate),
+                (Key::S, Tool::Scale),
+            ]
+            .into_iter()
+            .find(|(k, _)| ctx.input(|i| i.key_pressed(*k)))
+            .map(|(_, tool)| tool)
+        } else {
+            None
+        };
+        // A number received in the same frame as G/R/S belongs to that transform.
+        if shortcuts
+            && tool.is_none()
+            && let Some(id) = edit
+        {
+            for (key, to) in [
+                (Key::Num1, Element::Vertex),
+                (Key::Num2, Element::Edge),
+                (Key::Num3, Element::Face),
+            ] {
+                if ctx.input(|i| i.key_pressed(key)) {
+                    self.switch(graph, scene, id, to);
+                    ctx.request_repaint();
+                }
+            }
+            if self.mode(id) == Mode::Paint {
+                let brush = self.brushes.get_mut(&id).unwrap();
+                brush.shortcuts(ctx);
+            } else if ctx.input(|i| i.key_pressed(Key::A)) {
+                self.editing.get_mut(&id).unwrap().select_all(scene, id);
+            } else if let Some(a) = graph.attribute(id)
+                && ctx.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Delete))
+            {
+                let value = if ctx.input(|i| i.key_pressed(Key::Delete)) {
+                    0.
+                } else {
+                    self.brushes[&id].value(a.data_type)
+                };
+                self.assign(graph, scene, id, value);
+                ctx.request_repaint();
+            }
+        }
+        if painting {
+            return false;
+        }
+        // Alt always targets an edge, whatever the current selection domain.
+        let alt = ctx.input(|i| i.modifiers.alt);
+        if let Some(id) = edit
+            && (alt || (ctrl && response.clicked()))
+        {
+            if response.clicked()
+                && let Some(pos) = pointer
+            {
+                let picker =
+                    Picker::new(view, scene, self.mesh(scene, edit)).with_xray(self.selection.xray);
+                let state = self.editing.get_mut(&id).unwrap();
+                let domain = if alt { Element::Edge } else { state.domain };
+                if let Some(hit) = picker.element(scene, pos, id, domain) {
+                    if alt {
+                        let kind = if ctrl { Strip::Ring } else { Strip::Loop };
+                        state.select_strip(scene, picker.mesh(), id, hit, kind, shift);
+                    } else {
+                        state.select_path(scene, picker.mesh(), id, hit);
+                    }
+                    ctx.request_repaint();
+                }
+                return true;
+            }
+            return false;
+        }
+        let active = self.selection.active;
+        let handle = press
+            .filter(|_| {
+                start && !shift && !ctrl && attribute.is_none() && self.selection.uses_gizmo()
+            })
+            .and_then(|pos| self.gizmo.pick(pos));
+        let mut drag = handle.is_some();
+        // Delay a Ctrl stroke until it moves, so Ctrl+click can pick a path.
+        let circle_press = active == SelectTool::Circle
+            && !(edit.is_some() && ctrl)
+            && super::paint::over_canvas(response)
+            && response.is_pointer_button_down_on()
+            && ctx.input(|i| i.pointer.primary_pressed());
+        if handle.is_none()
+            && (response.clicked() || start || circle_press)
+            && let Some(pos) = if start || circle_press {
+                press
+            } else {
+                response.interact_pointer_pos()
+            }
+        {
+            let mesh = self.mesh(scene, edit);
+            let picker = Picker::new(view, scene, mesh).with_xray(self.selection.xray);
+            let tweak = active == SelectTool::Tweak;
+            let mut region = active == SelectTool::Circle || (start && !tweak);
+            if active != SelectTool::Circle && (!start || self.selection.uses_gizmo()) {
+                if let Some(id) = edit {
+                    let state = self.editing.get_mut(&id).unwrap();
+                    let hit = picker.element(scene, pos, id, state.domain);
+                    let already = hit.as_ref().is_some_and(|(key, index)| {
+                        state
+                            .selected
+                            .get(key)
+                            .is_some_and(|set| set.contains(index))
+                    });
+                    // A direct drag on an existing selection keeps the group intact.
+                    if start
+                        && attribute.is_none()
+                        && !shift
+                        && !ctrl
+                        && hit.is_some()
+                        && (tweak || already)
+                    {
+                        if !already && let Some(hit) = hit {
+                            state.click(hit, false);
+                        }
+                        drag = true;
+                        region = false;
+                    } else if !region && !ctrl {
+                        if let Some(hit) = hit {
+                            state.click(hit, shift);
+                        } else if !start
+                            && let Some(other) = picker.object(pos)
+                            && other != id
+                        {
+                            *selected = vec![other];
+                        } else if !start && !shift {
+                            state.clear();
+                        }
+                    }
+                } else if (!start || tweak || ctrl)
+                    && let Some(owner) = picker.object(pos)
+                {
+                    if start && !shift && (tweak || ctrl) && !self.editing(owner) {
+                        if !selected.contains(&owner) {
+                            *selected = vec![owner];
+                        }
+                        drag = true;
+                        region = false;
+                    } else if !region {
+                        if shift || ctrl {
+                            if selected.contains(&owner) {
+                                selected.retain(|&id| id != owner);
+                            } else if !ctrl {
+                                selected.push(owner);
+                            }
+                        } else {
+                            *selected = vec![owner];
+                        }
+                    }
+                } else if !start && !shift && !ctrl {
+                    selected.clear();
+                }
+            }
+            if region {
+                self.marquee = Some(Gesture::begin(
+                    self.selection,
+                    picker,
+                    pos,
+                    ctx.input(|i| i.modifiers),
+                    selected,
+                    edit.map(|id| (id, &self.editing[&id])),
+                ));
+            }
+            ctx.request_repaint();
+        }
+        if let Some(gesture) = &mut self.marquee {
+            if gesture.update(ctx, view.rect, scene, selected, &mut self.editing) {
+                self.marquee = None;
+            }
+            return true;
+        }
+        if let Some(tool) = handle
+            .map(|(mode, _)| mode)
+            .or(tool)
+            .or(drag.then_some(Tool::Move))
+            && let Some(pos) = if drag { press } else { pointer }
+        {
+            let mesh = self.mesh(scene, edit);
+            // Directly dragging elements still moves the selection. Only
+            // shortcuts and gizmo handles operate on a Transform's pivot.
+            let drag_elements = edit.is_some() && drag && handle.is_none();
+            let Some(frame) = self.frame(graph, scene, selected, drag_elements) else {
+                return false;
+            };
+            if frame.pivot_edit && tool == Tool::Scale {
+                return false;
+            }
+            let mask = edit.filter(|_| !frame.pivot_edit).map(|id| {
+                let state = &self.editing[&id];
+                let mut attribute = state.attribute(scene, &mesh, id);
+                if self.settings.pivot == Pivot::Individual {
+                    attribute.group_islands(scene, &mesh, id, frame.pivot);
+                }
+                attribute
+            });
+            let mut op = Operation::new(frame, mask, mesh, self.settings, tool, pos, drag);
+            if let Some((_, constraint)) = handle {
+                op.constraint = constraint;
+            }
+            self.operation = Some(op);
+            self.update_operation(ctx, view, scene, graph, selected);
+            ctx.request_repaint();
+            return true;
+        }
+        false
+    }
+}
