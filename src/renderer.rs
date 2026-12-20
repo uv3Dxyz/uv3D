@@ -149,8 +149,25 @@ struct MeshBuffers {
 }
 
 impl MeshBuffers {
-    fn new(device: &Device, mesh: &Arc<Mesh>, domain: Option<Element>) -> Self {
-        let upload = |name, usage, contents: &[u8]| {
+    fn new(
+        device: &Device,
+        queue: &Queue,
+        mesh: &Arc<Mesh>,
+        domain: Option<Element>,
+        need_dots: bool,
+        previous: Option<&Self>,
+    ) -> Self {
+        let upload = |name, usage: BufferUsages, contents: &[u8], old: Option<&Buffer>| {
+            // Animated weights, edits and deformations update buffers in place.
+            if let Some(buffer) = old
+                && buffer.size() >= contents.len() as u64
+                && buffer.usage().contains(usage)
+            {
+                if !contents.is_empty() {
+                    queue.write_buffer(buffer, 0, contents);
+                }
+                return buffer.clone();
+            }
             // An isolated vertex or edge has no triangles. Keep empty
             // bindings valid while their draw counts stay at zero.
             let contents = if contents.is_empty() {
@@ -160,26 +177,48 @@ impl MeshBuffers {
             };
             device.create_buffer_init(&BufferInitDescriptor {
                 label: Some(name),
-                usage,
+                usage: usage | BufferUsages::COPY_DST,
                 contents,
             })
+        };
+        // Topology usually stays unchanged during a stroke or drag. Avoid
+        // sending either index buffer again unless its contents changed.
+        let indices = |name, data: &[u32], old: Option<(&Buffer, &[u32])>| {
+            if let Some((buffer, prior)) = old
+                && (std::ptr::eq(prior, data) || prior == data)
+            {
+                return buffer.clone();
+            }
+            upload(
+                name,
+                BufferUsages::INDEX,
+                bytemuck::cast_slice(data),
+                old.map(|(b, _)| b),
+            )
         };
         Self {
             mesh: mesh.clone(),
             domain,
             triangle_indices: mesh.indices.len() as u32,
             edge_indices: mesh.edges.len() as u32,
-            vertices: upload(
-                "Vertices",
-                BufferUsages::VERTEX,
-                bytemuck::cast_slice(&mesh.vertices),
-            ),
-            triangles: upload(
+            vertices: if let Some(last) = previous
+                && Arc::ptr_eq(mesh, &last.mesh)
+            {
+                last.vertices.clone()
+            } else {
+                upload(
+                    "Vertices",
+                    BufferUsages::VERTEX,
+                    bytemuck::cast_slice(&mesh.vertices),
+                    previous.map(|m| &m.vertices),
+                )
+            },
+            triangles: indices(
                 "Triangles",
-                BufferUsages::INDEX,
-                bytemuck::cast_slice(&mesh.indices),
+                &mesh.indices,
+                previous.map(|m| (&m.triangles, m.mesh.indices.as_slice())),
             ),
-            face_dots: (domain == Some(Element::Face)).then(|| {
+            face_dots: need_dots.then(|| {
                 // Both lists are in mesh order. The attribute preview may
                 // have split vertices, so use its final triangle indices.
                 let mut selected = mesh.highlights.as_chunks::<6>().0.iter().peekable();
@@ -190,11 +229,7 @@ impl MeshBuffers {
                     .iter()
                     .map(|quad| {
                         let mut dot = mesh.vertices[quad[0] as usize];
-                        let center = [0, 1, 2, 5]
-                            .map(|i| Vec3::from(mesh.vertices[quad[i] as usize].position))
-                            .into_iter()
-                            .sum::<Vec3>()
-                            * 0.25;
+                        let center = mesh.center([0, 1, 2, 5].map(|i| quad[i] as usize));
                         dot.position = center.to_array();
                         dot.selected = selected.next_if(|h| *h == quad).is_some() as u32;
                         dot
@@ -204,9 +239,11 @@ impl MeshBuffers {
                     "Face centers",
                     BufferUsages::VERTEX,
                     bytemuck::cast_slice(&dots),
+                    previous.and_then(|m| m.face_dots.as_ref()),
                 )
             }),
-            highlight: (!mesh.highlights.is_empty()).then(|| {
+            highlight: (domain.is_some() && !mesh.highlights.is_empty()).then(|| {
+                let old = previous.and_then(|m| m.highlight.as_ref());
                 if domain == Some(Element::Edge) {
                     let segments = mesh
                         .highlights
@@ -228,18 +265,20 @@ impl MeshBuffers {
                         "Selected edge endpoints",
                         BufferUsages::VERTEX,
                         bytemuck::cast_slice(&segments),
+                        old,
                     );
                 }
                 upload(
                     "Selected elements",
                     BufferUsages::INDEX,
                     bytemuck::cast_slice(&mesh.highlights),
+                    old,
                 )
             }),
-            edges: upload(
+            edges: indices(
                 "Edges",
-                BufferUsages::INDEX,
-                bytemuck::cast_slice(&mesh.edges),
+                &mesh.edges,
+                previous.map(|m| (&m.edges, m.mesh.edges.as_slice())),
             ),
         }
     }
@@ -476,13 +515,23 @@ impl egui_wgpu::CallbackTrait for Draw {
                 );
             }
             queue.write_buffer(&renderer.parts, 0, bytes);
-            if renderer
-                .mesh
-                .as_ref()
-                .is_none_or(|m| !Arc::ptr_eq(&m.mesh, &self.mesh) || m.domain != self.domain)
-            {
-                renderer.mesh = Some(MeshBuffers::new(device, &self.mesh, self.domain));
+            let need_dots = self.xray && self.domain == Some(Element::Face);
+            if renderer.mesh.as_ref().is_none_or(|m| {
+                !Arc::ptr_eq(&m.mesh, &self.mesh)
+                    || m.domain != self.domain
+                    || (need_dots && m.face_dots.is_none())
+            }) {
+                renderer.mesh = Some(MeshBuffers::new(
+                    device,
+                    queue,
+                    &self.mesh,
+                    self.domain,
+                    need_dots,
+                    renderer.mesh.as_ref(),
+                ));
             }
+        } else {
+            renderer.mesh = None;
         }
         Vec::new()
     }

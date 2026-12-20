@@ -31,7 +31,7 @@ fn unique_names_survive_group_duplicates_and_reuse_available_suffixes() {
     let last = g.add_transform(t, Transform::default(), Some(Attribute::default()));
     assert_eq!(g.get(last).unwrap().name, "Transform.002");
     let attr = g.get(last).unwrap().inputs[1].unwrap();
-    assert_eq!(g.get(attr).unwrap().name, "Attribute.001");
+    assert_eq!(g.get(attr).unwrap().name, "Vertex Attribute.001");
 }
 
 #[test]
@@ -89,9 +89,9 @@ fn project_preserves_joined_mesh_loaded_values_and_workspace_without_external_fi
         .into(),
     );
     let attr = g.add(Kind::Attribute(mask), Some(join));
-    let save = g.add(Kind::SaveAttribute(None), Some(attr));
+    let save = g.add(Kind::save(Element::Face), Some(attr));
     g.save_attribute(save, &weights).unwrap();
-    let load = g.add(Kind::LoadAttribute(None), Some(join));
+    let load = g.add(Kind::load(Element::Face), Some(join));
     g.load_attribute(load, &weights).unwrap();
     let editable = g.attribute_preview(load);
     g.attribute_mut(load).unwrap().write(
@@ -485,4 +485,53 @@ fn saved_settings_are_guarded_and_new_keeps_recent_files() {
     assert!(h.studio.dirty());
     h.key(Key::S, Modifiers::CTRL);
     assert!(!h.studio.dirty());
+}
+
+#[test]
+fn typed_filters_and_files_round_trip_and_old_files_inherit_their_domain() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("filtered.uv");
+    let weights = dir.path().join("edge.json");
+    let mut h = transforms::cube();
+    let id = h.add("Edge Attribute");
+    h.click(h.label("Paint Mode"));
+    h.click(pos2(433., 426.));
+    let g = &mut h.studio.graph;
+    g.rename(id, "Attribute");
+    let filter = g.add(Kind::SmoothAttribute(Default::default()), Some(id));
+    let save = g.add(Kind::save(Element::Edge), Some(filter));
+    let wrong = g.add(Kind::save(Element::Face), Some(filter));
+    assert_eq!(g.get(wrong).unwrap().inputs, [None]);
+    assert!(!g.connect(filter, wrong, 0));
+    assert_eq!(g.save_attribute(save, &weights).unwrap(), 5);
+    let load = g.add(Kind::load(Element::Edge), g.attribute_mesh(id));
+    let other = g.add(Kind::load(Element::Vertex), g.attribute_mesh(id));
+    assert!(g.load_attribute(other, &weights).is_err());
+    assert!(g.attribute(other).is_none());
+    assert_eq!(g.load_attribute(load, &weights).unwrap(), 5);
+    assert_eq!(
+        g.attribute(load).unwrap(),
+        g.evaluated_attribute(filter).unwrap().as_ref()
+    );
+    let original = g.clone();
+    h.studio.save_project(&file).unwrap();
+    h.studio.load_project(&file).unwrap();
+    assert_eq!(h.studio.graph, original);
+
+    let mut legacy: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    for node in legacy["studio"]["graph"]["nodes"].as_array_mut().unwrap() {
+        for kind in ["LoadAttribute", "SaveAttribute"] {
+            if let Some(value) = node["kind"].get_mut(kind) {
+                *value = value["file"].take();
+            }
+        }
+    }
+    fs::write(&file, legacy.to_string()).unwrap();
+    h.studio.load_project(&file).unwrap();
+    let g = &h.studio.graph;
+    assert_eq!(g.get(id).unwrap().name, "Attribute");
+    assert_eq!(g.attribute_domain(load), Some(Element::Edge));
+    assert_eq!(g.attribute_domain(other), Some(Element::Vertex));
+    assert_eq!(g.get(save).unwrap().kind, original.get(save).unwrap().kind);
+    assert_eq!(g.attribute(load), original.attribute(load));
 }

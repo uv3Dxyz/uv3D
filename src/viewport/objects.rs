@@ -44,7 +44,9 @@ pub struct Objects {
     pub settings: Settings,
     pub snapping: Snapping,
     pub overlays: Overlays,
-    editing: BTreeMap<NodeId, Edit>,
+    // MeshCache holds a weak reference. Arc::make_mut invalidates the
+    // display on edits without copying an otherwise unshared selection.
+    editing: BTreeMap<NodeId, Arc<Edit>>,
     pub brushes: BTreeMap<NodeId, Brush>,
     #[serde(skip)]
     projection: Option<(Arc<Picker>, Vec<glam::Mat4>)>,
@@ -154,6 +156,7 @@ impl Objects {
             };
             if let Some(a) = node.kind.attribute_data() {
                 if a.domain != edit.domain {
+                    let edit = Arc::make_mut(edit);
                     edit.domain = a.domain;
                     edit.clear();
                 }
@@ -206,7 +209,7 @@ impl Objects {
 
     pub fn toggle(&mut self, id: NodeId) {
         if self.editing.remove(&id).is_none() {
-            self.editing.insert(id, Edit::default());
+            self.editing.insert(id, Arc::default());
         }
         self.marquee = None;
     }
@@ -223,7 +226,7 @@ impl Objects {
         if mode == Mode::Object {
             self.editing.remove(&id);
         } else {
-            let edit = self.editing.entry(id).or_default();
+            let edit = Arc::make_mut(self.editing.entry(id).or_default());
             if let Some(attribute) = graph.attribute(id) {
                 edit.domain = attribute.domain;
                 edit.painting = mode == Mode::Paint;
@@ -270,14 +273,14 @@ impl Objects {
             return Attribute::default();
         };
         let mut attribute = edit.attribute(scene, &mesh, id);
-        if individual && let Some(pivot) = self.cache.selection_center(scene) {
+        if individual && let Some(pivot) = self.cache.selection_center() {
             attribute.group_islands(scene, &mesh, id, pivot);
         }
         attribute
     }
 
     pub fn show_selection(&mut self, id: NodeId, attribute: &Attribute) {
-        let edit = self.editing.entry(id).or_default();
+        let edit = Arc::make_mut(self.editing.entry(id).or_default());
         if !attribute.parts.is_empty() {
             edit.domain = attribute.domain;
             edit.hidden.clear();
@@ -331,21 +334,19 @@ impl Objects {
         picker
     }
 
-    pub fn switch(&mut self, graph: &mut Graph, scene: &Scene, id: NodeId, to: Element) {
-        if let Some(attribute) = graph.attribute_mut(id) {
-            if !attribute.parts.is_empty() || attribute.domain == to {
-                return;
-            }
-            attribute.domain = to;
+    pub fn switch(&mut self, graph: &Graph, scene: &Scene, id: NodeId, to: Element) {
+        if graph.attribute(id).is_some() {
+            return;
         }
         let mesh = self.mesh(scene, Some(id));
-        if let Some(state) = self.editing.get_mut(&id) {
+        if let Some(state) = self.editing.get_mut(&id).map(Arc::make_mut) {
             state.switch(to, scene, &mesh, id);
         }
     }
 
     fn update_operation(
         &mut self,
+        starting: bool,
         ctx: &Context,
         view: &View,
         scene: &mut Scene,
@@ -353,7 +354,7 @@ impl Objects {
         selected: &mut Vec<NodeId>,
     ) {
         let op = self.operation.as_mut().unwrap();
-        ctx.input(|i| op.input(&i.events));
+        ctx.input(|i| op.input(&i.events, starting));
         let cancel = ctx.input(|i| {
             i.key_pressed(Key::Escape) || i.pointer.button_pressed(PointerButton::Secondary)
         });
@@ -460,7 +461,7 @@ impl Objects {
             match self.settings.pivot {
                 Pivot::Active => self.cache.active_center(scene, id, state)?,
                 Pivot::Cursor => self.settings.cursor,
-                _ => self.cache.selection_center(scene)?,
+                _ => self.cache.selection_center()?,
             }
         } else {
             match self.settings.pivot {
@@ -529,7 +530,7 @@ impl Objects {
             return true;
         }
         if self.operation.is_some() {
-            self.update_operation(ctx, view, scene, graph, selected);
+            self.update_operation(false, ctx, view, scene, graph, selected);
             return true;
         }
         let edit = selected.last().copied().filter(|&id| self.editing(id));
@@ -596,7 +597,7 @@ impl Objects {
             && let Some(command) = EditCommand::shortcut(ctx)
         {
             let mesh = self.mesh(scene, edit);
-            let state = self.editing.get_mut(&id).unwrap();
+            let state = Arc::make_mut(self.editing.get_mut(&id).unwrap());
             match command {
                 EditCommand::LinkedUnderCursor => {
                     let picker = Picker::new(view, scene, mesh).with_xray(self.selection.xray);
@@ -621,9 +622,7 @@ impl Objects {
             && let Some(step) = Step::shortcut(ctx)
         {
             let mesh = self.mesh(scene, edit);
-            self.editing
-                .get_mut(&id)
-                .unwrap()
+            Arc::make_mut(self.editing.get_mut(&id).unwrap())
                 .step_selection(scene, &mesh, id, step);
             ctx.request_repaint();
             return true;
@@ -633,7 +632,7 @@ impl Objects {
             && let Some(command) = SelectionCommand::shortcut(ctx)
         {
             if let Some(id) = edit {
-                let state = self.editing.get_mut(&id).unwrap();
+                let state = Arc::make_mut(self.editing.get_mut(&id).unwrap());
                 match command {
                     SelectionCommand::Invert => state.invert(scene, id),
                     SelectionCommand::Deselect => state.clear(),
@@ -679,7 +678,7 @@ impl Objects {
                 let brush = self.brushes.get_mut(&id).unwrap();
                 brush.shortcuts(ctx);
             } else if ctx.input(|i| i.key_pressed(Key::A)) {
-                self.editing.get_mut(&id).unwrap().select_all(scene, id);
+                Arc::make_mut(self.editing.get_mut(&id).unwrap()).select_all(scene, id);
             } else if let Some(a) = graph.attribute(id)
                 && ctx.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Delete))
             {
@@ -705,7 +704,7 @@ impl Objects {
             {
                 let picker =
                     Picker::new(view, scene, self.mesh(scene, edit)).with_xray(self.selection.xray);
-                let state = self.editing.get_mut(&id).unwrap();
+                let state = Arc::make_mut(self.editing.get_mut(&id).unwrap());
                 let domain = if alt { Element::Edge } else { state.domain };
                 if let Some(hit) = picker.element(scene, pos, id, domain) {
                     if alt {
@@ -747,7 +746,7 @@ impl Objects {
             let mut region = active == SelectTool::Circle || (start && !tweak);
             if active != SelectTool::Circle && (!start || self.selection.uses_gizmo()) {
                 if let Some(id) = edit {
-                    let state = self.editing.get_mut(&id).unwrap();
+                    let state = Arc::make_mut(self.editing.get_mut(&id).unwrap());
                     let hit = picker.element(scene, pos, id, state.domain);
                     let already = hit.as_ref().is_some_and(|(key, index)| {
                         state
@@ -811,7 +810,7 @@ impl Objects {
                     pos,
                     ctx.input(|i| i.modifiers),
                     selected,
-                    edit.map(|id| (id, &self.editing[&id])),
+                    edit.map(|id| (id, self.editing[&id].as_ref())),
                 ));
             }
             ctx.request_repaint();
@@ -851,7 +850,7 @@ impl Objects {
                 op.constraint = constraint;
             }
             self.operation = Some(op);
-            self.update_operation(ctx, view, scene, graph, selected);
+            self.update_operation(true, ctx, view, scene, graph, selected);
             ctx.request_repaint();
             return true;
         }

@@ -8,7 +8,12 @@ use eframe::App;
 
 mod attribute_files;
 mod attributes;
+mod filters;
+mod obj_files;
+mod parameters;
+mod performance;
 mod project;
+mod remap;
 mod selection;
 mod snapping;
 mod transforms;
@@ -18,6 +23,7 @@ struct Harness {
     studio: Studio,
     size: Vec2,
     labels: Vec<(String, Pos2)>,
+    clipboard: Option<String>,
 }
 
 impl Harness {
@@ -32,6 +38,7 @@ impl Harness {
             },
             size,
             labels: Vec::new(),
+            clipboard: None,
         };
         h.frame(vec![]);
         h
@@ -60,6 +67,11 @@ impl Harness {
                 }
             })
             .collect();
+        for command in output.platform_output.commands {
+            if let OutputCommand::CopyText(text) = command {
+                self.clipboard = Some(text);
+            }
+        }
         output.textures_delta.clear();
     }
 
@@ -114,7 +126,14 @@ impl Harness {
     }
 
     fn add(&mut self, kind: &str) -> NodeId {
-        self.click(self.label("Add"));
+        // The Math operation picker may also be showing "Add".
+        let header = self
+            .labels
+            .iter()
+            .find(|(text, _)| text == "Add")
+            .unwrap()
+            .1;
+        self.click(header);
         assert!(Popup::is_any_open(&self.ctx));
         self.click(self.label(kind));
         assert!(!Popup::is_any_open(&self.ctx));

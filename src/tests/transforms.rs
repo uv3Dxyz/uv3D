@@ -34,6 +34,42 @@ pub(super) fn begin(h: &mut Harness, mode: Key, axis: Key, shift: bool) {
     );
 }
 
+#[test]
+fn transform_expressions_keep_hotkeys_out_and_validate_each_axis() {
+    let mut h = cube();
+    let press = |key| Event::Key {
+        key,
+        physical_key: Some(key),
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    h.frame(vec![
+        press(Key::G),
+        Event::Text("g".into()),
+        press(Key::X),
+        Event::Text("x".into()),
+        Event::Text("2*(4-1)".into()),
+        press(Key::Enter),
+    ]);
+    assert_eq!(result(&h).translation, [6., 0., 0.]);
+    let mut h = cube();
+    begin(&mut h, Key::S, Key::Z, true);
+    h.frame(vec![Event::Paste("sqrt(4)/4".into())]);
+    h.key(Key::Tab, Modifiers::NONE);
+    h.frame(vec![Event::Text("1/0".into())]);
+    h.key(Key::Enter, Modifiers::NONE);
+    assert!(h.studio.objects.busy());
+    h.key(Key::Backspace, Modifiers::NONE);
+    h.frame(vec![Event::Text("4".into())]);
+    h.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(result(&h).scale, [0.5, 0.25, 1.]);
+    let mut h = cube();
+    begin(&mut h, Key::R, Key::Y, false);
+    number(&mut h, "degrees(pi/4)");
+    assert_eq!(result(&h).rotation, [0., 45., 0.]);
+}
+
 fn number(h: &mut Harness, value: &str) {
     h.frame(vec![Event::Text(value.into())]);
     h.key(Key::Enter, Modifiers::NONE);

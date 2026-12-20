@@ -1,15 +1,21 @@
+use crate::obj::ObjMesh;
 use glam::{Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 use std::f32::consts::TAU;
+use std::sync::Arc;
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Primitive {
+    Obj(Option<Arc<ObjMesh>>),
     Tube(Tube),
     Cube { size: f32 },
 }
 
 impl Primitive {
-    pub const CUBE: Self = Self::Cube { size: 2. };
+    pub const CUBE_SIZE: f32 = 2.;
+    pub const CUBE: Self = Self::Cube {
+        size: Self::CUBE_SIZE,
+    };
 
     // Rebuild connectivity for a saved selection even if its source was deleted.
     pub fn from_resolution(resolution: (u32, u32)) -> Result<Self, &'static str> {
@@ -25,9 +31,11 @@ impl Primitive {
         Ok(shape)
     }
 
-    pub fn validate(self) -> Result<(), &'static str> {
+    pub fn validate(&self) -> Result<(), &'static str> {
         let valid = match self {
-            Self::Cube { size } => size.is_finite() && size > 0.,
+            Self::Obj(Some(data)) => return data.validate(),
+            Self::Obj(None) => true,
+            Self::Cube { size } => size.is_finite() && *size > 0.,
             Self::Tube(t) => {
                 (3..=512).contains(&t.segments)
                     && (3..=64).contains(&t.sides)
@@ -46,15 +54,23 @@ impl Primitive {
             .ok_or("Invalid mesh dimensions or resolution.")
     }
 
-    pub fn counts(self) -> (u32, u32) {
+    pub fn counts(&self) -> (u32, u32) {
         match self {
+            Self::Obj(Some(data)) => (data.topology.vertices, data.topology.triangles),
+            Self::Obj(None) => (0, 0),
             Self::Tube(tube) => tube.counts(),
             Self::Cube { .. } => (8, 12),
         }
     }
 
-    pub fn radius(self) -> f32 {
+    pub fn radius(&self) -> f32 {
         match self {
+            Self::Obj(Some(data)) => data
+                .positions
+                .iter()
+                .map(|&v| Vec3::from(v).length())
+                .fold(0., f32::max),
+            Self::Obj(None) => 0.,
             Self::Tube(tube) => {
                 let width = if tube.q == 0 {
                     tube.radius
@@ -80,6 +96,10 @@ pub struct Tube {
 }
 
 impl Tube {
+    pub fn defaults(self) -> Self {
+        if self.q == 0 { Self::TORUS } else { Self::KNOT }
+    }
+
     pub const KNOT: Self = Self {
         radius: 1.40,
         thickness: 0.44,
@@ -131,10 +151,12 @@ impl Tube {
         let (vertices, triangles) = self.counts();
         let mut mesh = Mesh {
             vertices: Vec::with_capacity(vertices as usize),
-            indices: Vec::with_capacity(triangles as usize * 3),
-            edges: Vec::with_capacity(vertices as usize * 4),
+            indices: Arc::new(Vec::with_capacity(triangles as usize * 3)),
+            edges: Arc::new(Vec::with_capacity(vertices as usize * 4)),
             ..Default::default()
         };
+        let indices = Arc::make_mut(&mut mesh.indices);
+        let edges = Arc::make_mut(&mut mesh.edges);
         let samples: [_; 64] = std::array::from_fn(|i| self.center(TAU * i as f32 / 64.0));
         let axis = if self.q == 0 { Vec3::Z } else { Vec3::Y };
         for ring in 0..self.segments {
@@ -169,8 +191,8 @@ impl Tube {
                 let b = next_ring * self.sides + side;
                 let c = next_ring * self.sides + next_side;
                 let d = ring * self.sides + next_side;
-                mesh.indices.extend([a, b, c, a, c, d]);
-                mesh.edges.extend([a, b, a, d]);
+                indices.extend([a, b, c, a, c, d]);
+                edges.extend([a, b, a, d]);
             }
         }
         mesh
@@ -200,11 +222,17 @@ pub struct Hidden {
 #[derive(Default, Clone)]
 pub struct Mesh {
     pub vertices: Vec<Vertex>,
-    pub indices: Vec<u32>,
-    pub edges: Vec<u32>,
+    // Vertex edits and weight previews normally share the base topology.
+    pub indices: Arc<Vec<u32>>,
+    pub edges: Arc<Vec<u32>>,
     pub highlights: Vec<u32>,
     pub edge_weights: Vec<f32>,
     pub hidden: Hidden,
+}
+
+pub fn element_center(indices: [usize; 4], point: impl Fn(usize) -> Vec3) -> Vec3 {
+    let count = if indices[2] == indices[3] { 3 } else { 4 };
+    indices[..count].iter().map(|&i| point(i)).sum::<Vec3>() / count as f32
 }
 
 impl Mesh {
@@ -225,6 +253,36 @@ impl Mesh {
                 v.normal = n.to_array();
             }
         }
+    }
+
+    fn obj(data: &ObjMesh) -> Self {
+        let mut mesh = Self {
+            vertices: Vec::with_capacity(data.topology.vertices as usize),
+            indices: Arc::new(Vec::with_capacity(data.topology.faces.len() * 6)),
+            edges: Arc::new(Vec::with_capacity(data.topology.edges.len() * 2)),
+            ..Default::default()
+        };
+        for i in 0..data.topology.vertices as usize {
+            mesh.vertices.push(Vertex {
+                position: data.positions.get(i).copied().unwrap_or([0.; 3]),
+                normal: [0., 0., 1.],
+                ao: 1.,
+                part: 0,
+                selected: 0,
+                weight: -1.,
+            });
+        }
+        Arc::make_mut(&mut mesh.edges).extend(data.topology.edges.iter().flatten().copied());
+        let indices = Arc::make_mut(&mut mesh.indices);
+        for &[a, b, c, d] in &data.topology.faces {
+            indices.extend([a, b, c, a, c, d]);
+        }
+        mesh.recompute_normals(|_| true);
+        mesh
+    }
+
+    pub fn center(&self, indices: [usize; 4]) -> Vec3 {
+        element_center(indices, |i| self.vertices[i].position.into())
     }
 
     fn cube(size: f32) -> Self {
@@ -252,13 +310,13 @@ impl Mesh {
             [0, 4, 6, 2],
             [1, 3, 7, 5],
         ] {
-            mesh.indices.extend([a, b, c, a, c, d]);
+            Arc::make_mut(&mut mesh.indices).extend([a, b, c, a, c, d]);
         }
         // Opposite corners along one axis differ by exactly one bit.
         for i in 0..8 {
             for axis in [1, 2, 4] {
                 if i & axis == 0 {
-                    mesh.edges.extend([i, i | axis]);
+                    Arc::make_mut(&mut mesh.edges).extend([i, i | axis]);
                 }
             }
         }
@@ -271,6 +329,8 @@ impl Mesh {
         let mut result = Self::default();
         for (index, shape) in shapes.iter().enumerate() {
             let mut mesh = match *shape {
+                Primitive::Obj(Some(ref data)) => Self::obj(data),
+                Primitive::Obj(None) => continue,
                 Primitive::Tube(tube) => tube.mesh(),
                 Primitive::Cube { size } => Self::cube(size),
             };
@@ -283,12 +343,8 @@ impl Mesh {
                 v.part = index as u32;
             }
             result.vertices.append(&mut mesh.vertices);
-            result
-                .indices
-                .extend(mesh.indices.into_iter().map(|i| i + offset));
-            result
-                .edges
-                .extend(mesh.edges.into_iter().map(|i| i + offset));
+            Arc::make_mut(&mut result.indices).extend(mesh.indices.iter().map(|i| i + offset));
+            Arc::make_mut(&mut result.edges).extend(mesh.edges.iter().map(|i| i + offset));
         }
         result
     }

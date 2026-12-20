@@ -10,7 +10,26 @@ Use Rust 1.95 or newer, Cargo and a graphics driver with Vulkan support. The app
 cargo run --release
 ```
 
+**View → VSync** synchronizes redraws with the monitor by default. Turn it off to test uncapped rendering where supported. This setting lasts for the current session. Disabling it can cause screen tearing and higher GPU use. Enable **Performance** in the viewport overlay menu to display frame timing.
+
 The starter graph is **Torus Knot → Transform → Material**. The eye on Material is on, so the viewport shows the shaded result. Drag **Tube radius** in Node Properties to reshape it. Select **Material** to change the color or roughness.
+
+## Edit parameters
+
+Hover over a parameter or its label and press **Ctrl+C**. Move to a compatible parameter and press **Ctrl+V** to paste. The system clipboard also accepts plain numbers, expressions, Boolean values, option names and colors such as `#2A7FFF`. **Backspace** restores just the hovered parameter to its default. While typing, these shortcuts edit the text.
+
+Click a numeric field and type a calculation such as `(2 + 3) / 4`, `2^6`, `sqrt(2)` or `sin(pi / 2)`. Press **Enter** to store the result. Expressions work in grouped edits too. The app ignores invalid expressions and applies the limits of each field.
+
+- Use `+`, `-`, `*`, `/`, `%`, `^` or `**` and parentheses. Constants include `pi`, `tau` and `e`.
+- `sin`, `cos` and `tan` use radians. Use `radians(45)` to convert degrees. Other functions include `degrees`, `sqrt`, `abs`, `floor`, `ceil` and `round`.
+
+Hold the left mouse button and drag up or down across numeric fields. The selected fields turn purple.
+
+- Keep holding and drag sideways to adjust the values together from their starting values. Hold **Shift** for smaller steps. Release to confirm.
+- Release after the vertical drag to type a shared value. Press **Enter** to apply it. Each field keeps its own limits.
+- Press **Esc** to cancel. **Ctrl+Z** undoes a grouped node edit in one step.
+
+The same gestures work on grid dimensions, snapping increments and 3D cursor coordinates.
 
 ## Project files
 
@@ -24,11 +43,19 @@ The starter graph is **Torus Knot → Transform → Material**. The eye on Mater
 
 An asterisk in the title bar marks unsaved edits to the graph, camera, layout or tool settings. Finish or cancel active transforms, brush strokes and node placement before saving. Creating a project, opening another one or closing the app with unsaved edits brings up **Save**, **Don't Save** and **Cancel**. A failed or cancelled save leaves your work open.
 
-Project files use versioned JSON. They store the graph, node positions, connections, names, visibility, parameters and all attribute values, including inactive resolutions and edits to loaded masks. You can reopen a project without the original attribute files. **Reload** still uses the path recorded on a Load Attribute node.
+Project files use versioned JSON. They store the graph, node positions, connections, names, visibility, parameters and all attribute values, including inactive resolutions and edits to loaded masks. You can reopen a project without the original attribute files. **Reload** still uses the path recorded on the corresponding Load node.
 
 The project also restores the panel layout, camera, editor pan and zoom, grid, snapping, overlays, modes, selections and paint settings. Opening a project starts a fresh undo history. An invalid file leaves the current project in place.
 
 Click the active node's name at the top of **Node Properties** to rename it. **Enter** confirms and **Esc** cancels. Adding, duplicating or renaming a node automatically resolves conflicts with a numbered suffix such as **Cube.001** or **Cube.002**. Connections follow node IDs, so renaming keeps all wires intact.
+
+## Load and save OBJ meshes
+
+1. Press **Tab** in the node editor, choose **Load OBJ**, then click **Load OBJ…** in Node Properties. The viewport frames the mesh. Use the green output for editing, attributes, transforms and joins.
+2. Select the mesh you want to export, add **Save OBJ**, then click **Save OBJ…** and choose a destination. The node exports its green input, including transforms, masked edits and joined parts. It only writes when you click the button.
+3. Save your **.uv** project to embed the imported mesh. **Reload** reads the original OBJ again. If loading fails, the existing mesh stays in place. Undo restores changes in the graph and leaves exported files on disk intact.
+
+Import combines object and group records into one mesh, preserving vertex order, triangle and quad faces, and UV seams. Larger polygons are triangulated. Export writes one object per joined part in world coordinates. The viewport recalculates normals. OBJ material libraries, custom normals, standalone lines and point primitives are outside the current import and export support.
 
 ## Join a cube to the starter mesh
 
@@ -103,7 +130,7 @@ After **G**, **R** or **S**, press **X**, **Y** or **Z** to lock to an axis. **S
 | `G Shift+Z 2 Tab -1 Enter` | Move 2 m along X and −1 m along Y. |
 | `S Z 0 Enter` | Flatten the selection along Z at the chosen pivot. |
 
-Type a signed number to override the pointer and snapping. **Tab** cycles through the allowed axes in X, Y, Z order. One scale factor applies to all allowed axes until you enter separate factors. **Backspace** edits the current value and **Delete** clears numeric input.
+Type a signed number or a calculation to override the pointer and snapping. For example, press **R**, **Z**, type `360/8` and press **Enter** to rotate 45 degrees. **Tab** cycles through the allowed axes in X, Y, Z order. One scale factor applies to all allowed axes until you enter separate factors. **Backspace** edits the current value and **Delete** clears numeric input.
 
 Free movement follows the view plane and free rotation uses the view axis. When you exclude a rotation axis, its Euler angle stays at zero. Vertical and horizontal pointer movement control the two remaining angles, or you can type them separately.
 
@@ -169,30 +196,70 @@ Pivot Location is the center before the node's translation. Pivot Rotation sets 
 
 Starting on a source, Join Mesh or Material creates a **Transform** node. In Object Mode it affects the entire mesh. For a mesh selection, the original mesh feeds both **Attribute** and **Transform** through their green inputs. Attribute sends its selection to the orange mask input on Transform.
 
-An **Attribute** stores values on vertices, edges or faces. **Boolean** masks default to false. **Float** masks store weights from 0 to 1. A weight of 0.25 moves a vertex one quarter of the way to its transformed position. A vertex shared by several edges or faces uses their highest weight once. Converting a Float mask to Boolean makes every nonzero value true.
+Choose **Vertex Attribute**, **Edge Attribute** or **Face Attribute** for the elements you want to store. Each node has a fixed domain. **Boolean** masks default to false. **Float** masks store weights from 0 to 1. A weight of 0.25 moves a vertex one quarter of the way to its transformed position. A vertex shared by several edges or faces uses their highest weight once. Converting a Float mask to Boolean makes every nonzero value true.
 
-To save a selection separately, select elements in Edit Mode and choose **Add → Attribute** in the Node Editor. **Show selection** restores it on the input mesh. Change the selection, click the Attribute node again and choose **Capture selection** to replace the saved values. With Attribute selected, adding **Transform** connects both its mesh and mask automatically.
+To save a selection separately, select elements in mesh Edit Mode and add the matching attribute node in the Node Editor. For example, a face selection goes into **Face Attribute**. **Show selection** restores it on the input mesh. Change the selection, click the Attribute node again and choose **Capture selection** to replace the saved values. With Attribute selected, adding **Transform** connects both its mesh and mask automatically.
 
 Select Attribute to inspect the selection type, vertex count and any individual origins. Select Transform to change orientation, translation, rotation, scale or the pivot. Local axes follow upstream rotations. When editing an existing Transform, viewport gestures are converted into its current orientation. **Ctrl+Z** undoes each confirmed operation and any mask created with it in one step.
 
 Masks identify elements by source, join input path and mesh resolution. Changing a tube’s resolution sets the mask aside until that resolution returns. Disconnecting the **green mesh input on Attribute** leaves its saved selection intact and temporarily disables the masked transform. Reconnecting a matching mesh restores it. Disconnecting the **orange mask input on Transform** applies the transform to the entire mesh. Edits on Join Mesh leave its input nodes intact.
 
+### Convert Attribute
+
+Select an attribute or filter, add **Convert Attribute**, then choose **Target domain**. Each output element receives the average of its directly connected source elements. Unassigned elements count as zero. For example, a face with one fully weighted corner and three unassigned corners gets a weight of 0.25.
+
+| Target | From vertices | From edges | From faces |
+| --- | --- | --- | --- |
+| Vertex | Same value | Edges meeting at the vertex | Faces touching the vertex |
+| Edge | Both endpoints | Same value | Faces sharing the edge |
+| Face | All corners | Boundary edges | Same value |
+
+### Attribute Math
+
+Select an attribute and add **Attribute Math**. The orange input on the left is **A**, the one on the right is **B**. Each empty input shows a numeric field in Node Properties. Type a value or expression such as `1/2`. Both values default to 0. Connecting a wire hides the number and disconnecting restores it. **Swap A and B** swaps both wires and numbers.
+
+To combine two attributes, select the first, Shift-click the second, then add **Attribute Math**. They need the same mesh and domain. Use **Convert Attribute** to match the domains. With two numbers and no mesh input, the result is a constant. Connect it to another Math node or to the mask of a Transform with a mesh input.
+
+**Add**, **Subtract** (A − B), **Multiply**, **Divide** (A ÷ B), **Minimum** and **Maximum** operate on each element independently. Unassigned elements count as zero. Division by zero returns zero. Results stay between 0 and 1.
+
+### Invert and remap attributes
+
+**Invert Attribute** computes `1 − weight`. An unassigned element gets a weight of 1.
+
+**Remap Attribute** maps input weights on the horizontal axis to output weights on the vertical axis. The diagonal passes weights through unchanged. Click the graph to add or select a point, then drag it or edit **X · Input** and **Y · Output**. The two endpoints move vertically. Use **Delete** over the graph to remove the selected interior point, or **Reset** to restore the diagonal.
+
+- **Clamped** smooths the curve while keeping peaks and valleys at their control points.
+- **Auto** uses a smooth tangent through each interior point.
+- **Vector** gives straight segments between adjacent Vector points.
+- **Factor** blends the original weights at 0 with the full curve result at 1.
+
+Select a filter to preview its output without changing the source. These filters produce Float weights on vertex, edge or face domains. Boolean inputs contribute 0 or 1. Connect the result to another filter, the matching Save Attribute node or a Transform mask.
+
+### Smooth Attribute
+
+Select an attribute or a loaded mask and add **Smooth Attribute**. Its orange output keeps the same domain and supplies Float weights, including when its input is Boolean. Select the filter to preview the weights. Edit the source node to change the original mask. Connect the filter to a **Transform**, another **Smooth Attribute** or the matching Save node.
+
+Each iteration averages an element with its immediate neighbors, then mixes the old value toward that mean by **Strength**. The defaults are one iteration and 0.5 strength. At strength 1, an isolated vertex of weight 1 on a cube gives itself and its three neighbors a weight of 0.25 after one iteration. More iterations spread the weights farther along connected geometry.
+
 ### Save and load attributes
 
-1. Select an **Attribute** node with a selection or painted weights. Right-click the Node Editor, search for **Save Attribute** and place it. Its orange input connects to the selected attribute. Click **Save JSON…** in Node Properties and choose a file on your computer.
-2. Select the destination mesh and add **Load Attribute**. Check that the mesh connects to its green input, then click **Load JSON…** and choose the file. The mesh can come from another graph. Use the same primitive layout, tube segment and side counts, and Join Mesh input order. Values follow element indices, so swapping two identical inputs also swaps which part receives each mask.
-3. Use **Edit Mode** or **Paint Mode** on the loaded node, or connect its orange output to a Transform mask. Adding **Transform** with **Load Attribute** selected connects both inputs automatically.
+1. Select the source attribute or filter. Add **Save Vertex Attribute**, **Save Edge Attribute** or **Save Face Attribute** to match its domain. The orange input connects automatically. Click **Save JSON…** in Node Properties.
+2. Select the destination mesh and add **Load Vertex Attribute**, **Load Edge Attribute** or **Load Face Attribute**. Click **Load JSON…** and choose a file of that domain. The mesh can come from another graph. Use the same primitive layout, tube segment and side counts, OBJ vertex and face order, and Join Mesh input order. Values follow element indices, so swapping two identical inputs also swaps which part receives each mask.
+3. Edit or paint the loaded values, or add **Transform** with the Load node selected to connect both the geometry and the mask.
 
-The JSON file stores one attribute at the current mesh resolution. It includes the domain, Boolean or Float type, nonzero values and any individual origins. **Reload** replaces edits with the file contents. A failed load keeps the previous values. To write edits to disk, connect **Save Attribute** to **Load Attribute** and click **Save JSON…**. Undo affects the graph and leaves files on disk unchanged.
+Older projects keep each saved attribute's domain. Older Load nodes use their embedded data and Save nodes use their connected attribute. File nodes without domain information default to Vertex.
+
+The JSON file stores one attribute at the current mesh resolution. It includes the domain, Boolean or Float type, nonzero values and any individual origins. **Reload** replaces edits with the file contents. A failed load keeps the previous values. To write edits to disk, connect the Load output to the matching Save input and click **Save JSON…**. Undo affects the graph and leaves files on disk unchanged.
 
 ### Editing and painting attributes
 
-Select a mesh node and add **Attribute**. With the Attribute node selected, choose **Edit Mode** or **Paint Mode** in Node Properties or the viewport mode menu. Both modes show the input mesh without changing visibility in the graph. Use **Done** or **Tab** over the viewport to return to the result.
+Select a mesh node and add a vertex, edge or face attribute. With that node selected, choose **Edit Mode** or **Paint Mode** in Node Properties or the viewport mode menu. Both modes show the input mesh without changing visibility in the graph. Use **Done** or **Tab** over the viewport to return to the result.
 
-- Set **Domain** and **Data type** in Node Properties. While the attribute is empty, **1**, **2** and **3** switch its domain between vertices, edges and faces. Once values are stored, the domain stays fixed. **Clear all** resets values across all saved mesh resolutions and unlocks the domain.
+- Set **Data type** to Boolean or Float. **Clear all** resets values across all saved mesh resolutions. The **1**, **2** and **3** shortcuts change selection domains on mesh nodes only.
 - In **Edit Mode**, click, Shift-click, drag a selection box or press **A**. Set **Value** and click **Assign** or press **Enter**. **Remove** or **Delete** resets only the selected elements. Selection is independent of the stored values.
-- In **Paint Mode**, choose a brush in the viewport header or Node Properties and left-drag over visible elements. Hold **Shift** to smooth or **Ctrl** to erase. Releasing the modifier restores the chosen brush, even during a stroke. **Esc** or right-click cancels the stroke. **Ctrl+Z** undoes the entire stroke.
-- Blue indicates zero, teal indicates half weight and yellow indicates full weight. Vertex values blend across the surface. On a coarse mesh such as a cube, paint near its vertices or choose the face domain to paint whole faces. **W** reveals the wire overlay and vertex targets.
+- In **Paint Mode**, choose a brush in the viewport header or Node Properties and left-drag on the surface. Hold **Shift** to smooth or **Ctrl** to erase. Releasing the modifier restores the chosen brush, even during a stroke. **Esc** or right-click cancels the stroke. **Ctrl+Z** undoes the entire stroke.
+- Each brush sample starts on the frontmost face under the cursor. The radius in pixels converts to a surface distance at that depth. The brush follows connected faces around corners and stops at gaps. A large brush can reach the far side if the path around the mesh is short enough.
+- Weights run from blue (0) through cyan (0.25), green (0.5) and yellow (0.75) to red (1). Vertex values blend across the surface. On a coarse mesh such as a cube, paint near its vertices or choose the face domain to paint whole faces. **W** reveals the wire overlay and vertex targets.
 
 | Brush | Float | Boolean |
 | --- | --- | --- |
@@ -243,6 +310,8 @@ Each mesh node remembers its mode when you switch nodes. Editing a hidden node t
 - `src/viewport/` handles object and element picking, mesh selection and interactive transforms. The renderer and picker share the evaluated mesh.
 - `src/renderer.rs` and `src/viewport.wgsl` draw the grid, mesh, selection outlines, wire overlay and vertex handles. Geometry buffers are reused when only the camera, transform or material changes.
 - `src/main.rs`, `src/ui.rs`, `src/viewport.rs`, `src/nodes.rs`, `src/nodes/menu.rs` and `src/properties.rs` handle the window, layout and interaction.
+
+The [performance measurements](PERFORMANCE.md) cover OBJ files, attribute evaluation and interactive viewport redraws. Run the CPU and file benchmark with `cargo test --release benchmark_grid -- --ignored --nocapture`.
 
 The current renderer provides an interactive solid preview. Workbench, EEVEE, Cycles and 2D editing are future work.
 

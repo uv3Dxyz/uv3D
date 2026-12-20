@@ -77,20 +77,20 @@ impl Mesh {
                 result.vertices.push(vertex);
             }
         }
+        let indices = std::sync::Arc::make_mut(&mut result.indices);
+        let edges = std::sync::Arc::make_mut(&mut result.edges);
         for (i, quad) in self.indices.as_chunks::<6>().0.iter().enumerate() {
             if !self.hidden.get(Element::Face, i)
                 && quad.iter().all(|&v| remap[v as usize].is_some())
             {
-                result
-                    .indices
-                    .extend(quad.iter().map(|&v| remap[v as usize].unwrap()));
+                indices.extend(quad.iter().map(|&v| remap[v as usize].unwrap()));
             }
         }
         for (i, &[a, b]) in self.edges.as_chunks::<2>().0.iter().enumerate() {
             if !self.hidden.get(Element::Edge, i)
                 && let (Some(a), Some(b)) = (remap[a as usize], remap[b as usize])
             {
-                result.edges.extend([a, b]);
+                edges.extend([a, b]);
             }
         }
         result.highlights = self

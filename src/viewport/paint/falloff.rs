@@ -100,6 +100,38 @@ impl Falloff {
         p.line(path, Stroke::new(1.7, ui::PURPLE));
     }
 
+    pub fn shortcuts(&mut self, ui: &Ui, field: Rect, data_type: AttributeType) {
+        if ui::reset_requested(ui, field) {
+            *self = Self::default();
+        }
+        let curve = self.curve(data_type);
+        if let Some(text) = ui::clipboard(ui, field, || {
+            if curve == Curve::Custom {
+                serde_json::to_string(self).unwrap()
+            } else {
+                curve.name().to_owned()
+            }
+        }) {
+            if let Some(preset) = [
+                Curve::Smooth,
+                Curve::Linear,
+                Curve::Sharp,
+                Curve::Sphere,
+                Curve::Root,
+                Curve::Constant,
+            ]
+            .into_iter()
+            .find(|c| c.name().eq_ignore_ascii_case(text.trim()))
+            {
+                self.preset = Some(preset);
+            } else if let Ok(custom) = serde_json::from_str::<Self>(&text)
+                && custom.valid()
+            {
+                *self = custom;
+            }
+        }
+    }
+
     pub fn button(&mut self, ui: &Ui, field: Rect, data_type: AttributeType) {
         let response =
             ui::hit(ui, field, "Brush falloff").on_hover_text("Falloff from brush center to rim");

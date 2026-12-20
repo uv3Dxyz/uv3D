@@ -10,7 +10,7 @@ use crate::{
     ui::{self, BAR, Icon, PURPLE, TEXT},
 };
 use eframe::egui::*;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 pub enum EditCommand {
     LinkedUnderCursor,
@@ -158,9 +158,17 @@ impl SelectionTools {
             }
             if self.active == SelectTool::Circle && tool == self.active {
                 let area = Rect::from_center_size(at + vec2(58., 0.), vec2(68., 26.));
+                ui::numeric_shortcuts(
+                    ui,
+                    area,
+                    &mut self.radius,
+                    Self::default().radius,
+                    4.0..=300.,
+                );
                 ui.place(
                     area,
                     DragValue::new(&mut self.radius)
+                        .custom_parser(ui::evaluate_number)
                         .range(4.0..=300.)
                         .speed(1.)
                         .fixed_decimals(0)
@@ -353,7 +361,7 @@ impl Gesture {
         view: Rect,
         scene: &Scene,
         selected: &mut Vec<NodeId>,
-        editing: &mut BTreeMap<NodeId, Edit>,
+        editing: &mut BTreeMap<NodeId, Arc<Edit>>,
     ) -> bool {
         ctx.request_repaint();
         if ctx.input(|i| {
@@ -364,7 +372,7 @@ impl Gesture {
             match &self.before {
                 Before::Objects(old) => selected.clone_from(old),
                 Before::Elements(id, old) => {
-                    if let Some(edit) = editing.get_mut(id) {
+                    if let Some(edit) = editing.get_mut(id).map(Arc::make_mut) {
                         edit.selected.clone_from(old);
                     }
                 }
@@ -411,7 +419,7 @@ impl Gesture {
                     }
                 }
                 Before::Elements(id, old) => {
-                    let Some(edit) = editing.get_mut(id) else {
+                    let Some(edit) = editing.get_mut(id).map(Arc::make_mut) else {
                         return true;
                     };
                     if !accumulate {
@@ -434,7 +442,7 @@ impl Gesture {
         if done
             && !self.extend
             && let Before::Elements(id, _) = &self.before
-            && let Some(edit) = editing.get_mut(id)
+            && let Some(edit) = editing.get_mut(id).map(Arc::make_mut)
         {
             edit.history.clear();
         }

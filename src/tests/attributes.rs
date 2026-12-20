@@ -3,15 +3,28 @@ use crate::{graph::AttributeType, viewport::Mode};
 use glam::{Mat4, Vec3};
 
 fn attribute_cube(mode: &str) -> (Harness, NodeId) {
+    domain_cube(mode, Element::Vertex)
+}
+
+fn domain_cube(mode: &str, domain: Element) -> (Harness, NodeId) {
     let mut h = transforms::cube();
-    let id = h.add("Attribute");
+    let id = h.add(domain.attribute_name());
     h.click(h.label(mode));
     h.frame(vec![Event::PointerMoved(pos2(440., 550.))]);
     (h, id)
 }
 
 fn float_paint_cube() -> (Harness, NodeId) {
-    let (mut h, id) = attribute_cube("Paint Mode");
+    float_paint_domain(Key::Num1)
+}
+
+fn float_paint_domain(key: Key) -> (Harness, NodeId) {
+    let domain = match key {
+        Key::Num2 => Element::Edge,
+        Key::Num3 => Element::Face,
+        _ => Element::Vertex,
+    };
+    let (mut h, id) = domain_cube("Paint Mode", domain);
     h.click(h.label("Boolean"));
     h.click(h.label("Float"));
     (h, id)
@@ -118,7 +131,7 @@ fn mirrored_boolean_stroke_reaches_the_other_join_input_and_can_be_cancelled() {
         );
     }
     let join = graph.add(Kind::JoinMesh, None);
-    let id = graph.add(Kind::Attribute(Default::default()), Some(join));
+    let id = graph.add(Kind::attribute(Element::Face), Some(join));
     h.studio.selected = vec![id];
     h.studio.objects.set_mode(graph, id, Mode::Paint);
     h.frame(vec![]);
@@ -144,7 +157,7 @@ fn planar_overlap_is_applied_once_on_faces_and_edges_for_all_actions() {
         (Key::Num2, pos2(433., 426.), vec![0, 5, 8, 11]),
         (Key::Num3, pos2(440., 550.), vec![2, 3]),
     ] {
-        let (mut h, id) = float_paint_cube();
+        let (mut h, id) = float_paint_domain(key);
         h.frame(vec![Event::PointerMoved(at)]);
         h.key(key, Modifiers::NONE);
         let brush = h.studio.objects.brushes.get_mut(&id).unwrap();
@@ -235,7 +248,7 @@ fn smooth_reads_the_original_neighbors_for_each_mesh_domain() {
         (Key::Num2, pos2(433., 426.), 0.2),
         (Key::Num3, pos2(440., 550.), 0.2),
     ] {
-        let (mut h, id) = float_paint_cube();
+        let (mut h, id) = float_paint_domain(domain);
         h.frame(vec![Event::PointerMoved(pos)]);
         h.key(domain, Modifiers::NONE);
         h.click(pos);
@@ -369,7 +382,7 @@ fn vertex_paint_respects_occlusion_on_a_join_and_cancels_with_right_click() {
 
 #[test]
 fn adjacent_float_faces_keep_distinct_values_and_use_maximum_shared_weight() {
-    let (mut h, id) = attribute_cube("Edit Mode");
+    let (mut h, id) = domain_cube("Edit Mode", Element::Face);
     h.key(Key::Num3, Modifiers::NONE);
     h.click(h.label("Boolean"));
     h.click(h.label("Float"));
@@ -406,7 +419,7 @@ fn adjacent_float_faces_keep_distinct_values_and_use_maximum_shared_weight() {
 #[test]
 fn attribute_viewport_modes_preserve_selection_and_survive_disconnection() {
     let mut h = transforms::cube();
-    let id = h.add("Attribute");
+    let id = h.add("Vertex Attribute");
     let pos = pos2(294., 420.);
     h.frame(vec![Event::PointerMoved(pos)]);
     h.key(Key::Tab, Modifiers::NONE);
@@ -425,9 +438,12 @@ fn attribute_viewport_modes_preserve_selection_and_survive_disconnection() {
     assert_eq!(h.studio.graph.attribute(id).unwrap().count(), 1);
     h.click(h.label("Clear all"));
     assert_eq!(h.studio.graph.attribute(id).unwrap().count(), 0);
-    h.click(h.label("Vertex"));
-    h.click(h.label("Edge"));
-    assert_eq!(h.studio.graph.attribute(id).unwrap().domain, Element::Edge);
+    h.frame(vec![Event::PointerMoved(pos)]);
+    h.key(Key::Num2, Modifiers::NONE);
+    assert_eq!(
+        h.studio.graph.attribute(id).unwrap().domain,
+        Element::Vertex
+    );
     h.studio.graph.disconnect(id, 0);
     h.frame(vec![]);
     h.label("Connect a mesh to the green input.");
@@ -540,7 +556,7 @@ fn attribute_domains_use_visible_edges_and_faces_and_preserve_mesh_visibility() 
         (Key::Num2, Element::Edge, pos2(433., 426.), 2),
         (Key::Num3, Element::Face, pos2(400., 603.), 4),
     ] {
-        let (mut h, id) = attribute_cube("Paint Mode");
+        let (mut h, id) = domain_cube("Paint Mode", domain);
         let cube = h.studio.graph.get(id).unwrap().inputs[0].unwrap();
         h.studio.graph.get_mut(cube).unwrap().visible = false;
         h.key(key, Modifiers::NONE);
@@ -644,7 +660,7 @@ fn menu_captures_face_selection_and_socket_can_be_rewired_by_dragging() {
     h.key(Key::Tab, Modifiers::NONE);
     h.key(Key::Num3, Modifiers::NONE);
     h.click(pos2(440., 550.));
-    let attribute = h.add("Attribute");
+    let attribute = h.add("Face Attribute");
     h.label("Boolean");
     h.label("False");
     h.label("Face");
@@ -687,7 +703,7 @@ fn tab_placement_can_cancel_and_an_empty_attribute_never_transforms_everything()
     h.key(Key::Escape, Modifiers::NONE);
     assert_eq!(h.studio.graph, before);
     assert_eq!(h.studio.selected, [source]);
-    h.add("Attribute");
+    h.add("Vertex Attribute");
     let output = h.add("Transform");
     h.label("The connected selection is empty.");
     let Kind::Transform(t) = &mut h.studio.graph.get_mut(output).unwrap().kind else {
@@ -701,7 +717,7 @@ fn tab_placement_can_cancel_and_an_empty_attribute_never_transforms_everything()
 fn capture_and_show_restore_the_exact_edge_selection_and_support_undo() {
     let mut h = transforms::cube();
     let cube = h.studio.selected[0];
-    let attr = h.add("Attribute");
+    let attr = h.add("Edge Attribute");
     h.click(h.label("Edit mesh"));
     assert_eq!(h.studio.selected, [cube]);
     h.frame(vec![Event::PointerMoved(pos2(433., 426.))]);
@@ -731,4 +747,87 @@ fn capture_and_show_restore_the_exact_edge_selection_and_support_undo() {
     // Two opposite edges cover four vertices, which would otherwise
     // reconstruct all four boundary edges if only vertices were saved.
     assert_eq!(h.studio.objects.count(), 2);
+}
+
+#[test]
+fn smooth_attribute_diffuses_one_ring_per_pass_without_changing_its_source() {
+    for (domain, pos, count) in [
+        (Element::Vertex, pos2(294., 420.), 4),
+        (Element::Edge, pos2(433., 426.), 5),
+        (Element::Face, pos2(440., 550.), 5),
+    ] {
+        let (mut h, id) = domain_cube("Paint Mode", domain);
+        h.key(
+            if domain == Element::Vertex {
+                Key::Num3
+            } else {
+                Key::Num1
+            },
+            Modifiers::NONE,
+        );
+        assert_eq!(h.studio.objects.domain(id), domain);
+        h.click(pos);
+        let source = h.studio.graph.attribute(id).unwrap().clone();
+        assert_eq!(source.count(), 1);
+        let smooth = h.add("Smooth Attribute");
+        h.frame(vec![]);
+        h.label("Iterations");
+        let g = &mut h.studio.graph;
+        assert_eq!(g.get(smooth).unwrap().inputs, [Some(id)]);
+        let Kind::SmoothAttribute(s) = &mut g.get_mut(smooth).unwrap().kind else {
+            unreachable!()
+        };
+        s.strength = 1.;
+        let first = g.evaluated_attribute(smooth).unwrap().into_owned();
+        assert_eq!(first.domain, domain);
+        assert_eq!(first.data_type, AttributeType::Float);
+        assert_eq!(first.count(), count);
+        for (_, v) in first.parts.values().next().unwrap().entries() {
+            assert!((v - 1. / count as f32).abs() < 1e-6);
+        }
+        let second = g.add(
+            Kind::SmoothAttribute(crate::graph::Smooth {
+                iterations: 1,
+                strength: 1.,
+            }),
+            Some(smooth),
+        );
+        let chained = g.evaluated_attribute(second).unwrap().into_owned();
+        assert!(chained.count() > count);
+        g.remove(&[second]);
+        let Kind::SmoothAttribute(s) = &mut g.get_mut(smooth).unwrap().kind else {
+            unreachable!()
+        };
+        s.iterations = 2;
+        assert_eq!(*g.evaluated_attribute(smooth).unwrap(), chained);
+        let output = g.add(
+            Kind::Transform(Transform {
+                translation: [4., 0., 0.],
+                ..Default::default()
+            }),
+            Some(smooth),
+        );
+        assert_eq!(
+            g.get(output).unwrap().inputs,
+            [g.attribute_mesh(id), Some(smooth)]
+        );
+        assert_eq!(
+            *g.transform_mask(g.get(output).unwrap()).unwrap().unwrap(),
+            chained
+        );
+        if domain == Element::Vertex {
+            let scene = g.evaluate_node(output);
+            let mesh = h.studio.objects.mesh(&scene, None);
+            let part = &chained.parts[&scene.parts[0].key];
+            for index in 0..8 {
+                let initial_x = if index % 2 == 0 { -1. } else { 1. };
+                let expected = initial_x + 4. * part.value(index);
+                assert!((mesh.vertices[index as usize].position[0] - expected).abs() < 1e-6);
+            }
+        }
+        assert_eq!(g.attribute(id), Some(&source));
+        g.remove(&[smooth]);
+        assert_eq!(g.get(output).unwrap().inputs[1], Some(id));
+        g.validate().unwrap();
+    }
 }

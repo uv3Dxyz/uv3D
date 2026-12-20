@@ -120,11 +120,8 @@ struct Hit {
     world: Vec3,
 }
 
-pub enum BrushTarget<'a> {
-    Select(NodeId),
-    Paint,
-    Mirror(&'a Picker),
-}
+mod surface;
+pub(super) use surface::SurfaceBrush;
 
 // Index projected triangles in small tiles once per pick. A box can then
 // test thousands of elements against the same visible surface.
@@ -180,10 +177,10 @@ impl Picker {
         let rows = (rect.height() / TILE) as usize + 1;
         let mut tiles = vec![vec![]; columns * rows];
         for (i, tri) in mesh.indices.as_chunks::<3>().0.iter().enumerate() {
-            if mesh.hidden.get(Element::Face, i / 2) {
+            if tri[1] == tri[2] || mesh.hidden.get(Element::Face, i / 2) {
                 continue;
             }
-            // Both triangles belong to the same quad. Exclude the whole face
+            // Exclude the whole face
             // when any of its vertices participates in the transform.
             if !moving.is_empty()
                 && mesh.indices.as_chunks::<6>().0[i / 2]
@@ -305,14 +302,10 @@ impl Picker {
         if domain == Element::Vertex {
             return a;
         }
-        if self.xray && domain == Element::Face {
+        if domain == Element::Face && (self.xray || indices[2] == indices[3]) {
             // Use the same quad center as the rendered face dot, even on
             // non-planar quads and under perspective projection.
-            let world = indices
-                .map(|i| self.points[i].world)
-                .into_iter()
-                .sum::<Vec3>()
-                * 0.25;
+            let world = crate::geometry::element_center(indices, |i| self.points[i].world);
             let clip = self.view.vp * world.extend(1.);
             return Point {
                 screen: self.view.screen(world),
@@ -440,7 +433,7 @@ impl Picker {
         // A circle sweeps continuously between pointer samples. Reuse brush
         // picking to include edges and faces crossed between their centers.
         if let Region::Circle { start, end, radius } = *region {
-            let hits = self.brush(scene, domain, start, end, radius, BrushTarget::Select(id));
+            let hits = self.brush(scene, domain, start, end, radius, id);
             for r in ranges(scene).filter(|r| r.part.owner == id) {
                 let Some(values) = hits.get(&r.part.key) else {
                     continue;
@@ -491,37 +484,25 @@ impl Picker {
     // Sample a swept circle. A face under the brush is reachable even when
     // its center is off screen. Selection is scoped to the edited owner since
     // several visible nodes can share a source mesh and its element keys.
-    pub fn brush(
+    fn brush(
         &self,
         scene: &Scene,
         domain: Element,
         start: Pos2,
         end: Pos2,
         radius: f32,
-        target: BrushTarget<'_>,
+        id: NodeId,
     ) -> Values {
-        let accepts = |owner| !matches!(target, BrushTarget::Select(id) if owner != id);
         let mut hits = Values::new();
         let delta = end - start;
         let length_sq = delta.length_sq().max(0.001);
         let steps = (delta.length() / (radius * 0.35).min(8.)).ceil() as usize;
         let samples = || (0..=steps).map(|i| start.lerp(end, i as f32 / steps.max(1) as f32));
         let area = Rect::from_two_pos(start, end).expand(radius);
-        // A reflected view may contain geometry behind the actual stroke or
-        // in empty space. Keep its samples near the original painted surface.
-        let near_surface = |pos, world: Vec3| {
-            let BrushTarget::Mirror(picker) = target else {
-                return true;
-            };
-            picker.surface(pos).is_some_and(|hit| {
-                hit.distance_squared(world) <= (self.view.scale_at(hit) * radius).powi(2)
-            })
-        };
         if domain == Element::Face {
             for pos in samples() {
                 self.selection_hits(pos, |hit| {
-                    if accepts(hit.owner)
-                        && near_surface(pos, hit.world)
+                    if hit.owner == id
                         && let Some(r) = ranges(scene)
                             .find(|r| (r.face..r.face + r.len(domain)).contains(&hit.face))
                     {
@@ -532,7 +513,7 @@ impl Picker {
                 });
             }
         }
-        for r in ranges(scene).filter(|r| accepts(r.part.owner)) {
+        for r in ranges(scene).filter(|r| r.part.owner == id) {
             let values = hits.entry(r.part.key.clone()).or_default();
             for i in 0..r.len(domain) {
                 if r.hidden(&self.mesh, domain, i) {
@@ -542,7 +523,7 @@ impl Picker {
                 let mut influence = 0_f32;
                 let mut test = |p: Point, pos: Pos2| {
                     let distance = p.screen.distance(pos);
-                    if distance < radius && self.visible(p) && near_surface(p.screen, p.world) {
+                    if distance < radius && self.visible(p) {
                         influence = influence.max(1. - distance / radius);
                     }
                 };

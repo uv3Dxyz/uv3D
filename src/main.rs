@@ -1,10 +1,12 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod attribute_file;
+mod curve;
 mod files;
 mod geometry;
 mod graph;
 mod nodes;
+mod obj;
 mod project;
 mod properties;
 mod renderer;
@@ -147,7 +149,7 @@ impl Studio {
         self.selected.clear();
     }
 
-    fn toolbar(&mut self, ui: &Ui, rect: Rect) -> Option<ProjectAction> {
+    fn toolbar(&mut self, ui: &Ui, rect: Rect, frame: &mut eframe::Frame) -> Option<ProjectAction> {
         let p = ui.painter();
         p.rect_filled(rect, 0, BAR);
         let y = rect.center().y;
@@ -224,7 +226,7 @@ impl Studio {
                 self.selected = vec![1];
             }
             if ui.button("Clear graph").clicked() {
-                self.graph.nodes.clear();
+                self.graph.clear();
                 self.selected.clear();
                 self.editor.reset_view();
             }
@@ -279,6 +281,17 @@ impl Studio {
             }
             if ui.button("Reset panel layout").clicked() {
                 self.reset_layout();
+            }
+            if let Some(mut surface)=frame.wgpu_surface_config() {
+                ui.separator();
+                let mut vsync=surface.present_mode!=wgpu::PresentMode::AutoNoVsync;
+                if ui.checkbox(&mut vsync, "VSync")
+                    .on_hover_text("Sync frames to your display. Turn off to uncap rendering where supported. This may cause screen tearing.")
+                    .changed()
+                {
+                    surface.present_mode=if vsync {wgpu::PresentMode::AutoVsync} else {wgpu::PresentMode::AutoNoVsync};
+                    frame.set_wgpu_surface_config(surface);
+                }
             }
         });
         let help = hit(
@@ -353,7 +366,7 @@ impl Studio {
         action
     }
 
-    fn status(&self, ui: &Ui, rect: Rect, nodes_hovered: bool) {
+    fn status(&self, ui: &Ui, rect: Rect, panel_hint: Option<&str>) {
         let p = ui.painter();
         p.rect_filled(rect, 0, BAR);
         let start = rect.left_center() + vec2(20., 0.);
@@ -363,8 +376,8 @@ impl Studio {
             hint
         } else if self.editor.placing() {
             "Left click  Place nodes     •     Right click or Esc  Cancel"
-        } else if nodes_hovered {
-            "Drag  Box select     •     Shift + Click  Toggle     •     Middle drag  Pan     •     Tab or right click  Add"
+        } else if let Some(hint) = panel_hint {
+            hint
         } else if let Some(&id) = self.selected.last()
             && self.objects.editing(id)
             && self
@@ -373,6 +386,13 @@ impl Studio {
                 .is_some_and(|n| matches!(n.kind, graph::Kind::Transform(_)))
         {
             "G  Move pivot     •     R  Rotate pivot     •     X Y Z  Lock axis     •     Tab  Object Mode"
+        } else if self
+            .selected
+            .last()
+            .and_then(|&id| self.graph.get(id))
+            .is_some_and(|node| node.kind.attribute_filter())
+        {
+            "Middle drag  Orbit     •     Shift + Middle drag  Pan     •     Scroll  Zoom     •     F  Frame preview"
         } else if let Some(hint) = self.objects.selection.hint()
             && self
                 .selected
@@ -436,10 +456,10 @@ impl Studio {
         }
     }
 
-    fn panels(&mut self, ui: &mut Ui, area: Rect) -> bool {
+    fn panels(&mut self, ui: &mut Ui, area: Rect) -> Option<&'static str> {
         if self.workspace == Workspace::Viewport {
             self.viewport(ui, area);
-            return false;
+            return None;
         }
 
         let width = self
@@ -487,7 +507,6 @@ impl Studio {
         } else {
             left
         };
-        let nodes_hovered = ui.rect_contains_pointer(nodes);
         let changed_visibility = self.editor.show(
             ui,
             nodes,
@@ -514,7 +533,21 @@ impl Studio {
         if self.workspace == Workspace::Layout {
             self.viewport(ui, left);
         }
-        nodes_hovered
+        if ui.rect_contains_pointer(nodes) {
+            Some(
+                "Drag  Box select     •     Shift + Click  Toggle     •     Middle drag  Pan     •     Tab or right click  Add",
+            )
+        } else if ui.rect_contains_pointer(props) && !self.selected.is_empty() {
+            if ui.ctx().text_edit_focused() {
+                Some("Enter  Confirm     •     Esc  Cancel")
+            } else {
+                Some(
+                    "Ctrl+C  Copy     •     Ctrl+V  Paste     •     Backspace  Reset     •     Drag vertically  Select values",
+                )
+            }
+        } else {
+            None
+        }
     }
 }
 
@@ -531,7 +564,7 @@ impl eframe::App for Studio {
         }
     }
 
-    fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let full = ui.max_rect();
         ui.painter().rect_filled(full, 0, BORDER);
@@ -556,7 +589,12 @@ impl eframe::App for Studio {
                     .read_response(Id::unique("orbit"))
                     .is_some_and(|view| ui.rect_contains_pointer(view.rect));
             if self.workspace != Workspace::Viewport && !self.selected.is_empty() && !editing_mesh {
-                if ui.input(|i| i.key_pressed(Key::Delete)) {
+                if ui.input(|i| i.key_pressed(Key::Delete))
+                    && !self
+                        .selected
+                        .last()
+                        .is_some_and(|&id| properties::over_curve(ui, id))
+                {
                     self.delete();
                 } else if ui.input(|i| {
                     i.events.iter().any(|event| {
@@ -589,7 +627,7 @@ impl eframe::App for Studio {
             self.objects.end_interaction();
         }
         let action = self
-            .toolbar(ui, bar)
+            .toolbar(ui, bar, frame)
             .or_else(|| ProjectAction::shortcut(ui));
         let action = if close_requested {
             Some(ProjectAction::Quit)
@@ -610,7 +648,7 @@ impl eframe::App for Studio {
             status.right_top() - vec2(0., 2.),
         );
         self.objects.retain(&self.graph);
-        let nodes_hovered = self.panels(ui, panels);
+        let panel_hint = self.panels(ui, panels);
         self.rename.finish(&ctx, &mut self.graph, &self.selected);
         if close_requested && (self.dirty() || self.project.pending.is_some()) {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
@@ -619,7 +657,7 @@ impl eframe::App for Studio {
             self.project_action(action, &ctx);
         }
         self.update_project_title(&ctx);
-        self.status(ui, status, nodes_hovered);
+        self.status(ui, status, panel_hint);
         self.save_prompt(&ctx);
 
         Window::new("uv3D controls")
@@ -632,6 +670,11 @@ impl eframe::App for Studio {
                 ui.spacing_mut().item_spacing.y = 3.;
                 ui.label("Ctrl+N starts a blank project. Ctrl+O opens a project. File lists recent projects.");
                 ui.label("Ctrl+S saves the project. Ctrl+Shift+S saves to a new .uv file.");
+                ui.strong("Node Properties");
+                ui.label("Hover over a parameter to copy with Ctrl+C, paste with Ctrl+V or reset with Backspace.");
+                ui.label("Click a numeric field and enter an expression such as (2 + 3) / 4 or sin(pi / 2).");
+                ui.label("Drag vertically across numeric fields to select them. Drag sideways to adjust them together.");
+                ui.label("Release after selecting to type one value for all selected fields. Enter confirms and Esc cancels.");
                 ui.strong("3D Viewport");
                 ui.label("Click a mesh to select its node. Tab switches Object and Edit modes.");
                 ui.label("1 selects vertices, 2 edges and 3 faces. A selects all, Ctrl+I inverts and Alt+A clears.");
@@ -647,14 +690,15 @@ impl eframe::App for Studio {
                 ui.label("On a Transform node, Object Mode changes its existing transform.");
                 ui.label("In Transform Edit Mode, G moves the pivot and R rotates it. S is disabled.");
                 ui.label("Repeat the axis to switch Global / Local. A third press clears the constraint.");
-                ui.label("Type meters, degrees or a scale factor. Tab advances to the next axis.");
+                ui.label("Type a number or expression like 360/8. Tab advances to the next axis.");
                 ui.label("Shift+Tab toggles snapping. Hold Ctrl during a transform to invert it.");
                 ui.label("The magnet menu offers increments, vertices, edges, midpoints and faces.");
                 ui.label("Click or Enter confirms. Right-click or Esc cancels. Delete clears the value.");
                 ui.label("Pick a tool on the left and drag a gizmo handle. Click the tool again to hide it.");
-                ui.label("Attribute reads a mesh from its green input. Its orange output masks Transform.");
+                ui.label("Vertex, Edge and Face Attribute take a mesh and output a mask for Transform.");
                 ui.label("In Attribute Edit Mode, Enter assigns a value and Delete removes it.");
                 ui.label("Paint Mode offers Draw, Add, Subtract and Smooth. Hold Shift to smooth or Ctrl to erase.");
+                ui.label("Paint follows connected faces around corners. A gap stops the brush.");
                 ui.label("Combine X, Y and Z to mirror strokes. Open Falloff to choose or edit a curve.");
                 ui.label("F adjusts brush radius and Shift+F adjusts strength. Click to accept or Esc to cancel.");
                 ui.label("Choose a pivot beside Global / Local. Shift-right-click places the 3D cursor.");
@@ -666,7 +710,14 @@ impl eframe::App for Studio {
                 ui.label("Drag a box to select. Shift-click toggles a node. Shift-drag adds a box.");
                 ui.label("Drag any selected node to move the group. Shift+D duplicates it. Del deletes it.");
                 ui.label("Middle- or right-drag to pan. Scroll to zoom. Tab or right-click opens node search.");
-                ui.label("Save Attribute writes a mask to JSON. Load Attribute reads it onto a matching mesh.");
+                ui.label("Convert Attribute averages connected elements on a new domain.");
+                ui.label("Select two attributes in A, B order and add Attribute Math to combine their weights.");
+                ui.label("Enter a number on an empty input. Two mesh attributes need matching domains and geometry.");
+                ui.label("Invert Attribute computes 1 − weight. Click and drag points on Remap Attribute’s curve.");
+                ui.label("Use Load OBJ or Save OBJ in Node Properties to import or export a mesh.");
+                ui.label("Blue means 0, green means 0.5 and red means 1.");
+                ui.label("Smooth Attribute blends neighboring weights. Select it to preview the result.");
+                ui.label("Choose the matching Vertex, Edge or Face Save and Load nodes for JSON files.");
                 ui.label("Type to filter, use the arrow keys to choose, then press Enter.");
                 ui.label("After Tab or Shift+D, left-click to place. Right-click or Esc cancels.");
                 ui.label(

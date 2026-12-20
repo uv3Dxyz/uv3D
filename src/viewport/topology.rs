@@ -1,4 +1,4 @@
-//! Selection walks use the quad mesh of one evaluated part. Indices stay
+//! Selection walks use the polygon edges of one evaluated part. Indices stay
 //! local to that part, even when a Join uses the same source several times.
 use super::elements::{Edit, Range, ranges};
 use crate::{
@@ -6,6 +6,7 @@ use crate::{
     graph::{Element, MeshKey, NodeId, Part, Scene},
 };
 use eframe::egui::emath::OrderedFloat;
+#[cfg(test)]
 use glam::Vec3;
 use std::{
     cmp::Reverse,
@@ -29,7 +30,7 @@ struct Topology {
     incident: Vec<Vec<usize>>,
     // For each edge, the incident faces and the opposite edge in each.
     across: Vec<Vec<(usize, usize)>>,
-    quads: Vec<[usize; 4]>,
+    quads: Vec<Vec<usize>>,
 }
 
 impl Hidden {
@@ -38,7 +39,7 @@ impl Hidden {
         if !self.vertices.contains(&true) && !self.edges.contains(&true) {
             return true;
         }
-        let part = Part::new(0, 0, Vec::new(), shape, Default::default());
+        let part = Part::new(0, 0, Vec::new(), shape.clone(), Default::default());
         let range = Range {
             part: &part,
             first: 0,
@@ -54,6 +55,26 @@ impl Hidden {
             }
         })
     }
+}
+
+// Attribute conversion uses all boundary edges, including hidden ones.
+pub(super) fn face_edges(part: Range<'_>, mesh: &Mesh) -> Vec<Vec<usize>> {
+    let key = |a: usize, b: usize| [a.min(b), a.max(b)];
+    let mut by_pair = HashMap::with_capacity(part.len(Element::Edge));
+    for edge in 0..part.len(Element::Edge) {
+        let [a, b, _, _] = part.vertices(mesh, Element::Edge, edge);
+        by_pair.insert(key(a, b), edge);
+    }
+    (0..part.len(Element::Face))
+        .map(|face| {
+            let [a, b, c, d] = part.vertices(mesh, Element::Face, face);
+            [[a, b], [b, c], [c, d], [d, a]]
+                .into_iter()
+                .filter(|[u, v]| u != v)
+                .map(|[u, v]| by_pair[&key(u, v)])
+                .collect()
+        })
+        .collect()
 }
 
 impl Topology {
@@ -73,14 +94,11 @@ impl Topology {
     }
 
     fn new(part: Range<'_>, mesh: &Mesh) -> Self {
-        let key = |[a, b]: [usize; 2]| [a.min(b), a.max(b)];
         let mut incident = vec![Vec::new(); part.len(Element::Vertex)];
-        let mut by_pair = HashMap::with_capacity(part.len(Element::Edge));
         let edges = (0..part.len(Element::Edge))
             .map(|edge| {
                 let [a, b, _, _] = part.vertices(mesh, Element::Edge, edge);
                 let pair = [a - part.first, b - part.first];
-                by_pair.insert(key(pair), edge);
                 for v in pair {
                     incident[v].push(edge);
                 }
@@ -88,18 +106,17 @@ impl Topology {
             })
             .collect::<Vec<_>>();
         let mut across = vec![Vec::new(); edges.len()];
-        let quads = (0..part.len(Element::Face))
-            .map(|face| {
-                let [a, b, c, d] = part
-                    .vertices(mesh, Element::Face, face)
-                    .map(|v| v - part.first);
-                let quad = [[a, b], [b, c], [c, d], [d, a]].map(|pair| by_pair[&key(pair)]);
-                for i in 0..4 {
-                    across[quad[i]].push((face, quad[(i + 2) % 4]));
-                }
-                quad
-            })
-            .collect();
+        let quads = face_edges(part, mesh);
+        for (face, quad) in quads.iter().enumerate() {
+            for (i, &edge) in quad.iter().enumerate() {
+                let opposite = if quad.len() == 4 {
+                    quad[(i + 2) % 4]
+                } else {
+                    edge
+                };
+                across[edge].push((face, opposite));
+            }
+        }
         Self {
             edges,
             incident,
@@ -172,7 +189,7 @@ impl Topology {
                 }
             }
             Element::Face => {
-                for edge in self.quads[i] {
+                for &edge in &self.quads[i] {
                     for &(other, _) in &self.across[edge] {
                         if other != i {
                             visit(other, edge);
@@ -278,12 +295,7 @@ impl Topology {
         // via their shared vertex or edge midpoint so folds cannot offer
         // a straight-line shortcut through empty space.
         let center = |kind, i| {
-            let p = part
-                .vertices(mesh, kind, i)
-                .map(|v| Vec3::from(mesh.vertices[v].position))
-                .into_iter()
-                .sum::<Vec3>()
-                * 0.25;
+            let p = mesh.center(part.vertices(mesh, kind, i));
             part.part.model.transform_vector3(p)
         };
         let connector = if domain == Element::Edge {

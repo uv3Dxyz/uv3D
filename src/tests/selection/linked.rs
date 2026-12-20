@@ -9,7 +9,7 @@ fn displayed(h: &mut Harness) -> (usize, usize, usize) {
     assert!(
         mesh.indices
             .iter()
-            .chain(&mesh.edges)
+            .chain(mesh.edges.iter())
             .chain(&mesh.highlights)
             .all(|&i| (i as usize) < mesh.vertices.len())
     );
@@ -222,7 +222,7 @@ fn invalid_hidden_connections_are_rejected_on_load() {
 #[test]
 fn attribute_edit_hides_assigned_geometry_without_erasing_values() {
     let mut h = transforms::cube();
-    let id = h.add("Attribute");
+    let id = h.add("Face Attribute");
     h.click(h.label("Edit Mode"));
     h.frame(vec![Event::PointerMoved(pos2(435., 568.))]);
     h.key(Key::Num3, Modifiers::NONE);
@@ -235,7 +235,7 @@ fn attribute_edit_hides_assigned_geometry_without_erasing_values() {
     let a = h.studio.graph.attribute(id).unwrap();
     let mesh = h.studio.objects.display_mesh(&scene, Some(id), Some(a));
     assert_eq!(mesh.indices.len(), 6);
-    assert_eq!(mesh.highlights, mesh.indices);
+    assert_eq!(mesh.highlights, *mesh.indices);
     h.key(Key::A, Modifiers::NONE);
     h.key(Key::Delete, Modifiers::NONE);
     assert_eq!(h.studio.graph.attribute(id).unwrap().count(), 5);

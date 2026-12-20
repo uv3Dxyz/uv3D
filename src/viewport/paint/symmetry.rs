@@ -1,7 +1,7 @@
 use super::{Brush, Mesh, PartRange, Picker, Values};
 use crate::graph::{Element, Scene};
 use crate::ui;
-use crate::viewport::pick::{BrushTarget, View};
+use crate::viewport::pick::{SurfaceBrush, View};
 use eframe::egui::*;
 use glam::{Mat4, Vec3};
 
@@ -44,6 +44,7 @@ impl Brush {
             );
             let response = ui::hit(ui, rect, ("Paint symmetry", name))
                 .on_hover_text(format!("Mirror strokes across local {name} = 0"));
+            ui::toggle_shortcuts(ui, rect, &mut self.symmetry[i], false);
             if response.clicked() {
                 self.symmetry[i] ^= true;
                 ui.ctx().request_repaint();
@@ -88,6 +89,7 @@ impl Brush {
 
 pub(super) struct Mirrors {
     views: Vec<Picker>,
+    surface: SurfaceBrush,
     inverse: Mat4,
     axes: [bool; 3],
 }
@@ -102,13 +104,14 @@ impl Mirrors {
             .collect();
         Self {
             views,
+            surface: SurfaceBrush::new(picker.mesh()),
             inverse: frame.inverse(),
             axes,
         }
     }
 
     pub fn sample(
-        &self,
+        &mut self,
         source: &Picker,
         scene: &Scene,
         domain: Element,
@@ -116,20 +119,28 @@ impl Mirrors {
         end: Pos2,
         radius: f32,
     ) -> Values {
-        let mut hits = source.brush(scene, domain, start, end, radius, BrushTarget::Paint);
-        for mirror in &self.views {
-            for (key, values) in mirror.brush(
-                scene,
-                domain,
-                start,
-                end,
-                radius,
-                BrushTarget::Mirror(source),
-            ) {
-                let part = hits.entry(key).or_default();
-                for (i, proximity) in values {
-                    let best = part.entry(i).or_default();
-                    *best = best.max(proximity);
+        let mut hits = Values::new();
+        let delta = start.distance(end);
+        let steps = (delta / (radius * 0.35).min(8.)).ceil() as usize;
+        for i in 0..=steps {
+            let pos = start.lerp(end, i as f32 / steps.max(1) as f32);
+            let Some(contact) = source.contact(pos) else {
+                continue;
+            };
+            let size = contact.scale * radius;
+            self.surface
+                .dab(source, scene, domain, contact, size, &mut hits);
+            for mirror in &self.views {
+                if let Some(mut other) = mirror.contact(pos)
+                    && other.world.distance(contact.world) <= size
+                {
+                    // Reflected quads may use the opposite triangle diagonal.
+                    // Share the center when both intersections coincide to subpixel precision.
+                    if other.world.distance(contact.world) < contact.scale * 0.001 {
+                        other.world = contact.world;
+                    }
+                    self.surface
+                        .dab(mirror, scene, domain, other, size, &mut hits);
                 }
             }
         }
@@ -143,11 +154,7 @@ impl Mirrors {
             return i;
         }
         let indices = part.vertices(mesh, domain, i as usize);
-        let center = indices
-            .into_iter()
-            .map(|v| Vec3::from(mesh.vertices[v].position))
-            .sum::<Vec3>()
-            * 0.25;
+        let center = mesh.center(indices);
         let point = self
             .inverse
             .transform_point3(part.part.model.transform_point3(center));

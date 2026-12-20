@@ -203,19 +203,10 @@ struct Numbers {
 }
 
 impl Numbers {
-    fn push(&mut self, c: char) {
-        let s = &mut self.fields[self.index];
-        match c {
-            '0'..='9' if s.len() < 14 => s.push(c),
-            '.' | ',' if !s.contains('.') => s.push('.'),
-            '-' | '−' if s.starts_with('-') => {
-                s.remove(0);
-            }
-            '-' | '−' => s.insert(0, '-'),
-            '+' if s.starts_with('-') => {
-                s.remove(0);
-            }
-            _ => {}
+    fn push(&mut self, text: &str) {
+        let field = &mut self.fields[self.index];
+        if field.len() + text.len() <= 128 {
+            field.push_str(text);
         }
     }
 
@@ -227,10 +218,17 @@ impl Numbers {
         if self.fields[slot].is_empty() {
             return Some(if tool == Tool::Scale { 1. } else { 0. });
         }
-        self.fields[slot]
-            .parse::<f32>()
-            .ok()
-            .filter(|n| n.is_finite() && n.abs() <= tool.limit())
+        let text = self.fields[slot].trim();
+        // Keep the existing sign shortcut after a plain number. A following
+        // operand turns the same keystroke into subtraction or addition.
+        let number = if let Some(prefix) = text.strip_suffix(['-', '−', '+'])
+            && let Ok(v) = prefix.replace('−', "-").replace(',', ".").parse::<f64>()
+        {
+            if text.ends_with('+') { v.abs() } else { -v }
+        } else {
+            crate::ui::evaluate_number(text)?
+        };
+        (number.is_finite() && number.abs() <= f64::from(tool.limit())).then_some(number as f32)
     }
 
     fn valid(&self, tool: Tool) -> bool {
@@ -317,19 +315,27 @@ impl Operation {
         }
     }
 
-    pub fn input(&mut self, events: &[Event]) {
-        // Native input normally reports both a physical keystroke and text.
-        // Prefer text for locale-specific decimal and keypad handling.
-        let text_input = events.iter().any(|event| {
-            matches!(event, Event::Text(s) if s.contains(|c: char| c.is_ascii_digit() || ".,-−+".contains(c)))
-        });
+    pub fn input(&mut self, events: &[Event], starting: bool) {
+        // Native input sends both a physical keystroke and text. Keep the
+        // opening transform shortcut and axis keys out of the expression.
+        let mut opening = starting && !self.drag;
+        let text_input = events.iter().any(|e| matches!(e, Event::Text(_)));
         for event in events {
             match event {
-                Event::Text(s) | Event::Paste(s) => {
-                    for c in s.chars() {
-                        self.numbers.push(c);
+                Event::Text(text) => {
+                    let is_tool = opening
+                        && matches!(
+                            (self.tool, text.as_str()),
+                            (Tool::Move, "g" | "G")
+                                | (Tool::Rotate, "r" | "R")
+                                | (Tool::Scale, "s" | "S")
+                        );
+                    opening = false;
+                    if !is_tool && !matches!(text.as_str(), "x" | "X" | "y" | "Y" | "z" | "Z") {
+                        self.numbers.push(text);
                     }
                 }
+                Event::Paste(text) => self.numbers.push(text.trim()),
                 Event::Key {
                     key,
                     pressed: true,
@@ -373,8 +379,9 @@ impl Operation {
                             }
                             _ if !text_input => {
                                 let key = key.symbol_or_name();
-                                if key.chars().count() == 1 {
-                                    self.numbers.push(key.chars().next().unwrap());
+                                if key.chars().count() == 1 && "0123456789.,-−+*/%^()".contains(key)
+                                {
+                                    self.numbers.push(key);
                                 }
                             }
                             _ => {}

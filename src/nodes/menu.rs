@@ -1,6 +1,6 @@
 use crate::{
     geometry::{Primitive, Tube},
-    graph::Kind,
+    graph::{Element, Kind},
     ui::*,
 };
 use eframe::egui::*;
@@ -79,7 +79,7 @@ impl NodeMenu {
         }
         let mut popup = Popup::from_toggle_button_response(&add)
             .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
-            .width(268.);
+            .width(306.);
         if let Some(position) = self.at {
             popup = popup.at_position(position);
         }
@@ -90,7 +90,7 @@ impl NodeMenu {
     }
 
     fn search(&mut self, ui: &mut Ui, opening: bool) -> Option<Kind> {
-        ui.set_width(254.);
+        ui.set_width(292.);
         let field = ui.make_persistent_id("node search");
         let (up, down, enter) = ui.input_mut(|i| {
             (
@@ -129,14 +129,26 @@ impl NodeMenu {
             Kind::Transform(Default::default()),
             Kind::JoinMesh,
             Kind::Material(Default::default()),
-            Kind::Attribute(Default::default()),
-            Kind::SaveAttribute(None),
-            Kind::LoadAttribute(None),
         ]
         .into_iter()
+        .chain(Element::ALL.map(Kind::attribute))
+        .chain([
+            Kind::ConvertAttribute(Element::Vertex),
+            Kind::AttributeMath(Default::default()),
+            Kind::InvertAttribute,
+            Kind::RemapAttribute(Default::default()),
+            Kind::SmoothAttribute(Default::default()),
+        ])
+        .chain(Element::ALL.map(Kind::save))
+        .chain(Element::ALL.map(Kind::load))
+        .chain([Kind::Source(Primitive::Obj(None)), Kind::SaveObj(None)])
         .filter(|kind| {
             let name = kind.name().to_ascii_lowercase();
             name.replace(' ', "").contains(&query)
+                || self
+                    .query
+                    .split_whitespace()
+                    .all(|word| name.contains(&word.to_ascii_lowercase()))
                 || name
                     .split_whitespace()
                     .filter_map(|word| word.chars().next())
@@ -145,6 +157,7 @@ impl NodeMenu {
         .collect::<Vec<_>>();
         results.sort_by_key(|kind| !kind.name().replace(' ', "").eq_ignore_ascii_case(&query));
         let count = results.len();
+        self.index = self.index.min(count.saturating_sub(1));
         if count == 0 {
             ui.add_sized([ui.available_width(), 35.], Label::new("No matching nodes"));
             return None;
@@ -157,22 +170,33 @@ impl NodeMenu {
         }
         let mut choice = enter.then(|| results[self.index].clone());
         ui.spacing_mut().item_spacing.y = 2.;
-        for (index, kind) in results.into_iter().enumerate() {
-            let (r, row) = ui.allocate_exact_size(vec2(ui.available_width(), 30.), Sense::click());
-            let row = row.on_hover_cursor(CursorIcon::PointingHand);
-            if row.hovered() && ui.input(|i| i.pointer.delta() != Vec2::ZERO) {
-                self.index = index;
-            }
-            let p = ui.painter();
-            let (icon, accent, category) = kind.style();
-            highlight(p, &row, self.index == index);
-            icon.draw(p, r.left_center() + vec2(17., 0.), 17., accent);
-            label(p, r.left_center() + vec2(34., 0.), kind.name(), 14., TEXT);
-            right(p, r.right_center() - vec2(9., 0.), category, 12., MUTED);
-            if row.clicked() {
-                choice = Some(kind);
-            }
-        }
+        let height =
+            (count as f32 * 30. - 2.).min((ui.ctx().content_rect().height() - 85.).max(120.));
+        ScrollArea::vertical()
+            .min_scrolled_height(height)
+            .max_height(height)
+            .show(ui, |ui| {
+                for (index, kind) in results.into_iter().enumerate() {
+                    let (r, row) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), 28.), Sense::click());
+                    let row = row.on_hover_cursor(CursorIcon::PointingHand);
+                    if row.hovered() && ui.input(|i| i.pointer.delta() != Vec2::ZERO) {
+                        self.index = index;
+                    }
+                    let p = ui.painter();
+                    let (icon, accent, category) = kind.style();
+                    highlight(p, &row, self.index == index);
+                    icon.draw(p, r.left_center() + vec2(17., 0.), 17., accent);
+                    label(p, r.left_center() + vec2(34., 0.), kind.name(), 14., TEXT);
+                    right(p, r.right_center() - vec2(9., 0.), category, 12., MUTED);
+                    if self.index == index && (up || down || opening || search.changed()) {
+                        row.scroll_to_me(None);
+                    }
+                    if row.clicked() {
+                        choice = Some(kind);
+                    }
+                }
+            });
         if choice.is_some() {
             search.surrender_focus();
             ui.close();

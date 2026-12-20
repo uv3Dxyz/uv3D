@@ -75,10 +75,10 @@ fn mesh_vs(@location(0) position: vec3f, @location(1) normal: vec3f, @location(2
 }
 
 fn weight_color(w: f32) -> vec3f {
-    let blue = vec3f(0.19, 0.26, 0.55);
-    let aqua = vec3f(0.08, 0.86, 0.81);
-    let yellow = vec3f(1.0, 0.94, 0.36);
-    return mix(mix(blue, aqua, saturate(2. * w)), yellow, saturate(2. * w - 1.));
+    // Four intervals match the blue, cyan, green, yellow and red legend.
+    let t = saturate(w) * 4.0;
+    let rgb = saturate(vec3f(t - 2.0, 2.0 - abs(t - 2.0), 2.0 - t));
+    return mix(vec3f(0.04, 0.07, 0.04), vec3f(1.0), rgb);
 }
 
 @fragment

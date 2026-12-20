@@ -52,27 +52,27 @@ impl Snapping {
             ui.separator();
             if self.mode == SnapMode::Increment {
                 ui.strong("Increments");
-                for (title, value, step, unit, max) in [
-                    ("Move", &mut self.distance, 0.01, " m", 10000.),
-                    ("Rotate", &mut self.angle, 0.5, "°", 180.),
-                    ("Scale", &mut self.scale, 0.01, "×", 1000.),
+                let defaults = Self::default();
+                let mut fields = Parameters::begin(ui);
+                for (title, value, default, step, unit, max) in [
+                    (
+                        "Move",
+                        &mut self.distance,
+                        defaults.distance,
+                        0.01,
+                        " m",
+                        10000.,
+                    ),
+                    ("Rotate", &mut self.angle, defaults.angle, 0.5, "°", 180.),
+                    ("Scale", &mut self.scale, defaults.scale, 0.01, "×", 1000.),
                 ] {
                     ui.horizontal(|ui| {
                         ui.add_sized([74., 24.], Label::new(title));
-                        let before = *value;
-                        ui.add_sized(
-                            [108., 24.],
-                            DragValue::new(value)
-                                .speed(step)
-                                .range(0.001..=max)
-                                .max_decimals(3)
-                                .suffix(unit),
-                        );
-                        if !value.is_finite() {
-                            *value = before;
-                        }
+                        let (_, rect) = ui.allocate_space(vec2(108., 24.));
+                        fields.number(ui, rect, value, default, 0.001..=max, (step, 3, unit));
                     });
                 }
+                fields.finish(ui);
                 ui.separator();
             }
             ui.weak("Hold Ctrl to invert snapping");
@@ -125,9 +125,15 @@ impl Overlays {
         dropdown(ui, at, "Viewport overlays").show(|ui| {
             ui.set_min_width(161.);
             ui.strong("Viewport Overlays");
-            ui.checkbox(&mut self.general, "General Info");
-            ui.checkbox(&mut self.statistics, "Statistics");
-            ui.checkbox(&mut self.performance, "Performance");
+            let defaults = Self::default();
+            for (name, value, default) in [
+                ("General Info", &mut self.general, defaults.general),
+                ("Statistics", &mut self.statistics, defaults.statistics),
+                ("Performance", &mut self.performance, defaults.performance),
+            ] {
+                let check = ui.checkbox(value, name);
+                toggle_shortcuts(ui, check.rect, value, default);
+            }
         });
     }
 
@@ -174,6 +180,13 @@ impl Settings {
             response
         };
         let orientation = button(0., 87., self.orientation.name(), "Transform orientation");
+        choice_shortcuts(
+            ui,
+            orientation.rect,
+            &mut self.orientation,
+            &[Orientation::Global, Orientation::Local],
+            Orientation::name,
+        );
         Popup::menu(&orientation).show(|ui| {
             ui.strong("Transform orientation");
             for mode in [Orientation::Global, Orientation::Local] {
@@ -181,6 +194,18 @@ impl Settings {
             }
         });
         let pivot = button(92., 148., self.pivot.name(), "Transform pivot point");
+        choice_shortcuts(
+            ui,
+            pivot.rect,
+            &mut self.pivot,
+            &[
+                Pivot::Median,
+                Pivot::Individual,
+                Pivot::Active,
+                Pivot::Cursor,
+            ],
+            Pivot::name,
+        );
         Popup::menu(&pivot)
             .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
@@ -202,23 +227,22 @@ impl Settings {
                 ui.separator();
                 ui.strong("Cursor position");
                 ui.label("Shift + right-click to place");
+                let mut fields = Parameters::begin(ui);
                 for (i, label) in NAMES.into_iter().enumerate() {
                     ui.horizontal(|ui| {
                         ui.add_sized([22., 24.], Label::new(label));
-                        let before = self.cursor[i];
-                        ui.add_sized(
-                            [144., 24.],
-                            DragValue::new(&mut self.cursor[i])
-                                .speed(0.01)
-                                .range(-10000.0..=10000.)
-                                .fixed_decimals(3)
-                                .suffix(" m"),
+                        let (_, rect) = ui.allocate_space(vec2(144., 24.));
+                        fields.number(
+                            ui,
+                            rect,
+                            &mut self.cursor[i],
+                            0.,
+                            -10000.0..=10000.,
+                            (0.01, 3, " m"),
                         );
-                        if !self.cursor[i].is_finite() {
-                            self.cursor[i] = before;
-                        }
                     });
                 }
+                fields.finish(ui);
                 if ui.button("Reset cursor to origin").clicked() {
                     self.cursor = Vec3::ZERO;
                 }

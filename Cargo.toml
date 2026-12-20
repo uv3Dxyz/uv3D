@@ -5,14 +5,18 @@ edition = "2024"
 rust-version = "1.95"
 
 [dependencies]
+ahash = "0.8"
 bytemuck = { version = "1.25", features = ["derive"] }
-eframe = { version = "0.38", default-features = false, features = ["default_fonts", "wgpu_no_default_features", "x11", "wayland"] }
+eframe = { version = "0.38", default-features = false, features = ["clipboard", "default_fonts", "wgpu_no_default_features", "x11", "wayland"] }
 glam = { version = "0.30", features = ["serde"] }
+itoa = "1"
 rfd = "0.16"
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
+smallvec = "1"
 tempfile = "3"
 wgpu = { version = "30", default-features = false, features = ["vulkan", "wgsl"] }
+zmij = "1"
 
 [profile.dev]
 debug = 1

@@ -1,18 +1,21 @@
 mod controls;
 mod elements;
 pub(crate) use elements::{MeshCache, Values, ranges};
+mod filters;
 mod gizmo;
 mod objects;
 mod operation;
 mod paint;
 mod pick;
 mod selection;
+mod smooth;
 mod snap;
 mod topology;
 mod visibility;
 use eframe::egui::*;
 use glam::{Mat4, Vec3};
 pub use objects::{Mode, Objects, SavedTools};
+pub(crate) use paint::Brush;
 use pick::View;
 use std::f32::consts::FRAC_PI_2;
 
@@ -52,7 +55,7 @@ impl Viewport {
         if !self.target.is_finite()
             || !self.pitch.is_finite()
             || !self.yaw.is_finite()
-            || !(0.1..=150.).contains(&self.distance)
+            || !(0.001..=1e7).contains(&self.distance)
         {
             return Err("Invalid viewport camera.");
         }
@@ -75,7 +78,7 @@ impl Viewport {
         };
         self.target = center;
         self.distance =
-            (radius * 1.1 / ((Self::FOV * 0.5).sin() * aspect.min(1.))).clamp(0.1, 150.);
+            (radius * 1.1 / ((Self::FOV * 0.5).sin() * aspect.min(1.))).clamp(0.001, 1e7);
     }
 
     fn view(&self, body: Rect) -> View {
@@ -83,11 +86,15 @@ impl Viewport {
         let (right, up, back) = self.axes();
         let eye = self.target + back * self.distance;
         let view = Mat4::look_at_rh(eye, self.target, up);
+        let near = (self.distance * 0.001)
+            .min(0.01)
+            .max(self.distance * 0.00005);
+        let far = (self.distance * 4.).max(500.);
         let proj = if self.ortho {
             let h = self.distance * (Self::FOV * 0.5).tan();
-            Mat4::orthographic_rh(-h * aspect, h * aspect, -h, h, 0.01, 500.)
+            Mat4::orthographic_rh(-h * aspect, h * aspect, -h, h, near, far)
         } else {
-            Mat4::perspective_rh(Self::FOV, aspect, 0.01, 500.)
+            Mat4::perspective_rh(Self::FOV, aspect, near, far)
         };
         View {
             rect: body,
@@ -147,6 +154,11 @@ impl Viewport {
             ui.selectable_value(&mut self.ortho, true, "Orthographic");
         });
 
+        let filter_id = selected.last().copied().filter(|&id| {
+            graph
+                .get(id)
+                .is_some_and(|node| node.kind.attribute_filter())
+        });
         let active = selected.last().copied().filter(|&id| {
             if objects.selecting_objects() {
                 return false;
@@ -160,37 +172,45 @@ impl Viewport {
             active.is_some_and(|id| !is_attribute || graph.get(id).unwrap().inputs[0].is_some());
         let mode = active.map_or(Mode::Object, |id| objects.mode(id));
         let editing = mode != Mode::Object;
-        let button = hit(
-            ui,
-            Rect::from_center_size(head.left_center() + vec2(start + 197., 0.), vec2(122., 28.)),
-            "object mode",
-        )
-        .on_hover_text(if is_attribute && !editable {
-            "Connect a mesh to the green input."
-        } else if active.is_some() {
-            "Switch mode  (Tab)"
-        } else {
-            "Select an object to edit it"
-        });
-        let color = highlight(p, &button, editing);
-        label(
-            p,
-            button.rect.left_center() + vec2(9., 0.),
-            mode.name(),
-            14.,
-            color,
-        );
-        Icon::Down.draw(p, button.rect.right_center() - vec2(14., 0.), 14., color);
         let mut next = mode;
-        Popup::menu(&button).show(|ui| {
-            ui.selectable_value(&mut next, Mode::Object, Mode::Object.name());
-            ui.add_enabled_ui(editable, |ui| {
-                ui.selectable_value(&mut next, Mode::Edit, Mode::Edit.name());
-                if is_attribute {
-                    ui.selectable_value(&mut next, Mode::Paint, Mode::Paint.name());
-                }
+        let mode_rect =
+            Rect::from_center_size(head.left_center() + vec2(start + 197., 0.), vec2(122., 28.));
+        if filter_id.is_some() {
+            label(
+                p,
+                mode_rect.left_center() + vec2(9., 0.),
+                "Preview",
+                14.,
+                MUTED,
+            );
+        } else {
+            let button =
+                hit(ui, mode_rect, "object mode").on_hover_text(if is_attribute && !editable {
+                    "Connect a mesh to the green input."
+                } else if active.is_some() {
+                    "Switch mode  (Tab)"
+                } else {
+                    "Select an object to edit it"
+                });
+            let color = highlight(p, &button, editing);
+            label(
+                p,
+                button.rect.left_center() + vec2(9., 0.),
+                mode.name(),
+                14.,
+                color,
+            );
+            Icon::Down.draw(p, button.rect.right_center() - vec2(14., 0.), 14., color);
+            Popup::menu(&button).show(|ui| {
+                ui.selectable_value(&mut next, Mode::Object, Mode::Object.name());
+                ui.add_enabled_ui(editable, |ui| {
+                    ui.selectable_value(&mut next, Mode::Edit, Mode::Edit.name());
+                    if is_attribute {
+                        ui.selectable_value(&mut next, Mode::Paint, Mode::Paint.name());
+                    }
+                });
             });
-        });
+        }
         let shortcuts = ui.is_enabled()
             && ui.rect_contains_pointer(rect)
             && !Popup::is_any_open(ui.ctx())
@@ -234,7 +254,7 @@ impl Viewport {
         let painting = attribute.is_some() && next == Mode::Paint;
         let pivot_edit =
             edit.is_some_and(|id| matches!(graph.get(id).unwrap().kind, Kind::Transform(_)));
-        let mut scene = graph.viewport_scene(edit, &[]);
+        let mut scene = graph.viewport_scene(edit.or(filter_id), &[]);
         let pos = |dx| head.right_center() - vec2(dx, 0.);
         if tool(
             ui,
@@ -277,7 +297,10 @@ impl Viewport {
         };
         let fit = tool(ui, pos(17.), Icon::Fit, fit_hint, false);
         let response = ui.interact(body, Id::unique("orbit"), Sense::click_and_drag());
-        if fit.clicked()
+        if ui
+            .data_mut(|d| d.remove_temp::<bool>(Id::unique("frame imported mesh")))
+            .unwrap_or(false)
+            || fit.clicked()
             || (edit.is_none() && objects.selection.uses_gizmo() && response.double_clicked())
         {
             self.frame(&scene, aspect);
@@ -286,7 +309,7 @@ impl Viewport {
             let shortcuts = !ui.ctx().egui_wants_keyboard_input();
             ui.input(|i| {
                 self.distance =
-                    (self.distance * (-i.smooth_scroll_delta().y * 0.0025).exp()).clamp(0.1, 150.);
+                    (self.distance * (-i.smooth_scroll_delta().y * 0.0025).exp()).clamp(0.001, 1e7);
                 if shortcuts && i.modifiers.shift_only() && i.key_pressed(Key::G) {
                     self.grid = !self.grid;
                 }
@@ -301,8 +324,8 @@ impl Viewport {
             });
         }
         let delta = response.drag_delta();
-        let interacting =
-            objects.interact(&response, &self.view(body), &mut scene, graph, selected);
+        let interacting = filter_id.is_none()
+            && objects.interact(&response, &self.view(body), &mut scene, graph, selected);
         if !interacting && response.dragged_by(PointerButton::Middle) {
             if ui.input(|i| i.modifiers.shift) {
                 let (right, up, _) = self.axes();
@@ -322,14 +345,29 @@ impl Viewport {
             && edit.is_some_and(|id| objects.domain(id) == Element::Vertex)
             && (self.wire || scene.counts().0 <= 128);
         let visible_edit = edit.filter(|_| overlays && (!painting || show_points));
-        let mesh = objects.display_mesh(
-            &scene,
-            edit.filter(|_| !painting),
-            attribute.and_then(|id| graph.attribute(id)),
-        );
+        let filtered = filter_id.and_then(|id| graph.evaluated_attribute(id).ok());
+        let preview = attribute
+            .and_then(|id| graph.attribute(id))
+            .or(filtered.as_deref());
+        let mesh = objects.display_mesh(&scene, edit.filter(|_| !painting), preview);
         let hidden_count = objects.hidden_count();
         let edge_count = mesh.edges.len() / 2;
-        let triangle_count = mesh.indices.len() / 3;
+        let face_count = mesh.indices.len() / 6;
+        // The scene already knows its triangle count. Only a hidden face
+        // changes it, even when a preview has split its vertex colors.
+        let triangle_count = if edit.is_some()
+            && !painting
+            && face_count != ranges(&scene).map(|r| r.len(Element::Face)).sum::<usize>()
+        {
+            mesh.indices
+                .as_chunks::<6>()
+                .0
+                .iter()
+                .map(|q| if q[2] == q[5] { 1usize } else { 2 })
+                .sum()
+        } else {
+            scene.counts().1 as usize
+        };
         renderer::paint(
             &p,
             body,
@@ -343,16 +381,24 @@ impl Viewport {
                 wire: overlays
                     && (self.wire
                         || (xray && edit.is_none())
-                        || attribute.is_some_and(|id| objects.domain(id) == Element::Edge)),
-                selected: if overlays && !painting { selected } else { &[] },
+                        || preview.is_some_and(|a| a.domain == Element::Edge)),
+                selected: if overlays && !painting && filter_id.is_none() {
+                    selected
+                } else {
+                    &[]
+                },
                 edit: visible_edit,
-                domain: visible_edit
-                    .or(attribute.filter(|&id| objects.domain(id) == Element::Edge))
-                    .map(|id| objects.domain(id)),
+                domain: visible_edit.map(|id| objects.domain(id)).or_else(|| {
+                    preview
+                        .filter(|a| a.domain == Element::Edge)
+                        .map(|a| a.domain)
+                }),
             },
         );
         let view = self.view(body);
-        objects.overlay(&p, &view, &scene, selected, graph);
+        if filter_id.is_none() {
+            objects.overlay(&p, &view, &scene, selected, graph);
+        }
         let menus_in_header = head.width() >= 930.;
         let menus = if menus_in_header {
             head.left_center() + vec2(420., 0.)
@@ -365,18 +411,21 @@ impl Viewport {
             );
             at
         };
+        if let Some(a) = preview
+            && overlays
+            && objects.overlays.general
+        {
+            let height = if body.width() < 610. && objects.overlays.statistics {
+                44.
+            } else {
+                18.
+            };
+            paint::legend(&p, body.right_bottom() - vec2(16., height), a.data_type);
+        }
         if let Some(id) = attribute {
             let a = graph.attribute(id).unwrap();
             let brush = objects.brushes.get_mut(&id).unwrap();
             brush.menu(ui, menus, a.data_type, painting);
-            if overlays && objects.overlays.general {
-                let height = if body.width() < 610. && objects.overlays.statistics {
-                    44.
-                } else {
-                    18.
-                };
-                paint::legend(&p, body.right_bottom() - vec2(16., height), a.data_type);
-            }
             if let Some(control) = &objects.adjustment {
                 control.show(&p, *brush);
             } else if painting {
@@ -390,6 +439,14 @@ impl Viewport {
                 }
                 brush.cursor(&p, &response, a.data_type, objects.busy());
             }
+        } else if filter_id.is_some() {
+            label(
+                ui.painter(),
+                menus,
+                "Adjust weights in Node Properties",
+                13.,
+                MUTED,
+            );
         } else {
             objects.settings.menus(ui, menus);
             objects
@@ -399,14 +456,15 @@ impl Viewport {
         objects.overlays.menu(ui, menus + vec2(316., 0.));
         let extra_row = !menus_in_header && edit.is_some();
         let tools = body.left_top() + vec2(30., if extra_row { 128. } else { 94. });
-        if attribute.is_none()
+        if filter_id.is_none()
+            && attribute.is_none()
             && objects
                 .gizmo
                 .toolbar(ui, tools, objects.selection.uses_gizmo(), pivot_edit)
         {
             objects.selection.active = selection::SelectTool::Box;
         }
-        if !painting {
+        if !painting && filter_id.is_none() {
             let offset = if attribute.is_some() {
                 0.
             } else if pivot_edit {
@@ -426,12 +484,11 @@ impl Viewport {
             && let Some(node) = selected
                 .last()
                 .and_then(|&id| graph.get(id))
-                .filter(|n| n.mesh() || attribute.is_some())
+                .filter(|n| n.mesh() || preview.is_some())
         {
             let at = body.left_top() + vec2(16., 21.);
-            let mut name = if let Some(id) = attribute {
-                let a = graph.attribute(id).unwrap();
-                let count = if painting {
+            let mut name = if let Some(a) = preview {
+                let count = if painting || filter_id.is_some() {
                     format!("{} assigned", a.count())
                 } else {
                     format!("{} selected", objects.count())
@@ -490,9 +547,9 @@ impl Viewport {
                 Rect::from_min_size(row + vec2(74., -13.), vec2(94., 26.)),
             );
             let field = Rect::from_min_size(row + vec2(176., -13.), vec2(134., 26.));
-            brush
-                .falloff
-                .button(ui, field, graph.attribute(id).unwrap().data_type);
+            let data_type = graph.attribute(id).unwrap().data_type;
+            brush.falloff.shortcuts(ui, field, data_type);
+            brush.falloff.button(ui, field, data_type);
             row += if body.width() > 660. {
                 vec2(325., 0.)
             } else {
@@ -500,7 +557,7 @@ impl Viewport {
             };
         }
         if let Some(id) = edit
-            && graph.attribute(id).is_none_or(|a| a.parts.is_empty())
+            && graph.attribute(id).is_none()
         {
             let p = ui.painter();
             let at = if head.width() >= 1164. {
@@ -565,7 +622,7 @@ impl Viewport {
             let stats = [
                 (if compact_stats { "Verts" } else { "Vertices" }, v),
                 ("Edges", edge_count),
-                ("Faces", t / 2),
+                ("Faces", face_count),
                 (if compact_stats { "Tris" } else { "Triangles" }, t),
             ];
             for (i, (name, count)) in stats.into_iter().enumerate() {

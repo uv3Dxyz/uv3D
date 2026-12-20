@@ -1,11 +1,14 @@
+mod curve;
 use eframe::egui::*;
 use std::ops::RangeInclusive;
 
 use crate::{
     geometry::Primitive,
-    graph::{AttributeType, Element, Graph, Kind, NodeId, Orientation},
+    graph::{
+        AttributeType, Element, Graph, Kind, Material, MathOperation, NodeId, Orientation, Smooth,
+    },
     ui::*,
-    viewport::{Mode, Objects},
+    viewport::{Brush, Mode, Objects},
 };
 
 // A selection change can remove the text edit before it reports lost_focus.
@@ -37,6 +40,12 @@ impl Rename {
         self.draft = None;
         ctx.request_repaint();
     }
+}
+
+pub fn over_curve(ui: &Ui, node: NodeId) -> bool {
+    ui.ctx()
+        .read_response(Id::unique(("remap curve", node)))
+        .is_some_and(|r| ui.rect_contains_pointer(r.interact_rect))
 }
 
 pub fn show(
@@ -73,8 +82,11 @@ pub fn show(
             PURPLE,
         );
     }
-    if node.mesh()
-        && node.kind != Kind::JoinMesh
+    if (node.mesh() || node.kind.attribute_filter())
+        && !matches!(
+            node.kind,
+            Kind::JoinMesh | Kind::InvertAttribute | Kind::Source(Primitive::Obj(_))
+        )
         && tool(
             ui,
             head.right_center() - vec2(23., 0.),
@@ -150,27 +162,71 @@ pub fn show(
             if response.changed() {
                 rename.draft = Some((current, name));
             }
+            let filter = current_node.kind.attribute_filter();
+            let wired = [0, 1].map(|i| current_node.inputs.get(i).is_some_and(Option::is_some));
+            let from = if matches!(current_node.kind, Kind::ConvertAttribute(_)) {
+                current_node.inputs[0].and_then(|id| graph.attribute_domain(id))
+            } else {
+                None
+            };
+            let mut fields = Parameters::begin(ui);
             match &mut graph.get_mut(current).unwrap().kind {
+                Kind::Source(Primitive::Obj(_)) | Kind::SaveObj(_) => {
+                    obj_properties(ui, graph, current, objects)
+                }
                 Kind::Source(Primitive::Cube { size }) => {
-                    section(ui, "Geometry", |ui| distance(ui, "Size", size, 0.01..=50.));
+                    section(ui, "Geometry", |ui| {
+                        fields.distance(ui, "Size", size, Primitive::CUBE_SIZE, 0.01..=50.)
+                    });
                 }
                 Kind::Source(Primitive::Tube(shape)) => {
+                    let defaults = shape.defaults();
                     section(ui, "Geometry", |ui| {
-                        distance(ui, "Radius", &mut shape.radius, 0.10..=5.);
-                        distance(ui, "Tube radius", &mut shape.thickness, 0.02..=2.);
+                        fields.distance(
+                            ui,
+                            "Radius",
+                            &mut shape.radius,
+                            defaults.radius,
+                            0.10..=5.,
+                        );
+                        fields.distance(
+                            ui,
+                            "Tube radius",
+                            &mut shape.thickness,
+                            defaults.thickness,
+                            0.02..=2.,
+                        );
                         if shape.q > 0 {
-                            distance(ui, "Depth", &mut shape.height, 0.1..=4.);
+                            fields.distance(
+                                ui,
+                                "Depth",
+                                &mut shape.height,
+                                defaults.height,
+                                0.1..=4.,
+                            );
                         }
                     });
                     if shape.q > 0 {
                         section(ui, "Winding", |ui| {
-                            integer(ui, "Turns (P)", &mut shape.p, 1..=12);
-                            integer(ui, "Twists (Q)", &mut shape.q, 1..=16);
+                            fields.integer(ui, "Turns (P)", &mut shape.p, defaults.p, 1..=12);
+                            fields.integer(ui, "Twists (Q)", &mut shape.q, defaults.q, 1..=16);
                         });
                     }
                     section(ui, "Resolution", |ui| {
-                        integer(ui, "Path segments", &mut shape.segments, 16..=512);
-                        integer(ui, "Radial segments", &mut shape.sides, 3..=64);
+                        fields.integer(
+                            ui,
+                            "Path segments",
+                            &mut shape.segments,
+                            defaults.segments,
+                            16..=512,
+                        );
+                        fields.integer(
+                            ui,
+                            "Radial segments",
+                            &mut shape.sides,
+                            defaults.sides,
+                            3..=64,
+                        );
                     });
                 }
                 Kind::Transform(t) => {
@@ -180,29 +236,115 @@ pub fn show(
                         ui.colored_label(PINK, message);
                     }
                     let edit = objects.editing(current);
-                    let mut pivot_fields = |ui: &mut Ui| {
-                        location(ui, "Pivot Location", &mut t.pivot);
-                        rotation(ui, "Pivot Rotation", &mut t.pivot_rotation);
+                    let mut pivot_fields = |ui: &mut Ui, fields: &mut Parameters| {
+                        fields.location(ui, "Pivot Location", &mut t.pivot);
+                        fields.rotation(ui, "Pivot Rotation", &mut t.pivot_rotation);
                     };
                     if edit {
-                        pivot_fields(ui);
+                        pivot_fields(ui, &mut fields);
                     }
                     let rect = property(ui, "Orientation");
+                    choice_shortcuts(
+                        ui,
+                        row_rect(ui, rect),
+                        &mut t.orientation,
+                        &[Orientation::Global, Orientation::Local],
+                        Orientation::name,
+                    );
                     let response = ui.place(rect, Button::new(t.orientation.name()));
                     Popup::menu(&response).show(|ui| {
                         for space in [Orientation::Global, Orientation::Local] {
                             ui.selectable_value(&mut t.orientation, space, space.name());
                         }
                     });
-                    location(ui, "Translation", &mut t.translation);
-                    rotation(ui, "Rotation", &mut t.rotation);
+                    fields.location(ui, "Translation", &mut t.translation);
+                    fields.rotation(ui, "Rotation", &mut t.rotation);
                     section(ui, "Scale", |ui| {
                         for (axis, value) in ["X", "Y", "Z"].into_iter().zip(&mut t.scale) {
-                            number(ui, axis, value, -1000.0..=1000., 0.01, 3, "");
+                            fields.property_number(
+                                ui,
+                                axis,
+                                value,
+                                1.,
+                                -1000.0..=1000.,
+                                (0.01, 3, ""),
+                            );
                         }
                     });
                     if !edit {
-                        pivot_fields(ui);
+                        pivot_fields(ui, &mut fields);
+                    }
+                }
+                Kind::SmoothAttribute(s) => {
+                    let defaults = Smooth::default();
+                    section(ui, "Smoothing", |ui| {
+                        fields.integer(
+                            ui,
+                            "Iterations",
+                            &mut s.iterations,
+                            defaults.iterations,
+                            1..=100,
+                        );
+                        fields.property_number(
+                            ui,
+                            "Strength",
+                            &mut s.strength,
+                            defaults.strength,
+                            0.0..=1.,
+                            (0.005, 3, ""),
+                        );
+                    });
+                }
+                Kind::ConvertAttribute(target) => {
+                    section(ui, "Conversion", |ui| {
+                        let field = property(ui, "Source domain");
+                        right(
+                            ui.painter(),
+                            field.right_center(),
+                            from.map_or("Unconnected", Element::name),
+                            14.,
+                            TEXT,
+                        );
+                        filter_choice(ui, "Target domain", target, &Element::ALL, Element::name);
+                    });
+                }
+                Kind::InvertAttribute => {
+                    let field = property(ui, "Operation");
+                    right(ui.painter(), field.right_center(), "1 − weight", 14., TEXT);
+                }
+                Kind::RemapAttribute(curve) => {
+                    section(ui, "Float curve", |ui| {
+                        curve::editor(ui, &mut fields, current, curve)
+                    });
+                }
+                Kind::AttributeMath(math) => {
+                    let mut swap = false;
+                    section(ui, "Attribute math", |ui| {
+                        filter_choice(
+                            ui,
+                            "Operation",
+                            &mut math.operation,
+                            &MathOperation::ALL,
+                            MathOperation::name,
+                        );
+                        for (i, name) in ["Value A", "Value B"].into_iter().enumerate() {
+                            if !wired[i] {
+                                fields.property_number(
+                                    ui,
+                                    name,
+                                    &mut math.values[i],
+                                    0.,
+                                    -1e6..=1e6,
+                                    (0.01, 3, ""),
+                                );
+                            }
+                        }
+                        let field = property(ui, "Input order");
+                        swap = ui.place(field, Button::new("Swap A and B")).clicked();
+                    });
+                    if swap {
+                        math.values.swap(0, 1);
+                        graph.get_mut(current).unwrap().inputs.swap(0, 1);
                     }
                 }
                 Kind::Attribute(_) => selection_properties(ui, graph, current, selected, objects),
@@ -214,17 +356,41 @@ pub fn show(
                 }
                 Kind::Material(m) => {
                     section(ui, "Surface", |ui| {
+                        let defaults = Material::default();
                         let field = property(ui, "Base color");
+                        if reset_field(ui, field) {
+                            m.color = defaults.color;
+                        }
+                        if let Some(text) = clipboard(ui, row_rect(ui, field), || {
+                            format!("#{:02X}{:02X}{:02X}", m.color[0], m.color[1], m.color[2])
+                        }) {
+                            let s = text.trim().trim_start_matches('#');
+                            if s.len() == 6
+                                && s.bytes().all(|b| b.is_ascii_hexdigit())
+                                && let Ok(n) = u32::from_str_radix(s, 16)
+                            {
+                                let [_, r, g, b] = n.to_be_bytes();
+                                m.color = [r, g, b];
+                            }
+                        }
                         let mut picker = ui.new_child(UiBuilder::new().max_rect(field));
                         picker.spacing_mut().interact_size = field.size();
                         picker.color_edit_button_srgb(&mut m.color);
-                        for (name, value) in [
-                            ("Roughness", &mut m.roughness),
-                            ("Metallic", &mut m.metallic),
+                        for (name, value, default) in [
+                            ("Roughness", &mut m.roughness, defaults.roughness),
+                            ("Metallic", &mut m.metallic, defaults.metallic),
                         ] {
-                            number(ui, name, value, 0.0..=1.0, 0.005, 2, "");
+                            fields.property_number(
+                                ui,
+                                name,
+                                value,
+                                default,
+                                0.0..=1.0,
+                                (0.005, 2, ""),
+                            );
                         }
                         let field = property(ui, "Smooth shading");
+                        toggle_shortcuts(ui, row_rect(ui, field), &mut m.smooth, defaults.smooth);
                         let response = hit(ui, field, "smooth");
                         if response.clicked() {
                             m.smooth = !m.smooth;
@@ -268,13 +434,56 @@ pub fn show(
                     });
                 }
             }
+            fields.finish(ui);
+            if filter {
+                section(ui, "Result", |ui| match graph.filter_output(current) {
+                    Ok(crate::graph::FilterOutput::Constant(value)) => {
+                        let rect = property(ui, "Constant");
+                        right(
+                            ui.painter(),
+                            rect.right_center(),
+                            value.to_string(),
+                            14.,
+                            TEXT,
+                        );
+                        ui.weak("Connect to a mask or another Math input to use this value.");
+                    }
+                    Ok(crate::graph::FilterOutput::Weights(data)) => {
+                        for (name, value) in [
+                            ("Domain", data.domain.name().to_owned()),
+                            ("Data type", "Float".to_owned()),
+                            ("Assigned", data.count().to_string()),
+                        ] {
+                            let rect = property(ui, name);
+                            right(ui.painter(), rect.right_center(), value, 14., TEXT);
+                        }
+                    }
+                    Err(message) => {
+                        ui.colored_label(MUTED, message);
+                    }
+                });
+            }
             section(ui, "Connections", |ui| {
                 let current_node = graph.get(current).unwrap();
                 let inputs = &current_node.inputs;
                 let mut found = false;
-                for other in &graph.nodes {
-                    let name = match inputs.iter().position(|id| *id == Some(other.id)) {
-                        Some(_) if matches!(current_node.kind, Kind::SaveAttribute(_)) => {
+                let sources = inputs
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(slot, id)| Some((Some(slot), graph.get((*id)?)?)));
+                let destinations = graph
+                    .nodes
+                    .iter()
+                    .filter(|n| n.inputs.contains(&Some(current)))
+                    .map(|n| (None, n));
+                for (slot, other) in sources.chain(destinations) {
+                    let name = match slot {
+                        Some(i) if matches!(current_node.kind, Kind::AttributeMath(_)) => {
+                            ["Input A", "Input B"][i].to_owned()
+                        }
+                        Some(_)
+                            if filter || matches!(current_node.kind, Kind::SaveAttribute(_)) =>
+                        {
                             "Attribute".to_owned()
                         }
                         Some(_) if current_node.attribute() => "Mesh".to_owned(),
@@ -284,19 +493,12 @@ pub fn show(
                         }
                         Some(i) if inputs.len() > 1 => format!("Input {}", i + 1),
                         Some(_) => "Input".to_owned(),
-                        None if other.inputs.contains(&Some(current)) => {
-                            if current_node.attribute() {
-                                "Mask output"
-                            } else {
-                                "Output"
-                            }
-                            .to_owned()
-                        }
-                        None => continue,
+                        None if current_node.attribute() => "Mask output".to_owned(),
+                        None => "Output".to_owned(),
                     };
                     found = true;
                     let field = property(ui, &name);
-                    let response = hit(ui, field, ("connected", other.id));
+                    let response = hit(ui, field, ("connected", slot, other.id));
                     if response.clicked() {
                         *selected = vec![other.id];
                     }
@@ -327,11 +529,138 @@ pub fn show(
         });
 }
 
+fn filter_choice<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    label: &str,
+    value: &mut T,
+    choices: &[T],
+    name: impl Fn(T) -> &'static str,
+) {
+    let field = property(ui, label);
+    choice_shortcuts(ui, row_rect(ui, field), value, choices, &name);
+    let response = ui.place(field, Button::new(name(*value)));
+    Popup::menu(&response).show(|ui| {
+        for &choice in choices {
+            ui.selectable_value(value, choice, name(choice));
+        }
+    });
+}
+
+fn obj_properties(ui: &mut Ui, graph: &mut Graph, id: NodeId, objects: &mut Objects) {
+    let node = graph.get(id).unwrap();
+    let (saving, path, input) = match &node.kind {
+        Kind::SaveObj(path) => (true, path.clone(), node.inputs[0]),
+        Kind::Source(Primitive::Obj(data)) => {
+            (false, data.as_ref().map(|d| d.path.clone()), Some(id))
+        }
+        _ => return,
+    };
+    section(ui, "Wavefront OBJ", |ui| {
+        let scene = input
+            .map(|src| graph.evaluate_node(src))
+            .unwrap_or_default();
+        let ready = !saving || !scene.parts.is_empty();
+        if !ready {
+            ui.colored_label(MUTED, "Connect a mesh to the green input.");
+        }
+        if let Some(path) = &path {
+            let field = property(ui, if saving { "Last saved" } else { "Loaded file" });
+            ui.place(
+                field,
+                Label::new(path.file_name().unwrap_or_default().to_string_lossy()).truncate(),
+            )
+            .on_hover_text(path.display().to_string());
+        }
+        let mut chosen = None;
+        ui.horizontal(|ui| {
+            ui.add_space(12.);
+            let text = if saving { "Save OBJ…" } else { "Load OBJ…" };
+            if ui.add_enabled(ready, Button::new(text)).clicked() {
+                let mut dialog = rfd::FileDialog::new()
+                    .set_title(text)
+                    .add_filter("Wavefront OBJ", &["obj"]);
+                if let Some(dir) = path.as_ref().and_then(|p| p.parent()) {
+                    dialog = dialog.set_directory(dir);
+                }
+                chosen = if saving {
+                    let name = path
+                        .as_ref()
+                        .and_then(|p| p.file_name()?.to_str())
+                        .unwrap_or("mesh.obj");
+                    dialog.set_file_name(name).save_file()
+                } else {
+                    dialog.pick_file()
+                };
+            }
+            if !saving
+                && path.is_some()
+                && ui
+                    .button("Reload")
+                    .on_hover_text(
+                        "Read the source file again. Ctrl+Z restores the previous geometry.",
+                    )
+                    .clicked()
+            {
+                chosen = path.clone();
+            }
+        });
+        let status = ui.make_persistent_id(("obj status", id, input));
+        if let Some(path) = chosen {
+            let result = if saving {
+                graph.save_obj(id, &path)
+            } else {
+                graph.load_obj(id, &path)
+            };
+            match result {
+                Ok(()) => {
+                    ui.data_mut(|d| d.remove::<String>(status));
+                    if !saving {
+                        objects.retain(graph);
+                        ui.data_mut(|d| d.insert_temp(Id::unique("frame imported mesh"), true));
+                    }
+                }
+                Err(message) => {
+                    ui.data_mut(|d| d.insert_temp(status, message));
+                }
+            }
+            ui.ctx().request_repaint();
+        }
+        if let Some(message) = ui.data(|d| d.get_temp::<String>(status)) {
+            ui.colored_label(PINK, message);
+        }
+        if !scene.parts.is_empty() {
+            let (v, t) = scene.counts();
+            let faces = crate::viewport::ranges(&scene)
+                .map(|p| p.len(Element::Face))
+                .sum::<usize>();
+            for (name, value) in [
+                ("Vertices", v as usize),
+                ("Faces", faces),
+                ("Triangles", t as usize),
+            ] {
+                let field = property(ui, name);
+                right(
+                    ui.painter(),
+                    field.right_center(),
+                    value.to_string(),
+                    14.,
+                    TEXT,
+                );
+            }
+        }
+        if saving {
+            ui.weak("Exports the input mesh with transforms and deformations applied.");
+        } else {
+            ui.weak("Geometry and UVs are stored in the project. Materials are ignored.");
+        }
+    });
+}
+
 fn file_properties(ui: &mut Ui, graph: &mut Graph, id: NodeId, objects: &mut Objects) {
     let node = graph.get(id).unwrap();
     let (saving, path) = match &node.kind {
-        Kind::SaveAttribute(path) => (true, path.clone()),
-        Kind::LoadAttribute(loaded) => (false, loaded.as_ref().map(|l| l.path.clone())),
+        Kind::SaveAttribute(node) => (true, node.file.clone()),
+        Kind::LoadAttribute(loaded) => (false, loaded.file.as_ref().map(|l| l.path.clone())),
         _ => return,
     };
     let input = node.inputs[0];
@@ -492,34 +821,13 @@ fn selection_properties(
         }
         let attribute = graph.attribute(current).unwrap();
         let field = property(ui, "Domain");
-        if attribute.parts.is_empty() {
-            let response = ui.place(field, Button::new(attribute.domain.name()));
-            Icon::Down.draw(
-                ui.painter(),
-                field.right_center() - vec2(13., 0.),
-                14.,
-                MUTED,
-            );
-            let mut domain = attribute.domain;
-            Popup::menu(&response).show(|ui| {
-                for d in [Element::Vertex, Element::Edge, Element::Face] {
-                    ui.selectable_value(&mut domain, d, d.name());
-                }
-            });
-            if domain != attribute.domain {
-                objects.switch(graph, &scene, current, domain);
-            }
-        } else {
-            right(
-                ui.painter(),
-                field.right_center(),
-                attribute.domain.name(),
-                14.,
-                TEXT,
-            );
-            ui.interact(field, ui.scope_id().with("domain"), Sense::hover())
-                .on_hover_text("Clear all values before changing the domain.");
-        }
+        right(
+            ui.painter(),
+            field.right_center(),
+            attribute.domain.name(),
+            14.,
+            TEXT,
+        );
         let attribute = graph.attribute_mut(current).unwrap();
         let field = property(ui, "Data type");
         let response = ui.place(
@@ -530,6 +838,16 @@ fn selection_properties(
             }),
         );
         let mut data_type = attribute.data_type;
+        choice_shortcuts(
+            ui,
+            row_rect(ui, field),
+            &mut data_type,
+            &[AttributeType::Boolean, AttributeType::Float],
+            |kind| match kind {
+                AttributeType::Boolean => "Boolean",
+                AttributeType::Float => "Float",
+            },
+        );
         Icon::Down.draw(
             ui.painter(),
             field.right_center() - vec2(13., 0.),
@@ -547,8 +865,11 @@ fn selection_properties(
         }
         if mode != Mode::Object && available {
             let brush = objects.brushes.entry(current).or_default();
+            let defaults = Brush::default();
+            let mut fields = Parameters::begin(ui);
             let value_label = if mode == Mode::Paint {
                 let field = property(ui, "Brush");
+                brush.kind.shortcuts(ui, row_rect(ui, field));
                 let response = ui.place(field, Button::new(brush.kind.name()));
                 Icon::Down.draw(
                     ui.painter(),
@@ -564,6 +885,12 @@ fn selection_properties(
             match (data_type, value_label) {
                 (AttributeType::Boolean, Some(title)) => {
                     let field = property(ui, title);
+                    toggle_shortcuts(
+                        ui,
+                        row_rect(ui, field),
+                        &mut brush.boolean,
+                        defaults.boolean,
+                    );
                     let mid = field.center().x;
                     let mut left = field;
                     left.set_right(mid - 2.);
@@ -582,17 +909,46 @@ fn selection_properties(
                         brush.boolean = false;
                     }
                 }
-                (AttributeType::Float, Some(title)) => {
-                    number(ui, title, &mut brush.weight, 0.0..=1., 0.005, 3, "")
-                }
+                (AttributeType::Float, Some(title)) => fields.property_number(
+                    ui,
+                    title,
+                    &mut brush.weight,
+                    defaults.weight,
+                    0.0..=1.,
+                    (0.005, 3, ""),
+                ),
                 (_, None) => {}
             }
             if mode == Mode::Paint {
-                number(ui, "Radius", &mut brush.radius, 2.0..=300., 1., 0, " px");
-                number(ui, "Strength", &mut brush.strength, 0.0..=1., 0.005, 2, "");
+                fields.property_number(
+                    ui,
+                    "Radius",
+                    &mut brush.radius,
+                    defaults.radius,
+                    2.0..=300.,
+                    (1., 0, " px"),
+                );
+                fields.property_number(
+                    ui,
+                    "Strength",
+                    &mut brush.strength,
+                    defaults.strength,
+                    0.0..=1.,
+                    (0.005, 2, ""),
+                );
                 let field = property(ui, "Symmetry");
                 brush.symmetry_buttons(ui, field);
+                if reset_field(ui, field) {
+                    brush.symmetry = defaults.symmetry;
+                }
+                if let Some(text) = clipboard(ui, row_rect(ui, field), || {
+                    serde_json::to_string(&brush.symmetry).unwrap()
+                }) && let Ok(axes) = serde_json::from_str::<[bool; 3]>(&text)
+                {
+                    brush.symmetry = axes;
+                }
                 let field = property(ui, "Falloff");
+                brush.falloff.shortcuts(ui, row_rect(ui, field), data_type);
                 brush.falloff.button(ui, field, data_type);
             } else {
                 let value = brush.value(data_type);
@@ -615,6 +971,7 @@ fn selection_properties(
                     }
                 });
             }
+            fields.finish(ui);
         }
         let attribute = graph.attribute(current).unwrap();
         let field = property(ui, "Assigned");
@@ -694,18 +1051,22 @@ fn selection_properties(
             {
                 if matches {
                     objects.show_selection(input, attribute);
-                } else if !objects.editing(input) {
-                    objects.toggle(input);
+                } else {
+                    objects.set_mode(graph, input, Mode::Edit);
+                    objects.switch(graph, &scene, input, attribute.domain);
                 }
                 *selected = vec![input];
             }
             if ui
                 .add_enabled(
-                    objects.can_capture(&scene, input),
+                    objects.domain(input) == attribute.domain && objects.can_capture(&scene, input),
                     Button::new("Capture selection"),
                 )
                 .on_hover_text("Replace the saved mask with the input mesh's Edit Mode selection")
-                .on_disabled_hover_text("Select elements on the input mesh in Edit Mode first")
+                .on_disabled_hover_text(format!(
+                    "Select {} elements on the input mesh in Edit Mode first",
+                    attribute.domain.name().to_lowercase()
+                ))
                 .clicked()
             {
                 let mut replacement =
@@ -767,72 +1128,86 @@ fn property(ui: &mut Ui, title: &str) -> Rect {
     )
 }
 
-fn number<T: emath::Numeric>(
-    ui: &mut Ui,
-    title: &str,
-    value: &mut T,
-    range: RangeInclusive<T>,
-    speed: f64,
-    decimals: usize,
-    unit: &str,
-) {
-    let rect = property(ui, title);
-    let previous = *value;
-    let widget = DragValue::new(value)
-        .speed(speed)
-        .fixed_decimals(decimals)
-        .range(range.clone())
-        .suffix(unit)
-        .clip_text(true)
-        .update_while_editing(false);
-    let res = ui.place(rect, widget);
-    if !value.to_f64().is_finite() {
-        *value = previous;
-    }
-    if !res.has_focus() {
-        for sign in [-1., 1.] {
-            let pos = rect.center() + vec2(sign * (rect.width() / 2. - 11.), 0.);
-            let arrow = hit(
-                ui,
-                Rect::from_center_size(pos, vec2(22., rect.height())),
-                (title, sign > 0.),
-            );
-            let col = if arrow.hovered() { PURPLE } else { MUTED };
-            if arrow.clicked() {
-                let step = if T::INTEGRAL { 1. } else { speed.max(0.01) };
-                let adjusted = value.to_f64() + sign as f64 * step;
-                *value = T::from_f64(adjusted.clamp(range.start().to_f64(), range.end().to_f64()));
+fn row_rect(ui: &Ui, mut field: Rect) -> Rect {
+    field.set_left(ui.max_rect().left());
+    field
+}
+
+fn reset_field(ui: &Ui, field: Rect) -> bool {
+    reset_requested(ui, row_rect(ui, field))
+}
+
+impl Parameters {
+    fn property_number<T: emath::Numeric + std::fmt::Display>(
+        &mut self,
+        ui: &mut Ui,
+        title: &str,
+        value: &mut T,
+        default: T,
+        range: RangeInclusive<T>,
+        format: (f64, usize, &str),
+    ) {
+        let rect = property(ui, title);
+        let res = self.number(ui, rect, value, default, range.clone(), format);
+        if !res.has_focus() {
+            for sign in [-1., 1.] {
+                let pos = rect.center() + vec2(sign * (rect.width() / 2. - 11.), 0.);
+                let arrow = hit(
+                    ui,
+                    Rect::from_center_size(pos, vec2(22., rect.height())),
+                    (title, sign > 0.),
+                );
+                let col = if arrow.hovered() { PURPLE } else { MUTED };
+                if arrow.clicked() {
+                    let step = if T::INTEGRAL { 1. } else { format.0.max(0.01) };
+                    let adjusted = value.to_f64() + sign as f64 * step;
+                    *value =
+                        T::from_f64(adjusted.clamp(range.start().to_f64(), range.end().to_f64()));
+                }
+                let d = vec2(2.5 * sign, 0.);
+                ui.painter().line(
+                    vec![pos - d - vec2(0., 3.5), pos + d, pos - d + vec2(0., 3.5)],
+                    Stroke::new(1., col),
+                );
             }
-            let d = vec2(2.5 * sign, 0.);
-            ui.painter().line(
-                vec![pos - d - vec2(0., 3.5), pos + d, pos - d + vec2(0., 3.5)],
-                Stroke::new(1., col),
-            );
         }
     }
-    res.on_hover_text("Drag to adjust or click to type");
-}
 
-fn distance(ui: &mut Ui, title: &str, value: &mut f32, range: RangeInclusive<f32>) {
-    number(ui, title, value, range, 0.01, 2, " m");
-}
+    fn distance(
+        &mut self,
+        ui: &mut Ui,
+        title: &str,
+        value: &mut f32,
+        default: f32,
+        range: RangeInclusive<f32>,
+    ) {
+        self.property_number(ui, title, value, default, range, (0.01, 2, " m"));
+    }
 
-fn location(ui: &mut Ui, title: &str, values: &mut [f32; 3]) {
-    section(ui, title, |ui| {
-        for (axis, value) in ["X", "Y", "Z"].into_iter().zip(values) {
-            distance(ui, axis, value, -10000.0..=10000.);
-        }
-    });
-}
+    fn location(&mut self, ui: &mut Ui, title: &str, values: &mut [f32; 3]) {
+        section(ui, title, |ui| {
+            for (axis, value) in ["X", "Y", "Z"].into_iter().zip(values) {
+                self.distance(ui, axis, value, 0., -10000.0..=10000.);
+            }
+        });
+    }
 
-fn rotation(ui: &mut Ui, title: &str, values: &mut [f32; 3]) {
-    section(ui, title, |ui| {
-        for (axis, value) in ["X", "Y", "Z"].into_iter().zip(values) {
-            number(ui, axis, value, -360000.0..=360000.0, 0.5, 2, "°");
-        }
-    });
-}
+    fn rotation(&mut self, ui: &mut Ui, title: &str, values: &mut [f32; 3]) {
+        section(ui, title, |ui| {
+            for (axis, value) in ["X", "Y", "Z"].into_iter().zip(values) {
+                self.property_number(ui, axis, value, 0., -360000.0..=360000.0, (0.5, 2, "°"));
+            }
+        });
+    }
 
-fn integer(ui: &mut Ui, title: &str, value: &mut u32, range: RangeInclusive<u32>) {
-    number(ui, title, value, range, 0.2, 0, "");
+    fn integer(
+        &mut self,
+        ui: &mut Ui,
+        title: &str,
+        value: &mut u32,
+        default: u32,
+        range: RangeInclusive<u32>,
+    ) {
+        self.property_number(ui, title, value, default, range, (0.2, 0, ""));
+    }
 }

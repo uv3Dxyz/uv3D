@@ -4,13 +4,14 @@ mod symmetry;
 use super::{
     elements::{Range as PartRange, Values, ranges},
     pick::Picker,
+    smooth::Neighbors,
 };
 use crate::geometry::Mesh;
-use crate::graph::{Attribute, AttributeType, Element, MeshKey, NodeId, Scene, SelectionPart};
+use crate::graph::{Attribute, AttributeType, MeshKey, NodeId, Scene};
 use crate::ui::{self, Icon, LABEL, TEXT};
 use eframe::egui::*;
 use falloff::Falloff;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use symmetry::Mirrors;
 
@@ -30,6 +31,15 @@ pub enum BrushKind {
 }
 
 impl BrushKind {
+    pub fn shortcuts(&mut self, ui: &Ui, rect: Rect) {
+        ui::choice_shortcuts(
+            ui,
+            rect,
+            self,
+            &[Self::Draw, Self::Add, Self::Subtract, Self::Smooth],
+            Self::name,
+        );
+    }
     pub fn name(self) -> &'static str {
         match self {
             Self::Draw => "Draw",
@@ -160,6 +170,7 @@ impl Brush {
         let kind = if painting { self.kind } else { BrushKind::Draw };
         if painting {
             let button = control(0., 88., "Paint brush", kind.name());
+            self.kind.shortcuts(ui, button.rect);
             Popup::menu(&button).show(|ui| self.kind.choose(ui));
             ui::divider(ui.painter(), at.x + 91., at.y);
         }
@@ -170,6 +181,14 @@ impl Brush {
                 AttributeType::Float => format!("{:.3}", self.weight),
             };
             let button = control(x, 114., "Attribute value", &format!("{title} {value}"));
+            match data_type {
+                AttributeType::Boolean => {
+                    ui::toggle_shortcuts(ui, button.rect, &mut self.boolean, true)
+                }
+                AttributeType::Float => {
+                    ui::numeric_shortcuts(ui, button.rect, &mut self.weight, 1., 0.0..=1.)
+                }
+            }
             Popup::from_toggle_button_response(&button)
                 .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
                 .show(|ui| {
@@ -182,13 +201,31 @@ impl Brush {
                             });
                         }
                         AttributeType::Float => {
-                            ui.add(Slider::new(&mut self.weight, 0.0..=1.).text(title));
+                            let slider = ui.add(
+                                Slider::new(&mut self.weight, 0.0..=1.)
+                                    .custom_parser(ui::evaluate_number)
+                                    .text(title),
+                            );
+                            ui::numeric_shortcuts(
+                                ui,
+                                slider.rect,
+                                &mut self.weight,
+                                Self::default().weight,
+                                0.0..=1.,
+                            );
                         }
                     }
                 });
         } else {
             let text = format!("Strength  {:.2}", self.strength);
-            ui::label(ui.painter(), at + vec2(x + 8., 0.), text, 14., LABEL);
+            let label = ui::label(ui.painter(), at + vec2(x + 8., 0.), text, 14., LABEL);
+            ui::numeric_shortcuts(
+                ui,
+                label,
+                &mut self.strength,
+                Self::default().strength,
+                0.0..=1.,
+            );
         }
         ui::divider(ui.painter(), at.x + x + 117., at.y);
         if !painting {
@@ -208,17 +245,43 @@ impl Brush {
             &format!("{:.0} px", self.radius),
         )
         .on_hover_text("Radius  (F)\nStrength  (Shift+F)");
+        ui::numeric_shortcuts(
+            ui,
+            button.rect,
+            &mut self.radius,
+            Self::default().radius,
+            2.0..=300.,
+        );
         Popup::from_toggle_button_response(&button)
             .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
                 ui.strong("Brush settings");
-                ui.add(
+                let radius = ui.add(
                     Slider::new(&mut self.radius, 2.0..=300.)
+                        .custom_parser(ui::evaluate_number)
                         .integer()
                         .suffix(" px")
                         .text("Radius"),
                 );
-                ui.add(Slider::new(&mut self.strength, 0.0..=1.).text("Strength"));
+                ui::numeric_shortcuts(
+                    ui,
+                    radius.rect,
+                    &mut self.radius,
+                    Self::default().radius,
+                    2.0..=300.,
+                );
+                let strength = ui.add(
+                    Slider::new(&mut self.strength, 0.0..=1.)
+                        .custom_parser(ui::evaluate_number)
+                        .text("Strength"),
+                );
+                ui::numeric_shortcuts(
+                    ui,
+                    strength.rect,
+                    &mut self.strength,
+                    Self::default().strength,
+                    0.0..=1.,
+                );
                 if data_type == AttributeType::Boolean {
                     ui.weak("Strength controls mask coverage");
                 }
@@ -403,10 +466,11 @@ impl Adjustment {
 }
 
 pub fn legend(p: &Painter, at: Pos2, data_type: AttributeType) {
-    let blue = Color32::from_rgb(58, 83, 171);
-    let yellow = Color32::from_rgb(255, 240, 92);
+    // Keep these stops in sync with weight_color in viewport.wgsl.
+    let blue = Color32::from_rgb(10, 18, 255);
+    let red = Color32::from_rgb(255, 18, 10);
     if data_type == AttributeType::Boolean {
-        for (offset, color, name) in [(0., yellow, "True"), (64., blue, "False")] {
+        for (offset, color, name) in [(0., red, "True"), (64., blue, "False")] {
             let end = at - vec2(offset, 0.);
             ui::right(p, end, name, 13., LABEL);
             p.circle_filled(end - vec2(42., 0.), 5., color);
@@ -415,86 +479,24 @@ pub fn legend(p: &Painter, at: Pos2, data_type: AttributeType) {
         ui::right(p, at, "1", 13., LABEL);
         ui::right(p, at - vec2(134., 0.), "0", 13., LABEL);
         let mut ramp = epaint::Mesh::default();
-        for (i, color) in [blue, Color32::from_rgb(20, 219, 207), yellow]
-            .into_iter()
-            .enumerate()
-        {
-            let pos = at - vec2(126. - i as f32 * 55., 0.);
+        let colors = [
+            blue,
+            Color32::from_rgb(10, 255, 255),
+            Color32::from_rgb(10, 255, 10),
+            Color32::from_rgb(255, 255, 10),
+            red,
+        ];
+        for (i, color) in colors.into_iter().enumerate() {
+            let pos = at - vec2(126. - i as f32 * 27.5, 0.);
             ramp.colored_vertex(pos - vec2(0., 4.), color);
             ramp.colored_vertex(pos + vec2(0., 4.), color);
+            if i > 0 {
+                let v = i as u32 * 2;
+                ramp.add_triangle(v - 2, v - 1, v);
+                ramp.add_triangle(v - 1, v, v + 1);
+            }
         }
-        ramp.indices.extend([0, 1, 2, 1, 2, 3, 2, 3, 4, 3, 4, 5]);
         p.add(ramp);
-    }
-}
-
-// Build one ring per element in the mesh's own index space. Join inputs never
-// share neighbors, even when their positions are identical.
-struct Neighbors(Vec<Vec<u32>>);
-
-impl Neighbors {
-    fn new(part: PartRange<'_>, mesh: &Mesh, domain: Element) -> Self {
-        let mut neighbors = vec![Vec::new(); part.len(domain)];
-        let mut connect = |a: usize, b: usize| {
-            neighbors[a].push(b as u32);
-            neighbors[b].push(a as u32);
-        };
-        match domain {
-            Element::Vertex => {
-                for i in 0..part.len(Element::Edge) {
-                    let [a, b, _, _] = part.vertices(mesh, Element::Edge, i);
-                    connect(a - part.first, b - part.first);
-                }
-            }
-            Element::Edge => {
-                let mut incident = vec![Vec::new(); part.len(Element::Vertex)];
-                for i in 0..part.len(domain) {
-                    let [a, b, _, _] = part.vertices(mesh, domain, i);
-                    for v in [a, b] {
-                        let edges = &mut incident[v - part.first];
-                        for &other in edges.iter() {
-                            connect(i, other);
-                        }
-                        edges.push(i);
-                    }
-                }
-            }
-            Element::Face => {
-                let mut borders = HashMap::new();
-                for i in 0..part.len(domain) {
-                    let [a, b, c, d] = part.vertices(mesh, domain, i);
-                    for (u, v) in [(a, b), (b, c), (c, d), (d, a)] {
-                        if let Some(other) = borders.insert((u.min(v), u.max(v)), i) {
-                            connect(i, other);
-                        }
-                    }
-                }
-            }
-        }
-        Self(neighbors)
-    }
-
-    fn average(
-        &self,
-        index: u32,
-        part: Option<&SelectionPart>,
-        base: f32,
-        data_type: AttributeType,
-    ) -> f32 {
-        let Some(part) = part else { return 0. };
-        let ring = &self.0[index as usize];
-        let sum = ring.iter().map(|&i| part.value(i)).sum::<f32>();
-        match data_type {
-            AttributeType::Float => (base + sum) / (ring.len() + 1) as f32,
-            AttributeType::Boolean => {
-                let half = ring.len() as f32 * 0.5;
-                if sum == half {
-                    base
-                } else {
-                    f32::from(sum > half)
-                }
-            }
-        }
     }
 }
 

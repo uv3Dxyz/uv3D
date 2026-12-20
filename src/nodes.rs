@@ -14,12 +14,19 @@ const NODE_SIZE: Vec2 = vec2(166., 36.);
 impl Kind {
     pub fn style(&self) -> (Icon, Color32, &'static str) {
         match self {
+            Self::Source(Primitive::Obj(_)) => (Icon::Load, MINT, "OBJ import"),
+            Self::SaveObj(_) => (Icon::Save, MINT, "OBJ export"),
             Self::Source(Primitive::Tube(_)) => (Icon::Knot, PURPLE, "Mesh primitive"),
             Self::Source(Primitive::Cube { .. }) => (Icon::Cube, PURPLE, "Mesh primitive"),
             Self::Transform(_) => (Icon::Move, BLUE, "Geometry modifier"),
             Self::Material(_) => (Icon::Material, PINK, "Surface shading"),
             Self::JoinMesh => (Icon::Join, MINT, "Geometry modifier"),
-            Self::Attribute(_) => (Icon::Grid, MASK, "Selection mask"),
+            Self::Attribute(_) => (Icon::Grid, MASK, "Attribute"),
+            Self::SmoothAttribute(_) => (Icon::Sliders, MASK, "Filter"),
+            Self::ConvertAttribute(_) => (Icon::Convert, MASK, "Filter"),
+            Self::AttributeMath(_) => (Icon::Math, MASK, "Filter"),
+            Self::InvertAttribute => (Icon::Invert, MASK, "Filter"),
+            Self::RemapAttribute(_) => (Icon::Curve, MASK, "Filter"),
             Self::SaveAttribute(_) => (Icon::Save, MASK, "JSON export"),
             Self::LoadAttribute(_) => (Icon::Load, MASK, "JSON import"),
         }
@@ -27,6 +34,12 @@ impl Kind {
 }
 
 fn node_size(node: &Node) -> Vec2 {
+    if matches!(node.kind, Kind::SaveAttribute(_) | Kind::LoadAttribute(_)) {
+        return vec2(206., NODE_SIZE.y);
+    }
+    if node.attribute() {
+        return vec2(182., NODE_SIZE.y);
+    }
     // A join can grow to accommodate additional inputs.
     vec2(
         NODE_SIZE.x.max((node.inputs.len() + 1) as f32 * 24.),
@@ -105,17 +118,22 @@ impl SnapGrid {
             .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
                 ui.set_min_width(186.);
-                ui.checkbox(&mut self.enabled, "Snap to grid");
+                let defaults = Self::default();
+                let enabled = ui.checkbox(&mut self.enabled, "Snap to grid");
+                toggle_shortcuts(ui, enabled.rect, &mut self.enabled, defaults.enabled);
                 ui.separator();
-                for (title, value) in [
-                    ("Grid width", &mut self.width),
-                    ("Grid height", &mut self.height),
+                let mut fields = Parameters::begin(ui);
+                for (title, value, default) in [
+                    ("Grid width", &mut self.width, defaults.width),
+                    ("Grid height", &mut self.height, defaults.height),
                 ] {
                     ui.horizontal(|ui| {
                         ui.add_sized([100., 26.], Label::new(title));
-                        ui.add_sized([80., 26.], DragValue::new(value).range(4..=128).speed(0.5));
+                        let (_, rect) = ui.allocate_space(vec2(80., 26.));
+                        fields.number(ui, rect, value, default, 4..=128, (0.5, 0, ""));
                     });
                 }
+                fields.finish(ui);
                 if ui.button("Reset grid").clicked() {
                     *self = Self::default();
                 }
@@ -384,10 +402,11 @@ impl NodeEditor {
                 && let Some(&id) = selected.last()
                 && graph.get(id).is_some_and(Node::mesh)
                 && objects.editing(id)
+                && objects.domain(id) == attribute.domain
             {
                 *attribute = objects.capture(&graph.evaluate_node(id), id, false);
             }
-            let id = graph.add(kind, selected.last().copied());
+            let id = graph.add_from_selection(kind, selected);
             let previous = std::mem::replace(selected, vec![id]);
             if let Some(before) = before {
                 self.start_placement(before, previous, graph, selected);
@@ -593,7 +612,7 @@ impl NodeEditor {
                 icon.draw(&p, eye, 17. * z, color);
             }
             let count = node.inputs.len();
-            let output = (!matches!(node.kind, Kind::SaveAttribute(_))).then_some(None);
+            let output = (!node.kind.sink()).then_some(None);
             for input in (0..count).map(Some).chain(output) {
                 let socket = Socket {
                     node: node.id,
@@ -620,12 +639,18 @@ impl NodeEditor {
                 let mask = input.map_or_else(|| node.attribute(), |slot| node.mask_input(slot));
                 let tint = if mask { MASK } else { MINT };
                 if mask {
-                    port.on_hover_text(if matches!(node.kind, Kind::SaveAttribute(_)) {
-                        "Attribute to save"
-                    } else {
-                        "Selection mask"
+                    port.on_hover_text(match (&node.kind, input) {
+                        (_, None) => "Attribute output",
+                        (Kind::AttributeMath(_), Some(0)) => "Attribute A",
+                        (Kind::AttributeMath(_), Some(_)) => "Attribute B",
+                        (Kind::SaveAttribute(_), _) => "Attribute to save",
+                        (Kind::SmoothAttribute(_), _) => "Attribute to smooth",
+                        (Kind::ConvertAttribute(_), _) => "Attribute to convert",
+                        (Kind::InvertAttribute, _) => "Attribute to invert",
+                        (Kind::RemapAttribute(_), _) => "Attribute to remap",
+                        _ => "Selection mask",
                     });
-                } else if node.attribute() {
+                } else if node.attribute() || matches!(node.kind, Kind::SaveObj(_)) {
                     port.on_hover_text("Mesh input");
                 }
                 let empty = input.is_some_and(|i| node.inputs[i].is_none());

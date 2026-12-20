@@ -36,13 +36,18 @@ struct FilePart {
 #[derive(PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 enum Topology {
+    Obj { mesh: Arc<crate::obj::ObjTopology> },
     Cube,
     Tube { segments: u32, sides: u32 },
 }
 
-impl From<Primitive> for Topology {
-    fn from(shape: Primitive) -> Self {
+impl From<&Primitive> for Topology {
+    fn from(shape: &Primitive) -> Self {
         match shape {
+            Primitive::Obj(Some(data)) => Self::Obj {
+                mesh: data.topology.clone(),
+            },
+            Primitive::Obj(None) => unreachable!("Empty loaders have no mesh parts"),
             Primitive::Cube { .. } => Self::Cube,
             Primitive::Tube(t) => Self::Tube {
                 segments: t.segments,
@@ -60,9 +65,13 @@ impl From<Attribute> for AttributeFile {
             .map(|(key, part)| FilePart {
                 source: Some(key.source),
                 slots: key.slots,
-                topology: match key.resolution {
-                    (0, 0) => Topology::Cube,
-                    (segments, sides) => Topology::Tube { segments, sides },
+                topology: if let Some(mesh) = key.obj {
+                    Topology::Obj { mesh }
+                } else {
+                    match key.resolution {
+                        (0, 0) => Topology::Cube,
+                        (segments, sides) => Topology::Tube { segments, sides },
+                    }
                 },
                 values: part.entries().collect(),
                 island_offsets: part.islands.iter().map(|g| g.offset.to_array()).collect(),
@@ -88,10 +97,15 @@ impl TryFrom<AttributeFile> for Attribute {
         let mut scene = Scene::default();
         for saved in &file.parts {
             let source = saved.source.ok_or("Missing project attribute source.")?;
-            let shape = Primitive::from_resolution(match saved.topology {
-                Topology::Cube => (0, 0),
-                Topology::Tube { segments, sides } => (segments, sides),
-            })?;
+            let shape = match &saved.topology {
+                Topology::Obj { mesh } => Primitive::Obj(Some(
+                    crate::obj::ObjMesh::topology_only(mesh.clone()).into(),
+                )),
+                Topology::Cube => Primitive::CUBE,
+                Topology::Tube { segments, sides } => {
+                    Primitive::from_resolution((*segments, *sides))?
+                }
+            };
             scene.parts.push(Part::new(
                 0,
                 source,
@@ -114,7 +128,7 @@ impl AttributeFile {
             let mut file_part = FilePart {
                 source: None,
                 slots: part.key.slots.clone(),
-                topology: part.shape.into(),
+                topology: (&part.shape).into(),
                 values: Vec::new(),
                 island_offsets: Vec::new(),
             };
@@ -150,7 +164,7 @@ impl AttributeFile {
         }
         let mut changes = Values::new();
         for (r, saved) in ranges(scene).zip(&self.parts) {
-            if saved.slots != r.part.key.slots || saved.topology != r.part.shape.into() {
+            if saved.slots != r.part.key.slots || saved.topology != (&r.part.shape).into() {
                 return Err(
                     "Mesh topology differs. Check the primitive, resolution and Join Mesh inputs."
                         .into(),
@@ -217,25 +231,32 @@ impl AttributeFile {
 }
 
 impl Graph {
-    pub fn save_source(&self, id: NodeId) -> Result<(NodeId, &Attribute), String> {
+    pub fn save_source(
+        &self,
+        id: NodeId,
+    ) -> Result<(NodeId, std::borrow::Cow<'_, Attribute>), String> {
         let node = self
             .get(id)
             .filter(|n| matches!(n.kind, Kind::SaveAttribute(_)))
             .ok_or("Select a Save Attribute node.")?;
-        let source = node.inputs[0]
-            .ok_or("Connect the orange output of an Attribute or Load Attribute node.")?;
-        let data = self
-            .attribute(source)
-            .ok_or("Load the source attribute first.")?;
+        let source = node.inputs[0].ok_or("Connect a matching attribute to the orange input.")?;
+        let data = self.evaluated_attribute(source)?;
+        if let Kind::SaveAttribute(save) = &node.kind
+            && Some(data.domain) != save.domain
+        {
+            return Err("The input attribute has a different domain.".into());
+        }
         Ok((source, data))
     }
 
     pub fn save_attribute(&mut self, id: NodeId, path: &Path) -> Result<usize, String> {
         let (source, data) = self.save_source(id)?;
-        let snapshot = AttributeFile::capture(data, &self.attribute_preview(source))?;
+        let snapshot = AttributeFile::capture(&data, &self.attribute_preview(source))?;
         let count = snapshot.parts.iter().map(|p| p.values.len()).sum();
-        crate::files::write_json(path, |w| serde_json::to_writer_pretty(w, &snapshot))?;
-        self.get_mut(id).unwrap().kind = Kind::SaveAttribute(Some(path.to_owned()));
+        crate::files::write_file(path, |w| serde_json::to_writer_pretty(w, &snapshot))?;
+        if let Kind::SaveAttribute(save) = &mut self.get_mut(id).unwrap().kind {
+            save.file = Some(path.to_owned());
+        }
         Ok(count)
     }
 
@@ -253,12 +274,20 @@ impl Graph {
         let file = File::open(path).map_err(|e| e.to_string())?;
         let snapshot: AttributeFile = serde_json::from_reader(BufReader::new(file))
             .map_err(|e| format!("Invalid attribute JSON. {e}"))?;
+        if self.attribute_domain(id) != Some(snapshot.domain) {
+            return Err(format!(
+                "This file contains a {} Attribute. Choose the matching Load node.",
+                snapshot.domain.name()
+            ));
+        }
         let data = snapshot.rebuild(&scene, id)?;
         let count = data.count();
-        self.get_mut(id).unwrap().kind = Kind::LoadAttribute(Some(LoadedAttribute {
-            path: path.to_owned(),
-            data,
-        }));
+        if let Kind::LoadAttribute(load) = &mut self.get_mut(id).unwrap().kind {
+            load.file = Some(LoadedAttribute {
+                path: path.to_owned(),
+                data,
+            });
+        }
         Ok(count)
     }
 }

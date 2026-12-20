@@ -2,7 +2,7 @@ use crate::{
     geometry::{Hidden, Mesh, Primitive},
     graph::{Attribute, Deformation, Element, Island, MeshKey, NodeId, Part, Scene, SelectionPart},
 };
-use glam::Vec3;
+use glam::{Mat4, Vec3};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -73,7 +73,7 @@ pub fn ranges(scene: &Scene) -> impl Iterator<Item = Range<'_>> {
 
 impl Range<'_> {
     pub fn len(&self, domain: Element) -> usize {
-        element_count(self.part.shape, domain) as usize
+        element_count(&self.part.shape, domain) as usize
     }
 
     pub fn hidden(&self, mesh: &Mesh, domain: Element, index: usize) -> bool {
@@ -85,7 +85,7 @@ impl Range<'_> {
         mesh.hidden.get(domain, offset + index)
     }
 
-    // Both mesh generators emit a quad as two consecutive triangles. The edge
+    // Each face uses two triangle slots, with padding for triangles. The edge
     // buffer contains only boundary edges, with no triangulation diagonals.
     pub fn vertices(&self, mesh: &Mesh, domain: Element, index: usize) -> [usize; 4] {
         match domain {
@@ -104,24 +104,24 @@ impl Range<'_> {
     }
 }
 
-fn element_count(shape: Primitive, domain: Element) -> u32 {
+fn element_count(shape: &Primitive, domain: Element) -> u32 {
     let (vertices, triangles) = shape.counts();
-    match domain {
-        Element::Vertex => vertices,
-        Element::Edge => match shape {
-            Primitive::Cube { .. } => 12,
-            Primitive::Tube(_) => vertices * 2,
-        },
-        Element::Face => triangles / 2,
+    match (domain, shape) {
+        (Element::Vertex, _) => vertices,
+        (Element::Face, Primitive::Obj(Some(data))) => data.topology.faces.len() as u32,
+        (Element::Face, _) => triangles / 2,
+        (Element::Edge, Primitive::Obj(Some(data))) => data.topology.edges.len() as u32,
+        (Element::Edge, Primitive::Cube { .. }) => 12,
+        (Element::Edge, _) => vertices * 2,
     }
 }
 
 impl Edit {
     pub fn validate(&self) -> Result<(), &'static str> {
         for (key, hidden) in &self.hidden {
-            let shape = Primitive::from_resolution(key.resolution)?;
+            let shape = key.shape()?;
             for domain in [Element::Vertex, Element::Edge, Element::Face] {
-                if hidden.mask(domain).len() != element_count(shape, domain) as usize {
+                if hidden.mask(domain).len() != element_count(&shape, domain) as usize {
                     return Err("Invalid hidden element mask.");
                 }
             }
@@ -130,7 +130,7 @@ impl Edit {
             }
         }
         for (key, selected) in &self.selected {
-            let count = element_count(Primitive::from_resolution(key.resolution)?, self.domain);
+            let count = element_count(&key.shape()?, self.domain);
             if selected.last().is_some_and(|&index| index >= count) {
                 return Err("Selection index outside the mesh.");
             }
@@ -225,56 +225,97 @@ impl Edit {
     }
 }
 
+impl SelectionPart {
+    // All producers know the element order already. Pack sorted weights once,
+    // keeping the Boolean representation when every stored weight is one.
+    pub(super) fn from_sorted(
+        range: Range<'_>,
+        mesh: &Mesh,
+        domain: Element,
+        entries: impl Iterator<Item = (u32, f32)>,
+    ) -> Option<Self> {
+        let mut elements = Vec::new();
+        let mut values = Vec::new();
+        for (index, weight) in entries {
+            if weight <= 0. {
+                continue;
+            }
+            if weight < 1. || !values.is_empty() {
+                if values.is_empty() {
+                    values.resize(elements.len(), 1.);
+                }
+                values.push(weight);
+            }
+            elements.push(index);
+        }
+        if elements.is_empty() {
+            return None;
+        }
+        let elements: Arc<[u32]> = elements.into();
+        let values: Arc<[f32]> = values.into();
+        let (vertices, weights) = if domain == Element::Vertex {
+            (elements.clone(), values.clone())
+        } else {
+            // A shared vertex gets the strongest incident weight, once.
+            let mut dense = vec![0.0f32; range.len(Element::Vertex)];
+            for (i, &element) in elements.iter().enumerate() {
+                let weight = values.get(i).copied().unwrap_or(1.);
+                for vertex in range.vertices(mesh, domain, element as usize) {
+                    let v = &mut dense[vertex - range.first];
+                    *v = v.max(weight);
+                }
+            }
+            let mut indices = Vec::new();
+            let mut weights = Vec::new();
+            for (i, v) in dense.into_iter().enumerate() {
+                if v > 0. {
+                    indices.push(i as u32);
+                    if !values.is_empty() {
+                        weights.push(v);
+                    }
+                }
+            }
+            (indices.into(), weights.into())
+        };
+        Some(Self {
+            elements,
+            vertices,
+            values,
+            weights,
+            ..Default::default()
+        })
+    }
+}
+
 impl Attribute {
     pub fn write(&mut self, scene: &Scene, mesh: &Mesh, id: NodeId, mut changes: Values) {
         for r in ranges(scene).filter(|r| r.part.owner == id) {
             let key = &r.part.key;
-            let Some(mut values) = changes.remove(key) else {
+            let Some(values) = changes.remove(key) else {
                 continue;
             };
-            if let Some(old) = self.parts.get(key) {
-                for (i, value) in old.entries() {
-                    values.entry(i).or_insert(value);
+            // Merge a brush dab with the prior sorted mask in one pass. A
+            // zero in the new stream explicitly erases the old value.
+            let old = self.parts.get(key);
+            let mut before = old.into_iter().flat_map(SelectionPart::entries).peekable();
+            let mut after = values.into_iter().peekable();
+            let merged = std::iter::from_fn(move || match (before.peek(), after.peek()) {
+                (Some((a, _)), Some((b, _))) if a == b => {
+                    before.next();
+                    after.next()
+                }
+                (Some((a, _)), Some((b, _))) if a < b => before.next(),
+                (_, Some(_)) => after.next(),
+                _ => before.next(),
+            });
+            match SelectionPart::from_sorted(r, mesh, self.domain, merged) {
+                Some(part) => {
+                    self.parts.insert(key.clone(), part);
+                }
+                None => {
+                    self.parts.remove(key);
                 }
             }
-            values.retain(|_, v| *v > 0.);
-            if values.is_empty() {
-                self.parts.remove(key);
-                continue;
-            }
-            let elements: Arc<[u32]> = values.keys().copied().collect();
-            let fractional = values.values().any(|&v| v < 1.);
-            let weights_of = |entries: &BTreeMap<u32, f32>| -> Arc<[f32]> {
-                if fractional {
-                    entries.values().copied().collect()
-                } else {
-                    Arc::default()
-                }
-            };
-            let stored = weights_of(&values);
-            let (vertices, weights) = if self.domain == Element::Vertex {
-                (elements.clone(), stored.clone())
-            } else {
-                // A shared vertex takes the strongest incident edge or face once.
-                let mut vertices = BTreeMap::<u32, f32>::new();
-                for (&index, &value) in &values {
-                    for v in r.vertices(mesh, self.domain, index as usize) {
-                        let weight = vertices.entry((v - r.first) as u32).or_default();
-                        *weight = weight.max(value);
-                    }
-                }
-                (vertices.keys().copied().collect(), weights_of(&vertices))
-            };
-            self.parts.insert(
-                key.clone(),
-                SelectionPart {
-                    elements,
-                    vertices,
-                    values: stored,
-                    weights,
-                    ..Default::default()
-                },
-            );
         }
         if let Some(pivot) = self.individual_pivot {
             self.group_islands(scene, mesh, id, pivot);
@@ -381,7 +422,8 @@ pub struct MeshCache {
     base: Arc<Mesh>,
     layers: Vec<Vec<Deformation>>,
     marked: Vec<u32>,
-    selected_vertices: Vec<u32>,
+    editing: Option<EditDisplay>,
+    selection_center: Option<Vec3>,
     domain: Element,
     mesh: Arc<Mesh>,
     preview: Option<Preview>,
@@ -389,6 +431,12 @@ pub struct MeshCache {
     pub count: usize,
     pub hidden_count: usize,
     pub hidden_vertices: usize,
+}
+
+struct EditDisplay {
+    id: NodeId,
+    state: std::sync::Weak<Edit>,
+    parts: Vec<(NodeId, MeshKey, Mat4)>,
 }
 
 struct Preview {
@@ -444,6 +492,8 @@ impl MeshCache {
             mesh.edge_weights.resize(mesh.highlights.len() / 2, -2.);
         }
         let mut selected_face = 0;
+        let mut face_indices = (attribute.domain == Element::Face && !attribute.parts.is_empty())
+            .then(|| Arc::make_mut(&mut mesh.indices));
         for r in ranges(scene) {
             let Some(part) = attribute.parts.get(&r.part.key) else {
                 continue;
@@ -463,13 +513,16 @@ impl MeshCache {
                     Element::Face => {
                         let start = 6 * (r.face + i);
                         let first = mesh.vertices.len() as u32;
-                        for v in r.vertices(&source, Element::Face, i) {
+                        let corners = r.vertices(&source, Element::Face, i);
+                        let count = if corners[2] == corners[3] { 3 } else { 4 };
+                        for &v in &corners[..count] {
                             let mut vertex = source.vertices[v];
                             vertex.weight = weight;
                             mesh.vertices.push(vertex);
                         }
-                        let indices = [0, 1, 2, 0, 2, 3].map(|v| first + v);
-                        mesh.indices[start..start + 6].copy_from_slice(&indices);
+                        let indices = [0, 1, 2, 0, 2, count as u32 - 1].map(|v| first + v);
+                        let dst = face_indices.as_mut().unwrap();
+                        dst[start..start + 6].copy_from_slice(&indices);
                     }
                 }
             }
@@ -506,41 +559,49 @@ impl MeshCache {
     pub fn active_center(&self, scene: &Scene, id: NodeId, edit: &Edit) -> Option<Vec3> {
         let (key, index) = edit.active(scene, id)?;
         let r = ranges(scene).find(|r| r.part.owner == id && r.part.key == *key)?;
-        let sum = r
-            .vertices(&self.mesh, edit.domain, index as usize)
-            .map(|v| Vec3::from(self.mesh.vertices[v].position))
-            .into_iter()
-            .sum::<Vec3>();
-        Some(r.part.model.transform_point3(sum * 0.25))
+        let center = self
+            .mesh
+            .center(r.vertices(&self.mesh, edit.domain, index as usize));
+        Some(r.part.model.transform_point3(center))
     }
 
-    // Edges and faces can share vertices. Count each vertex once in the pivot.
-    pub fn selection_center(&self, scene: &Scene) -> Option<Vec3> {
-        let count = self.selected_vertices.len();
-        if count == 0 {
-            return None;
+    pub fn selection_center(&self) -> Option<Vec3> {
+        self.selection_center
+    }
+
+    pub fn update(&mut self, scene: &Scene, editing: Option<(NodeId, &Arc<Edit>)>) -> Arc<Mesh> {
+        let rebuild = !scene.parts.iter().map(|p| &p.shape).eq(self.shapes.iter());
+        let deformed = !scene.parts.iter().map(|p| &p.deformations).eq(&self.layers);
+        if !rebuild
+            && !deformed
+            && let Some((id, state)) = editing
+            && let Some(last) = &self.editing
+            && last.id == id
+            && last.state.as_ptr() == Arc::as_ptr(state)
+            && last.parts.len() == scene.parts.len()
+            && last
+                .parts
+                .iter()
+                .zip(&scene.parts)
+                .all(|((owner, key, model), p)| {
+                    *owner == p.owner && *key == p.key && *model == p.model
+                })
+        {
+            return self.mesh.clone();
         }
-        let sum = self
-            .selected_vertices
-            .iter()
-            .map(|&index| {
-                let v = &self.mesh.vertices[index as usize];
-                scene.parts[v.part as usize]
-                    .model
-                    .transform_point3(v.position.into())
-            })
-            .sum::<Vec3>();
-        Some(sum / count as f32)
-    }
-
-    pub fn update(&mut self, scene: &Scene, editing: Option<(NodeId, &Edit)>) -> Arc<Mesh> {
-        let rebuild = !scene
-            .parts
-            .iter()
-            .map(|p| p.shape)
-            .eq(self.shapes.iter().copied());
+        self.editing = editing.map(|(id, state)| EditDisplay {
+            id,
+            state: Arc::downgrade(state),
+            parts: scene
+                .parts
+                .iter()
+                .map(|p| (p.owner, p.key.clone(), p.model))
+                .collect(),
+        });
         if rebuild {
-            self.shapes = scene.parts.iter().map(|p| p.shape).collect();
+            self.preview = None;
+            self.visible = None;
+            self.shapes = scene.parts.iter().map(|p| p.shape.clone()).collect();
             self.base = Arc::new(Mesh::join(&self.shapes));
         }
         let mut marked = Vec::new();
@@ -567,19 +628,10 @@ impl MeshCache {
         }
         let selection_changed = marked != self.marked || domain != self.domain;
         if selection_changed {
-            self.selected_vertices.clone_from(&marked);
-            if domain != Element::Vertex {
-                self.selected_vertices.sort_unstable();
-                self.selected_vertices.dedup();
-            }
             self.marked = marked;
             self.domain = domain;
         }
-        if rebuild
-            || selection_changed
-            || hidden != self.mesh.hidden
-            || !scene.parts.iter().map(|p| &p.deformations).eq(&self.layers)
-        {
+        if rebuild || selection_changed || hidden != self.mesh.hidden || deformed {
             self.layers = scene.parts.iter().map(|p| p.deformations.clone()).collect();
             self.mesh = self.base.clone();
             self.hidden_count = hidden.mask(domain).iter().filter(|&&b| b).count();
@@ -616,6 +668,32 @@ impl MeshCache {
                 }
             }
         }
+        self.selection_center = if self.marked.is_empty() {
+            None
+        } else {
+            // Each vertex contributes once, even if multiple selected faces
+            // share it. Avoid sorting six indices per face.
+            let mut seen = if domain == Element::Vertex {
+                Vec::new()
+            } else {
+                vec![false; self.mesh.vertices.len()]
+            };
+            let mut count = 0usize;
+            let mut sum = glam::DVec3::ZERO;
+            for &index in &self.marked {
+                let index = index as usize;
+                if !seen.is_empty() && std::mem::replace(&mut seen[index], true) {
+                    continue;
+                }
+                let v = &self.mesh.vertices[index];
+                sum += scene.parts[v.part as usize]
+                    .model
+                    .transform_point3(v.position.into())
+                    .as_dvec3();
+                count += 1;
+            }
+            Some((sum / count as f64).as_vec3())
+        };
         self.mesh.clone()
     }
 }

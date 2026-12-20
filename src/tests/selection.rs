@@ -171,7 +171,7 @@ fn tweak_drags_create_transform_nodes_and_keep_undo_and_edit_masks() {
 #[test]
 fn attribute_edit_region_then_assign_and_legacy_project_defaults() {
     let mut h = transforms::cube();
-    let id = h.add("Attribute");
+    let id = h.add("Vertex Attribute");
     h.click(h.label("Edit Mode"));
     h.frame(vec![Event::PointerMoved(pos2(311., 423.))]);
     h.key(Key::L, Modifiers::SHIFT);
@@ -354,7 +354,7 @@ fn xray_circle_ignores_a_second_visible_copy_of_the_edited_mesh() {
 fn paint_mode_stays_on_the_surface_with_xray_enabled() {
     let mut h = transforms::cube();
     h.key(Key::Z, Modifiers::ALT);
-    let id = h.add("Attribute");
+    let id = h.add("Vertex Attribute");
     h.click(h.label("Paint Mode"));
     h.studio.objects.brushes.get_mut(&id).unwrap().radius = 18.;
     h.click(pos2(381., 599.));
@@ -422,15 +422,16 @@ fn alt_click_traces_both_torus_directions_in_a_join_and_toggles_complete_loops()
 #[test]
 fn loops_stop_at_cube_corners_and_attribute_face_strips_can_be_assigned() {
     let mut h = transforms::cube();
-    let id = h.add("Attribute");
-    h.click(h.label("Edit Mode"));
     let edge = pos2(434., 426.);
-    alt_click(&mut h, edge, false);
-    assert_eq!(h.studio.objects.count(), 2);
-    h.key(Key::Num2, Modifiers::NONE);
-    alt_click(&mut h, edge, false);
-    assert_eq!(h.studio.objects.count(), 1);
-    h.key(Key::Num3, Modifiers::NONE);
+    for (domain, count) in [(Element::Vertex, 2), (Element::Edge, 1)] {
+        let mut h = transforms::cube();
+        h.add(domain.attribute_name());
+        h.click(h.label("Edit Mode"));
+        alt_click(&mut h, edge, false);
+        assert_eq!(h.studio.objects.count(), count);
+    }
+    let id = h.add("Face Attribute");
+    h.click(h.label("Edit Mode"));
     alt_click(&mut h, edge, false);
     assert_eq!(h.studio.objects.count(), 4);
     h.key(Key::I, Modifiers::CTRL);
@@ -570,7 +571,7 @@ fn numpad_shortcuts_change_one_layer_and_leave_ui_zoom_alone() {
 #[test]
 fn attribute_edit_paths_and_steps_only_write_on_assignment() {
     let mut h = transforms::cube();
-    let id = h.add("Attribute");
+    let id = h.add("Vertex Attribute");
     h.click(h.label("Edit Mode"));
     h.click(pos2(294., 420.));
     modified_click(&mut h, pos2(614., 383.), Modifiers::CTRL);

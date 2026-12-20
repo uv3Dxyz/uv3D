@@ -46,7 +46,7 @@ impl Recent {
         // Failure to store the menu must never invalidate a successful save.
         let result = fs::create_dir_all(path.parent().unwrap())
             .map_err(|e| e.to_string())
-            .and_then(|_| files::write_json(path, |w| serde_json::to_writer(w, &self.entries)));
+            .and_then(|_| files::write_file(path, |w| serde_json::to_writer(w, &self.entries)));
         if let Err(error) = result {
             eprintln!("Could not update recent projects. {error}");
         }

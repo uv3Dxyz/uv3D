@@ -153,7 +153,7 @@ impl Studio {
             studio: &*self,
         };
         // Avoid adding multiple indented lines per painted element.
-        files::write_json(path, |w| serde_json::to_writer(w, &file))?;
+        files::write_file(path, |w| serde_json::to_writer(w, &file))?;
         self.project.path = Some(path.to_owned());
         self.mark_saved();
         self.project.recent.remember(path);
@@ -169,7 +169,7 @@ impl Studio {
         }
         let mut loaded = file.studio;
         loaded.validate_project()?;
-        loaded.graph.normalize_names();
+        loaded.graph.normalize_after_load();
         loaded.objects.retain(&loaded.graph);
         self.replace_project(loaded, Some(path));
         Ok(())

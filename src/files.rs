@@ -5,9 +5,9 @@ use std::{
 };
 
 // Keep the previous file intact until the complete replacement is on disk.
-pub fn write_json(
+pub fn write_file<E: std::fmt::Display>(
     path: &Path,
-    serialize: impl FnOnce(&mut BufWriter<&mut File>) -> serde_json::Result<()>,
+    serialize: impl FnOnce(&mut BufWriter<&mut File>) -> Result<(), E>,
 ) -> Result<(), String> {
     let parent = path
         .parent()
@@ -15,7 +15,7 @@ pub fn write_json(
         .unwrap_or(Path::new("."));
     let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
     {
-        let mut writer = BufWriter::new(temp.as_file_mut());
+        let mut writer = BufWriter::with_capacity(128 * 1024, temp.as_file_mut());
         serialize(&mut writer).map_err(|e| e.to_string())?;
         writer
             .write_all(b"\n")

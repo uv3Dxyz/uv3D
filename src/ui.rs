@@ -1,6 +1,13 @@
 use crate::graph::NodeId;
 use eframe::egui::*;
 
+mod expression;
+mod parameters;
+pub use expression::evaluate as evaluate_number;
+pub use parameters::{
+    Parameters, choice_shortcuts, clipboard, numeric_shortcuts, reset_requested, toggle_shortcuts,
+};
+
 pub fn pressed_once(input: &InputState, key: Key, mods: Modifiers) -> bool {
     input.events.iter().any(|e| {
         matches!(e, Event::Key { key: k, pressed: true, repeat: false, modifiers, .. }
@@ -202,6 +209,10 @@ pub enum Icon {
     Cube,
     Graph,
     Sliders,
+    Convert,
+    Math,
+    Invert,
+    Curve,
     Knot,
     Move,
     Rotate,
@@ -308,6 +319,45 @@ impl Icon {
                 path(&[(-3., -5.), (0., -5.), (0., 5.), (3., 5.)]);
                 path(&[(0., 0.), (6., 0.), (6., -3.)]);
                 circle(6., -5., 2.);
+            }
+            Self::Convert => {
+                for s in [-1., 1.] {
+                    path(&[(-8. * s, -4. * s), (8. * s, -4. * s)]);
+                    path(&[(4. * s, -8. * s), (8. * s, -4. * s), (4. * s, 0.)]);
+                }
+            }
+            Self::Invert => {
+                circle(0., 0., 8.);
+                let arc = (0..=20)
+                    .map(|i| {
+                        let a = std::f32::consts::PI * (i as f32 / 20. - 0.5);
+                        pos(8. * a.cos(), 8. * a.sin())
+                    })
+                    .collect();
+                p.add(Shape::convex_polygon(arc, color, Stroke::NONE));
+            }
+            Self::Curve => {
+                path(&[(-8., -9.), (-8., 8.), (9., 8.)]);
+                path(&[
+                    (-7., 6.),
+                    (-3., 5.),
+                    (-1., 3.),
+                    (2., -4.),
+                    (4., -6.),
+                    (8., -7.),
+                ]);
+                p.circle_filled(pos(0.5, -0.5), 2.25 * scale, color);
+            }
+            Self::Math => {
+                path(&[(-9., -5.), (-1., -5.)]);
+                path(&[(-5., -9.), (-5., -1.)]);
+                path(&[(1., -5.), (9., -5.)]);
+                path(&[(-8., 2.), (-2., 8.)]);
+                path(&[(-8., 8.), (-2., 2.)]);
+                path(&[(1., 5.), (9., 5.)]);
+                for y in [2., 8.] {
+                    p.circle_filled(pos(5., y), scale, color);
+                }
             }
             Self::Sliders => {
                 for (y, x) in [(-6., -3.), (0., 4.), (6., -1.)] {

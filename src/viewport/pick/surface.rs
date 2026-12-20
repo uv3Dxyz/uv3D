@@ -1,0 +1,249 @@
+use super::{Element, Mesh, Picker, Pos2, Scene, Values, Vec3, ranges};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
+
+#[derive(Clone, Copy)]
+pub(in crate::viewport) struct Contact {
+    face: usize,
+    pub world: Vec3,
+    pub scale: f32,
+}
+
+impl Picker {
+    pub(in crate::viewport) fn contact(&self, pos: Pos2) -> Option<Contact> {
+        let hit = self.front(pos)?;
+        Some(Contact {
+            face: hit.face,
+            world: hit.world,
+            scale: self.view.scale_at(hit.world),
+        })
+    }
+}
+
+// Approximate surface distance by crossing quads at shared vertices and at
+// the closest point on each boundary edge. The latter lets a dab wrap over
+// a long edge even when neither endpoint is inside the brush.
+pub(in crate::viewport) struct SurfaceBrush {
+    faces: Vec<[usize; 8]>,
+    incident: Vec<Vec<usize>>,
+    wave: Wave,
+}
+
+#[derive(Default)]
+struct Wave {
+    distances: Vec<f32>,
+    touched: Vec<usize>,
+    queue: BinaryHeap<Reverse<(u32, usize)>>,
+}
+
+impl Wave {
+    fn visit(&mut self, site: usize, distance: f32) {
+        if self.distances[site].is_infinite() {
+            self.touched.push(site);
+        }
+        self.distances[site] = distance;
+        // Non-negative finite floats have the same ordering as their bits.
+        self.queue.push(Reverse((distance.to_bits(), site)));
+    }
+
+    fn pop(&mut self) -> Option<(usize, f32)> {
+        while let Some(Reverse((bits, site))) = self.queue.pop() {
+            let distance = f32::from_bits(bits);
+            if distance <= self.distances[site] {
+                return Some((site, distance));
+            }
+        }
+        for site in self.touched.drain(..) {
+            self.distances[site] = f32::INFINITY;
+        }
+        None
+    }
+}
+
+impl SurfaceBrush {
+    pub(in crate::viewport) fn new(mesh: &Mesh) -> Self {
+        let vertices = mesh.vertices.len();
+        let edges: HashMap<_, _> = mesh
+            .edges
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .enumerate()
+            .map(|(i, &[a, b])| ((a.min(b), a.max(b)), vertices + i))
+            .collect();
+        let mut incident = vec![vec![]; vertices + edges.len()];
+        let faces = mesh
+            .indices
+            .as_chunks::<6>()
+            .0
+            .iter()
+            .enumerate()
+            .map(|(i, &[a, b, c, _, _, d])| {
+                let edge = |u: u32, v: u32| {
+                    if u == v {
+                        u as usize
+                    } else {
+                        edges[&(u.min(v), u.max(v))]
+                    }
+                };
+                let sites = [
+                    a as usize,
+                    b as usize,
+                    c as usize,
+                    d as usize,
+                    edge(a, b),
+                    edge(b, c),
+                    edge(c, d),
+                    edge(d, a),
+                ];
+                if !mesh.hidden.get(Element::Face, i) {
+                    for site in sites {
+                        incident[site].push(i);
+                    }
+                }
+                sites
+            })
+            .collect();
+        Self {
+            faces,
+            wave: Wave {
+                distances: vec![f32::INFINITY; incident.len()],
+                ..Default::default()
+            },
+            incident,
+        }
+    }
+
+    pub(in crate::viewport) fn dab(
+        &mut self,
+        picker: &Picker,
+        scene: &Scene,
+        domain: Element,
+        contact: Contact,
+        radius: f32,
+        hits: &mut Values,
+    ) {
+        let mesh = &picker.mesh;
+        let vertices = mesh.vertices.len();
+        let part = mesh.vertices[self.faces[contact.face][0]].part as usize;
+        let range = ranges(scene).nth(part).unwrap();
+        let offset = match domain {
+            Element::Vertex => range.first,
+            Element::Edge => range.edge,
+            Element::Face => range.face,
+        };
+        let values = hits.entry(range.part.key.clone()).or_default();
+        let mut mark = |index: usize, distance: f32| {
+            if !mesh.hidden.get(domain, index) {
+                let value = values.entry((index - offset) as u32).or_default();
+                *value = value.max(1. - distance / radius);
+            }
+        };
+        let position = |site: usize| {
+            if site < vertices {
+                return picker.points[site].world;
+            }
+            let [a, b] = mesh.edges.as_chunks::<2>().0[site - vertices]
+                .map(|i| picker.points[i as usize].world);
+            let edge = b - a;
+            let t = (contact.world - a).dot(edge) / edge.length_squared().max(1e-20);
+            a + edge * t.clamp(0., 1.)
+        };
+        let mut expand = |face: usize, from: Vec3, travelled: f32, wave: &mut Wave| {
+            if domain == Element::Face {
+                mark(face, travelled);
+            }
+            for site in self.faces[face] {
+                if wave.distances[site] <= travelled {
+                    continue;
+                }
+                let distance = travelled + from.distance(position(site));
+                if distance < radius && distance < wave.distances[site] {
+                    wave.visit(site, distance);
+                    match domain {
+                        Element::Vertex if site < vertices => mark(site, distance),
+                        Element::Edge if site >= vertices => mark(site - vertices, distance),
+                        _ => {}
+                    }
+                }
+            }
+        };
+        expand(contact.face, contact.world, 0., &mut self.wave);
+        while let Some((site, distance)) = self.wave.pop() {
+            let point = position(site);
+            for &face in &self.incident[site] {
+                expand(face, point, distance, &mut self.wave);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{geometry::Primitive, graph::Part, viewport::pick::View};
+    use eframe::egui::{Rect, pos2, vec2};
+    use glam::Mat4;
+
+    // Looking straight down at the top face, the sides are fully edge-on.
+    // The second cube is only five pixels away but has no shared edges.
+    fn paint(domain: Element, pos: Pos2, radius: f32) -> Values {
+        let mut scene = Scene {
+            parts: (1..=2)
+                .map(|i| Part::new(i, i, vec![], Primitive::CUBE, Default::default()))
+                .collect(),
+        };
+        scene.parts[1].model = Mat4::from_translation(Vec3::X * 2.05);
+        let view = View {
+            rect: Rect::from_min_size(Pos2::ZERO, vec2(600., 600.)),
+            vp: Mat4::orthographic_rh(-3., 3., -3., 3., 0.1, 100.)
+                * Mat4::look_at_rh(Vec3::Z * 5., Vec3::ZERO, Vec3::Y),
+            right: Vec3::X,
+            up: Vec3::Y,
+            scale: 0.01,
+        };
+        let picker = Picker::new(&view, &scene, Mesh::join(&[Primitive::CUBE; 2]).into());
+        let mut brush = SurfaceBrush::new(picker.mesh());
+        let mut values = Values::new();
+        let contact = picker.contact(pos).unwrap();
+        brush.dab(
+            &picker,
+            &scene,
+            domain,
+            contact,
+            radius * contact.scale,
+            &mut values,
+        );
+        assert!(values.keys().all(|key| key.source == 1));
+        values
+    }
+
+    #[test]
+    fn short_dab_wraps_across_a_long_edge_without_crossing_a_gap() {
+        let pos = pos2(390., 300.);
+        let faces = paint(Element::Face, pos, 40.);
+        let weights = faces.values().next().unwrap();
+        assert_eq!(weights.len(), 2);
+        assert_eq!(weights[&1], 1.);
+        assert!((weights[&5] - 0.75).abs() < 1e-5);
+        let edges = paint(Element::Edge, pos, 40.);
+        let weights = edges.values().next().unwrap();
+        assert_eq!(weights.len(), 1);
+        assert!((weights[&10] - 0.75).abs() < 1e-5);
+    }
+
+    #[test]
+    fn hidden_side_requires_enough_radius_to_travel_around_the_corner() {
+        let pos = pos2(395., 395.);
+        let near = paint(Element::Vertex, pos, 100.);
+        let weights = near.values().next().unwrap();
+        assert!(weights.contains_key(&5));
+        assert!(!weights.contains_key(&1));
+        let far = paint(Element::Vertex, pos, 220.);
+        let weights = far.values().next().unwrap();
+        assert!(weights[&1] > 0. && weights[&1] < weights[&5]);
+        // The bottom face is two units behind the contact but three units away along the surface.
+        let center = paint(Element::Face, pos2(300., 300.), 250.);
+        assert!(!center.values().next().unwrap().contains_key(&0));
+    }
+}
