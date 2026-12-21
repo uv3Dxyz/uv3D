@@ -1,4 +1,5 @@
 mod curve;
+mod modeling;
 use eframe::egui::*;
 use std::ops::RangeInclusive;
 
@@ -96,7 +97,12 @@ pub fn show(
         )
         .clicked()
     {
-        node.kind = node.kind.reset();
+        let reset = node.kind.reset();
+        let refresh = node.kind.tracks_face_selection() && reset != node.kind;
+        node.kind = reset;
+        if refresh && objects.editing(current) && objects.domain(current) == Element::Face {
+            objects.select_model_result(graph, current);
+        }
     }
     let body = Rect::from_min_max(head.left_bottom(), rect.max);
     let mut child = ui.new_child(
@@ -170,6 +176,16 @@ pub fn show(
                 None
             };
             let mut fields = Parameters::begin(ui);
+            if current_node.attribute() {
+                let field = property(ui, "Attribute name");
+                let node = graph.get_mut(current).unwrap();
+                let response=ui.place(field,TextEdit::singleline(&mut node.attribute_name)
+                    .id(Id::unique(("attribute name",current)))
+                    .hint_text(&node.name)
+                    .desired_width(field.width()))
+                    .on_hover_text("Use the same name and domain to combine values in Join Mesh. Leave blank to use the node name.");
+                if response.changed() { graph.sync_field_name(current); }
+            }
             match &mut graph.get_mut(current).unwrap().kind {
                 Kind::Source(Primitive::Obj(_)) | Kind::SaveObj(_) => {
                     obj_properties(ui, graph, current, objects)
@@ -275,6 +291,33 @@ pub fn show(
                         pivot_fields(ui, &mut fields);
                     }
                 }
+                Kind::GetAttribute(_) => {
+                    section(ui, "Interpolated attributes", |ui| {
+                        let node = graph.get(current).unwrap();
+                        let members = node.inputs[0]
+                            .map(|id| graph.attribute_members(id))
+                            .unwrap_or_default();
+                        let active = graph.attribute_choice(node).ok().map(|(_, source)| source);
+                        let name = active.map_or("Choose attribute", |id| graph.field_name(id));
+                        let field = property(ui, "Attribute");
+                        let response = ui.place(field, Button::new(name).truncate());
+                        Popup::menu(&response).show(|ui| {
+                            ui.set_min_width(field.width());
+                            ScrollArea::vertical().max_height(280.).show(ui, |ui| {
+                                for id in members {
+                                    if ui
+                                            .selectable_label(active == Some(id), graph.field_label(id))
+                                            .clicked()
+                                    {
+                                        graph.get_mut(current).unwrap().kind =
+                                            Kind::GetAttribute(Some(id));
+                                        ui.close();
+                                    }
+                                }
+                            });
+                        });
+                    });
+                }
                 Kind::SmoothAttribute(s) => {
                     let defaults = Smooth::default();
                     section(ui, "Smoothing", |ui| {
@@ -283,7 +326,7 @@ pub fn show(
                             "Iterations",
                             &mut s.iterations,
                             defaults.iterations,
-                            1..=100,
+                            1..=Smooth::MAX_ITERATIONS,
                         );
                         fields.property_number(
                             ui,
@@ -389,25 +432,27 @@ pub fn show(
                                 (0.005, 2, ""),
                             );
                         }
-                        let field = property(ui, "Smooth shading");
-                        toggle_shortcuts(ui, row_rect(ui, field), &mut m.smooth, defaults.smooth);
-                        let response = hit(ui, field, "smooth");
-                        if response.clicked() {
-                            m.smooth = !m.smooth;
-                        }
-                        let toggle = Rect::from_center_size(
-                            field.left_center() + vec2(17., 0.),
-                            vec2(34., 19.),
-                        );
-                        ui.painter()
-                            .rect_filled(toggle, 10, if m.smooth { PURPLE } else { HOVER });
-                        ui.painter().circle_filled(
-                            toggle.center() + vec2(if m.smooth { 7. } else { -7. }, 0.),
-                            6.,
-                            TEXT,
-                        );
+                        property_toggle(ui, "Smooth shading", &mut m.smooth, defaults.smooth);
                     });
                 }
+                Kind::LoopCut(_)
+                | Kind::Subdivision(_)
+                | Kind::Extrude(_)
+                | Kind::Inset(_)
+                | Kind::Bevel(_)
+                | Kind::Delete(_)
+                | Kind::Dissolve(_)
+                | Kind::Fill(_)
+                | Kind::GridFill(_)
+                | Kind::TriangulateFaces(_)
+                | Kind::TrisToQuads(_)
+                | Kind::PokeFaces(_)
+                | Kind::Solidify(_)
+                | Kind::Subset
+                | Kind::ApplySubset(_)
+                | Kind::SurfaceDeform(_)
+                | Kind::BridgeEdgeLoops(_)
+                | Kind::Merge(_) => modeling::properties(ui, graph, current, objects, &mut fields),
                 Kind::JoinMesh => {
                     section(ui, "Joined mesh", |ui| {
                         let scene = graph.evaluate_node(current);
@@ -415,6 +460,7 @@ pub fn show(
                             let (v, t) = scene.counts();
                             for (name, value) in [
                                 ("Meshes", scene.parts.len().to_string()),
+                                ("Attributes", graph.attribute_members(current).len().to_string()),
                                 ("Vertices", v.to_string()),
                                 ("Triangles", t.to_string()),
                             ] {
@@ -451,7 +497,14 @@ pub fn show(
                     Ok(crate::graph::FilterOutput::Weights(data)) => {
                         for (name, value) in [
                             ("Domain", data.domain.name().to_owned()),
-                            ("Data type", "Float".to_owned()),
+                            (
+                                "Data type",
+                                match data.data_type {
+                                    AttributeType::Boolean => "Boolean",
+                                    AttributeType::Float => "Float",
+                                }
+                                .to_owned(),
+                            ),
                             ("Assigned", data.count().to_string()),
                         ] {
                             let rect = property(ui, name);
@@ -465,55 +518,52 @@ pub fn show(
             }
             section(ui, "Connections", |ui| {
                 let current_node = graph.get(current).unwrap();
-                let inputs = &current_node.inputs;
                 let mut found = false;
-                let sources = inputs
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(slot, id)| Some((Some(slot), graph.get((*id)?)?)));
-                let destinations = graph
-                    .nodes
-                    .iter()
-                    .filter(|n| n.inputs.contains(&Some(current)))
-                    .map(|n| (None, n));
-                for (slot, other) in sources.chain(destinations) {
-                    let name = match slot {
-                        Some(i) if matches!(current_node.kind, Kind::AttributeMath(_)) => {
-                            ["Input A", "Input B"][i].to_owned()
-                        }
-                        Some(_)
-                            if filter || matches!(current_node.kind, Kind::SaveAttribute(_)) =>
-                        {
-                            "Attribute".to_owned()
-                        }
-                        Some(_) if current_node.attribute() => "Mesh".to_owned(),
-                        Some(i) if current_node.mask_input(i) => "Mask".to_owned(),
-                        Some(_) if matches!(current_node.kind, Kind::Transform(_)) => {
-                            "Geometry".to_owned()
-                        }
-                        Some(i) if inputs.len() > 1 => format!("Input {}", i + 1),
-                        Some(_) => "Input".to_owned(),
-                        None if current_node.attribute() => "Mask output".to_owned(),
-                        None => "Output".to_owned(),
+                let incoming = current_node.links().map(|link| (link, true));
+                let outgoing = graph.nodes.iter().flat_map(|n| n.links())
+                    .filter(|link|link.from==current || current_node.outputs.iter().any(|o|o.id == link.from))
+                    .map(|link|(link,false));
+                let mut disconnect = None;
+                for (link, input) in incoming.chain(outgoing) {
+                    let (Some(source),Some(dest)) = (graph.source_node(link.from),graph.get(link.to)) else {continue};
+                    let (other, title, caption) = if input {
+                        (source,dest.input_label(link).to_owned(),graph.source_label(link.from))
+                    } else {
+                        let name = if link.from!=current {
+                            graph.field_label(link.from)
+                        } else if current_node.attribute() {
+                            "Attribute output".into()
+                        } else if dest.is_collection_link(link) {
+                            "Attributes output".into()
+                        } else {"Output".into()};
+                        (dest,name,format!("{} · {}",dest.name,dest.input_label(link)))
                     };
                     found = true;
-                    let field = property(ui, &name);
-                    let response = hit(ui, field, ("connected", slot, other.id));
-                    if response.clicked() {
+                    let mut field = property(ui, &title);
+                    let remove = Rect::from_center_size(field.right_center()-vec2(11.,0.),Vec2::splat(22.));
+                    field.set_right(remove.left()-4.);
+                    let response = hit(ui, field, ("connected",link)).on_hover_text(&caption);
+                    let close = hit(ui,remove,("disconnect",link)).on_hover_text("Disconnect this wire");
+                    if close.clicked() || response.secondary_clicked() {
+                        disconnect=Some(link);
+                    } else if response.clicked() {
                         *selected = vec![other.id];
                     }
                     let p = ui.painter();
                     p.rect_filled(field, 4, if response.hovered() { HOVER } else { FIELD });
                     let (icon, color, _) = other.kind.style();
                     icon.draw(p, field.left_center() + vec2(16., 0.), 15., color);
-                    node_label(
-                        p,
-                        field.left_center() + vec2(31., 0.),
-                        &other.name,
-                        13.5,
-                        field.width() - 54.,
-                    );
+                    node_label(p,field.left_center() + vec2(31., 0.),&caption,13.5,field.width() - 54.);
                     Icon::Right.draw(p, field.right_center() - vec2(13., 0.), 13., MUTED);
+                    let color = highlight(p,&close,false);
+                    for y in [-4.,4.] {
+                        let d=vec2(4.,y);
+                        p.line_segment([remove.center()-d,remove.center()+d],Stroke::new(1.5,color));
+                    }
+                }
+                if let Some(link)=disconnect {
+                    graph.disconnect_link(link);
+                    ui.ctx().request_repaint();
                 }
                 if !found {
                     let row = line(ui, 30.);
@@ -527,6 +577,22 @@ pub fn show(
                 }
             });
         });
+}
+
+fn property_toggle(ui: &mut Ui, label: &str, value: &mut bool, default: bool) {
+    let field = property(ui, label);
+    toggle_shortcuts(ui, row_rect(ui, field), value, default);
+    if hit(ui, field, label).clicked() {
+        *value = !*value;
+    }
+    let toggle = Rect::from_center_size(field.left_center() + vec2(17., 0.), vec2(34., 19.));
+    ui.painter()
+        .rect_filled(toggle, 10, if *value { PURPLE } else { HOVER });
+    ui.painter().circle_filled(
+        toggle.center() + vec2(if *value { 7. } else { -7. }, 0.),
+        6.,
+        TEXT,
+    );
 }
 
 fn filter_choice<T: Copy + PartialEq>(

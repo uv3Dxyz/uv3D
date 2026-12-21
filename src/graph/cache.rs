@@ -1,6 +1,6 @@
 //! Evaluated weights are shared by the inspector, viewport and mask consumers.
-//! Snapshot only dependencies. Moving a node, renaming it or orbiting the
-//! camera must not rerun a filter. All large buffers in Kind are Arc-backed.
+//! Snapshot only dependencies. Attribute names affect joins. All large
+//! buffers in Kind are Arc-backed.
 use super::{Attribute, Graph, Node, NodeId};
 use std::cell::RefCell;
 
@@ -18,7 +18,12 @@ impl Entry {
     fn valid(&self, graph: &Graph) -> bool {
         self.inputs.iter().all(|(index, source)| {
             graph.nodes.get(*index).is_some_and(|node| {
-                node.id == source.id && node.inputs == source.inputs && node.kind == source.kind
+                node.id == source.id
+                    && node.inputs == source.inputs
+                    && node.attributes == source.attributes
+                    && node.outputs == source.outputs
+                    && (!node.attribute() || node.field_name() == source.field_name())
+                    && node.kind == source.kind
             })
         })
     }
@@ -65,6 +70,7 @@ impl Clone for Graph {
             nodes: self.nodes.clone(),
             next_id: self.next_id,
             filters: FilterCache::default(),
+            models: Default::default(),
         }
     }
 }

@@ -225,6 +225,8 @@ fn masked_transform_keeps_its_attribute_and_selection_when_editing_the_pivot() {
     let id = h.studio.selected[0];
     let mut expected = h.studio.graph.clone();
     assert!(expected.get(id).unwrap().inputs[1].is_some());
+    assert!(!h.studio.objects.editing(id));
+    h.key(Key::Tab, Modifiers::NONE);
     begin(&mut h, Key::G, Key::Y, false);
     number(&mut h, "2");
     begin(&mut h, Key::R, Key::X, false);

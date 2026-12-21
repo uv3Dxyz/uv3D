@@ -128,6 +128,24 @@ impl NodeMenu {
             Kind::Source(Primitive::Tube(Tube::TORUS)),
             Kind::Transform(Default::default()),
             Kind::JoinMesh,
+            Kind::Subset,
+            Kind::ApplySubset(Default::default()),
+            Kind::SurfaceDeform(Default::default()),
+            Kind::Subdivision(Default::default()),
+            Kind::LoopCut(Default::default()),
+            Kind::Extrude(Default::default()),
+            Kind::Inset(Default::default()),
+            Kind::Bevel(Default::default()),
+            Kind::Delete(Default::default()),
+            Kind::Dissolve(Default::default()),
+            Kind::Merge(Default::default()),
+            Kind::Fill(Default::default()),
+            Kind::GridFill(Default::default()),
+            Kind::TriangulateFaces(Default::default()),
+            Kind::TrisToQuads(Default::default()),
+            Kind::PokeFaces(Default::default()),
+            Kind::Solidify(Default::default()),
+            Kind::BridgeEdgeLoops(Default::default()),
             Kind::Material(Default::default()),
         ]
         .into_iter()
@@ -170,15 +188,18 @@ impl NodeMenu {
         }
         let mut choice = enter.then(|| results[self.index].clone());
         ui.spacing_mut().item_spacing.y = 2.;
-        let height =
-            (count as f32 * 30. - 2.).min((ui.ctx().content_rect().height() - 85.).max(120.));
+        // Fit the unfiltered catalog below the panel header on typical
+        // desktop windows. Smaller windows still scroll at a readable size.
+        let available = (ui.ctx().content_rect().height() - 142.).max(120.);
+        let step = (available / count as f32).clamp(19., 30.).floor();
+        let height = (count as f32 * step - 2.).min(available);
         ScrollArea::vertical()
             .min_scrolled_height(height)
             .max_height(height)
             .show(ui, |ui| {
                 for (index, kind) in results.into_iter().enumerate() {
-                    let (r, row) =
-                        ui.allocate_exact_size(vec2(ui.available_width(), 28.), Sense::click());
+                    let (r, row) = ui
+                        .allocate_exact_size(vec2(ui.available_width(), step - 2.), Sense::click());
                     let row = row.on_hover_cursor(CursorIcon::PointingHand);
                     if row.hovered() && ui.input(|i| i.pointer.delta() != Vec2::ZERO) {
                         self.index = index;

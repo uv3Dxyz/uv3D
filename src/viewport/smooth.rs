@@ -19,14 +19,14 @@ impl Neighbors {
         match domain {
             Element::Vertex => {
                 for i in 0..part.len(Element::Edge) {
-                    let [a, b, _, _] = part.vertices(mesh, Element::Edge, i);
+                    let [a, b] = part.edge_vertices(mesh, i);
                     connect(a - part.first, b - part.first);
                 }
             }
             Element::Edge => {
                 let mut incident = vec![SmallVec::<[usize; 4]>::new(); part.len(Element::Vertex)];
                 for i in 0..part.len(domain) {
-                    let [a, b, _, _] = part.vertices(mesh, domain, i);
+                    let [a, b] = part.edge_vertices(mesh, i);
                     for v in [a, b] {
                         let edges = &mut incident[v - part.first];
                         for &other in edges.iter() {
@@ -40,11 +40,9 @@ impl Neighbors {
                 let mut borders = ahash::HashMap::<_, SmallVec<[usize; 2]>>::default();
                 borders.reserve(part.len(Element::Edge));
                 for i in 0..part.len(domain) {
-                    let [a, b, c, d] = part.vertices(mesh, domain, i);
-                    for (u, v) in [(a, b), (b, c), (c, d), (d, a)] {
-                        if u == v {
-                            continue;
-                        }
+                    let face = mesh.faces.get(part.face + i);
+                    for j in 0..face.len() {
+                        let (u, v) = (face[j], face[(j + 1) % face.len()]);
                         // A non-manifold edge may have more than two faces.
                         let faces = borders.entry((u.min(v), u.max(v))).or_default();
                         for &other in faces.iter() {
@@ -88,12 +86,18 @@ impl Neighbors {
 
     pub(super) fn smooth(&self, values: &mut Vec<f32>, settings: Smooth) {
         // Read a frozen prior pass so element ordering cannot bias diffusion.
+        if settings.strength == 0. {
+            return;
+        }
         let mut next = vec![0.; values.len()];
         for _ in 0..settings.iterations {
             for (i, ring) in self.0.iter().enumerate() {
                 let sum = ring.iter().map(|&j| values[j as usize]).sum::<f32>();
                 let mean = (sum + values[i]) / (ring.len() + 1) as f32;
                 next[i] = values[i] + settings.strength * (mean - values[i]);
+            }
+            if next == *values {
+                break;
             }
             std::mem::swap(&mut next, values);
         }

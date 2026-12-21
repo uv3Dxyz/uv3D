@@ -30,6 +30,19 @@ cargo test --locked --release benchmark_grid -- --ignored --nocapture
 
 The test exercises the application's panel and viewport preparation at 1440 × 920 without a graphics driver. Each case warms the caches before taking 11 to 31 samples. Only the changing-input case modifies a parameter each frame. These figures exclude GPU rendering and presentation.
 
+## Subdivision and Loop Cut
+
+The same release benchmark adds one Loop Cut after the masked Transform on the 90,000-quad grid, then adds one level of Catmull-Clark subdivision. The table shows median CPU time per frame in milliseconds, excluding GPU work and presentation.
+
+| Action | Median (ms) | Samples |
+| --- | ---: | ---: |
+| Display the cached Loop Cut | 0.081 | 21 |
+| Change Slide by 0.01 each frame | 2.652 | 9 |
+| Display the cached subdivision | 0.075 | 21 |
+| Clear the modeling cache and rebuild both nodes | 49.886 | 7 |
+
+Changing Slide took 21.767 ms with a full ring and mesh rebuild on each change. Reusing the topology lets the node update the new positions and UVs directly. Changing the ring or cut count still requires a rebuild.
+
 ## Interactive Vulkan viewport
 
 A separate run used the NVIDIA GeForce RTX 4090, solid shading and 1180 × 806 viewport regions. The camera orbited the same grid by 0.01 radians per frame at a pitch of 0.85 radians. Each phase ran for 72 frames, with the first 12 excluded.

@@ -30,7 +30,7 @@ struct Topology {
     incident: Vec<Vec<usize>>,
     // For each edge, the incident faces and the opposite edge in each.
     across: Vec<Vec<(usize, usize)>>,
-    quads: Vec<Vec<usize>>,
+    polygons: Vec<Vec<usize>>,
 }
 
 impl Hidden {
@@ -62,16 +62,14 @@ pub(super) fn face_edges(part: Range<'_>, mesh: &Mesh) -> Vec<Vec<usize>> {
     let key = |a: usize, b: usize| [a.min(b), a.max(b)];
     let mut by_pair = HashMap::with_capacity(part.len(Element::Edge));
     for edge in 0..part.len(Element::Edge) {
-        let [a, b, _, _] = part.vertices(mesh, Element::Edge, edge);
+        let [a, b] = part.edge_vertices(mesh, edge);
         by_pair.insert(key(a, b), edge);
     }
     (0..part.len(Element::Face))
         .map(|face| {
-            let [a, b, c, d] = part.vertices(mesh, Element::Face, face);
-            [[a, b], [b, c], [c, d], [d, a]]
-                .into_iter()
-                .filter(|[u, v]| u != v)
-                .map(|[u, v]| by_pair[&key(u, v)])
+            let f = mesh.faces.get(part.face + face);
+            (0..f.len())
+                .map(|i| by_pair[&key(f[i] as usize, f[(i + 1) % f.len()] as usize)])
                 .collect()
         })
         .collect()
@@ -97,7 +95,7 @@ impl Topology {
         let mut incident = vec![Vec::new(); part.len(Element::Vertex)];
         let edges = (0..part.len(Element::Edge))
             .map(|edge| {
-                let [a, b, _, _] = part.vertices(mesh, Element::Edge, edge);
+                let [a, b] = part.edge_vertices(mesh, edge);
                 let pair = [a - part.first, b - part.first];
                 for v in pair {
                     incident[v].push(edge);
@@ -106,8 +104,8 @@ impl Topology {
             })
             .collect::<Vec<_>>();
         let mut across = vec![Vec::new(); edges.len()];
-        let quads = face_edges(part, mesh);
-        for (face, quad) in quads.iter().enumerate() {
+        let polygons = face_edges(part, mesh);
+        for (face, quad) in polygons.iter().enumerate() {
             for (i, &edge) in quad.iter().enumerate() {
                 let opposite = if quad.len() == 4 {
                     quad[(i + 2) % 4]
@@ -121,7 +119,7 @@ impl Topology {
             edges,
             incident,
             across,
-            quads,
+            polygons,
         }
     }
 
@@ -189,7 +187,7 @@ impl Topology {
                 }
             }
             Element::Face => {
-                for &edge in &self.quads[i] {
+                for &edge in &self.polygons[i] {
                     for &(other, _) in &self.across[edge] {
                         if other != i {
                             visit(other, edge);
@@ -204,7 +202,7 @@ impl Topology {
         let len = match domain {
             Element::Vertex => self.incident.len(),
             Element::Edge => self.edges.len(),
-            Element::Face => self.quads.len(),
+            Element::Face => self.polygons.len(),
         };
         let mut visited = vec![false; len];
         let mut pending = seeds;
@@ -250,7 +248,7 @@ impl Topology {
                     && faces.iter().all(|&(f, _)| hidden.faces[f]);
             }
         } else {
-            for (i, quad) in self.quads.iter().enumerate() {
+            for (i, quad) in self.polygons.iter().enumerate() {
                 hidden.faces[i] |= quad.iter().any(|&e| hidden.edges[e]);
             }
         }

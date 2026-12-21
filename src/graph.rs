@@ -1,8 +1,15 @@
 mod cache;
+mod subset;
+mod transfer;
 
 use glam::{EulerRot, Mat4, Quat, Vec3};
 
 use crate::geometry::{Primitive, Tube};
+use crate::modeling::{
+    Bevel, BridgeEdgeLoops, Delete, Dissolve, Extrude, Fill, GridFill, Inset, LoopCut, MAX_CUTS,
+    MAX_LEVELS, MAX_SEGMENTS, Merge, ModelCache, PokeFaces, Solidify, Subdivision,
+    TriangulateFaces, TrisToQuads,
+};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -246,13 +253,36 @@ pub struct Deformation {
     pub vertices: Arc<[u32]>,
     pub weights: Arc<[f32]>,
     pub matrix: Mat4,
+    // Apply Subset writes absolute part-local coordinates. Keeping these
+    // in the edit stack preserves the original primitive and element IDs.
+    pub positions: Arc<[[f32; 3]]>,
+    radius: f32,
     same_layer: bool,
+}
+
+impl Deformation {
+    pub(crate) fn replace(vertices: Vec<u32>, positions: Vec<[f32; 3]>) -> Self {
+        let radius = positions
+            .iter()
+            .map(|&p| Vec3::from(p).length_squared())
+            .fold(0., f32::max)
+            .sqrt();
+        Self {
+            vertices: vertices.into(),
+            weights: Arc::default(),
+            matrix: Mat4::IDENTITY,
+            positions: positions.into(),
+            radius,
+            same_layer: false,
+        }
+    }
 }
 
 impl PartialEq for Deformation {
     fn eq(&self, other: &Self) -> bool {
         self.matrix == other.matrix
             && self.same_layer == other.same_layer
+            && same_buffer(&self.positions, &other.positions)
             && same_buffer(&self.vertices, &other.vertices)
             && same_buffer(&self.weights, &other.weights)
     }
@@ -273,6 +303,12 @@ pub struct Part {
 #[derive(Default)]
 pub struct Scene {
     pub parts: Vec<Part>,
+}
+
+#[derive(Clone)]
+enum Layer<'a> {
+    Transform(Transform, Option<Cow<'a, Attribute>>),
+    Model(&'a Node, usize, Option<Cow<'a, Attribute>>),
 }
 
 enum Evaluation<'a> {
@@ -350,6 +386,8 @@ impl Part {
                     vertices: vertices.clone(),
                     weights,
                     matrix: inverse * t.matrix(basis, center) * self.model,
+                    positions: Arc::default(),
+                    radius: 0.,
                     same_layer,
                 });
             };
@@ -371,6 +409,8 @@ impl Part {
                     vertices: (0..self.shape.counts().0).collect(),
                     weights: Arc::default(),
                     matrix: self.model.inverse() * model,
+                    positions: Arc::default(),
+                    radius: 0.,
                     same_layer: false,
                 });
             } else {
@@ -399,7 +439,8 @@ impl Scene {
     }
 
     pub fn bounds(&self) -> Option<(Vec3, f32)> {
-        let mut spheres = self.parts.iter().map(|part| {
+        let nonempty = self.parts.iter().filter(|part| part.shape.counts().0 > 0);
+        let mut spheres = nonempty.map(|part| {
             if let Primitive::Obj(Some(data)) = &part.shape
                 && part.deformations.is_empty()
             {
@@ -414,6 +455,10 @@ impl Scene {
             let mut radius = part.shape.radius();
             let mut input = radius;
             for op in &part.deformations {
+                if !op.positions.is_empty() {
+                    radius = radius.max(op.radius);
+                    continue;
+                }
                 // Disjoint islands in one mask all transform the same input mesh.
                 if !op.same_layer {
                     input = radius;
@@ -481,6 +526,10 @@ impl<T> From<StoredFile<T>> for AttributeFileNode<T> {
 pub struct Smooth {
     pub iterations: u32,
     pub strength: f32,
+}
+
+impl Smooth {
+    pub const MAX_ITERATIONS: u32 = 1000;
 }
 
 impl Default for Smooth {
@@ -584,7 +633,26 @@ pub enum Kind {
     Transform(Transform),
     Material(Material),
     JoinMesh,
+    Subset,
+    ApplySubset(crate::modeling::SharedVertices),
+    SurfaceDeform(crate::modeling::SurfaceDeform),
+    Subdivision(Subdivision),
+    LoopCut(LoopCut),
+    Extrude(Extrude),
+    Inset(Inset),
+    Bevel(Bevel),
+    Delete(Delete),
+    Dissolve(Dissolve),
+    Merge(Merge),
+    Fill(Fill),
+    GridFill(GridFill),
+    TriangulateFaces(TriangulateFaces),
+    TrisToQuads(TrisToQuads),
+    PokeFaces(PokeFaces),
+    Solidify(Solidify),
+    BridgeEdgeLoops(BridgeEdgeLoops),
     Attribute(Attribute),
+    GetAttribute(Option<NodeId>),
     SaveAttribute(AttributeFileNode<PathBuf>),
     SaveObj(Option<PathBuf>),
     LoadAttribute(AttributeFileNode<LoadedAttribute>),
@@ -596,6 +664,61 @@ pub enum Kind {
 }
 
 impl Kind {
+    fn allows_repeated_inputs(&self) -> bool {
+        matches!(self, Self::AttributeMath(_) | Self::SurfaceDeform(_))
+    }
+
+    pub fn transfers_attributes(&self) -> bool {
+        matches!(self, Self::Subdivision(_) | Self::JoinMesh)
+            || (self.masked_modifier() && !matches!(self, Self::Transform(_)))
+    }
+
+    pub fn mask_domain(&self) -> Option<Element> {
+        match self {
+            Self::LoopCut(_) | Self::BridgeEdgeLoops(_) | Self::GridFill(_) => Some(Element::Edge),
+            Self::TriangulateFaces(_)
+            | Self::TrisToQuads(_)
+            | Self::PokeFaces(_)
+            | Self::Solidify(_)
+            | Self::Subset
+            | Self::ApplySubset(_) => Some(Element::Face),
+            _ => None,
+        }
+    }
+
+    // Parameter edits can replace the selected face IDs on these modifiers.
+    pub fn tracks_face_selection(&self) -> bool {
+        matches!(
+            self,
+            Self::GridFill(_)
+                | Self::BridgeEdgeLoops(_)
+                | Self::TriangulateFaces(_)
+                | Self::TrisToQuads(_)
+        )
+    }
+
+    pub fn masked_modifier(&self) -> bool {
+        matches!(
+            self,
+            Self::Transform(_)
+                | Self::Subset
+                | Self::Extrude(_)
+                | Self::Inset(_)
+                | Self::Bevel(_)
+                | Self::Delete(_)
+                | Self::Dissolve(_)
+                | Self::Merge(_)
+                | Self::Fill(_)
+                | Self::GridFill(_)
+                | Self::TriangulateFaces(_)
+                | Self::TrisToQuads(_)
+                | Self::PokeFaces(_)
+                | Self::Solidify(_)
+                | Self::BridgeEdgeLoops(_)
+                | Self::LoopCut(_)
+        )
+    }
+
     pub fn sink(&self) -> bool {
         matches!(self, Self::SaveAttribute(_) | Self::SaveObj(_))
     }
@@ -603,7 +726,8 @@ impl Kind {
     pub fn attribute_filter(&self) -> bool {
         matches!(
             self,
-            Self::SmoothAttribute(_)
+            Self::GetAttribute(_)
+                | Self::SmoothAttribute(_)
                 | Self::ConvertAttribute(_)
                 | Self::AttributeMath(_)
                 | Self::InvertAttribute
@@ -637,6 +761,7 @@ impl Kind {
             Self::Source(Primitive::Obj(_)) => "Load OBJ",
             Self::SaveObj(_) => "Save OBJ",
             Self::Attribute(a) => a.domain.attribute_name(),
+            Self::GetAttribute(_) => "Get Attribute",
             Self::SaveAttribute(n) => match n.domain.unwrap_or_default() {
                 Element::Vertex => "Save Vertex Attribute",
                 Element::Edge => "Save Edge Attribute",
@@ -658,6 +783,24 @@ impl Kind {
             Self::Transform(_) => "Transform",
             Self::Material(_) => "Material",
             Self::JoinMesh => "Join Mesh",
+            Self::Subset => "Subset",
+            Self::ApplySubset(_) => "Apply Subset",
+            Self::SurfaceDeform(_) => "Surface Deform",
+            Self::Subdivision(_) => "Subdivision",
+            Self::LoopCut(_) => "Loop Cut",
+            Self::Extrude(_) => "Extrude",
+            Self::Inset(_) => "Inset",
+            Self::Bevel(_) => "Bevel",
+            Self::Delete(_) => "Delete",
+            Self::Dissolve(_) => "Dissolve",
+            Self::Merge(_) => "Merge",
+            Self::Fill(_) => "Fill",
+            Self::GridFill(_) => "Grid Fill",
+            Self::TriangulateFaces(_) => "Triangulate Faces",
+            Self::TrisToQuads(_) => "Tris to Quads",
+            Self::PokeFaces(_) => "Poke Faces",
+            Self::Solidify(_) => "Solidify",
+            Self::BridgeEdgeLoops(_) => "Bridge Edge Loops",
         }
     }
 
@@ -666,13 +809,32 @@ impl Kind {
             Self::Source(Primitive::Tube(tube)) => Self::Source(Primitive::Tube(tube.defaults())),
             Self::Source(Primitive::Cube { .. }) => Self::Source(Primitive::CUBE),
             Self::Transform(_) => Self::Transform(Transform::default()),
+            Self::Subdivision(_) => Self::Subdivision(Default::default()),
+            Self::LoopCut(_) => Self::LoopCut(Default::default()),
+            Self::Extrude(_) => Self::Extrude(Default::default()),
+            Self::Inset(_) => Self::Inset(Default::default()),
+            Self::Bevel(_) => Self::Bevel(Default::default()),
+            Self::Delete(_) => Self::Delete(Default::default()),
+            Self::Dissolve(_) => Self::Dissolve(Default::default()),
+            Self::Merge(_) => Self::Merge(Default::default()),
+            Self::Fill(_) => Self::Fill(Default::default()),
+            Self::GridFill(_) => Self::GridFill(Default::default()),
+            Self::TriangulateFaces(_) => Self::TriangulateFaces(Default::default()),
+            Self::TrisToQuads(_) => Self::TrisToQuads(Default::default()),
+            Self::PokeFaces(_) => Self::PokeFaces(Default::default()),
+            Self::Solidify(_) => Self::Solidify(Default::default()),
+            Self::ApplySubset(_) => Self::ApplySubset(Default::default()),
+            Self::SurfaceDeform(_) => Self::SurfaceDeform(Default::default()),
+            Self::BridgeEdgeLoops(_) => Self::BridgeEdgeLoops(Default::default()),
             Self::Material(_) => Self::Material(Material::default()),
             Self::SmoothAttribute(_) => Self::SmoothAttribute(Smooth::default()),
+            Self::GetAttribute(_) => Self::GetAttribute(None),
             Self::ConvertAttribute(_) => Self::ConvertAttribute(Element::default()),
             Self::AttributeMath(_) => Self::AttributeMath(Default::default()),
             Self::RemapAttribute(_) => Self::RemapAttribute(Default::default()),
             Self::InvertAttribute => Self::InvertAttribute,
             Self::JoinMesh
+            | Self::Subset
             | Self::SaveObj(_)
             | Self::Source(Primitive::Obj(_))
             | Self::Attribute(_)
@@ -702,6 +864,25 @@ pub type NodeId = u64;
 const ROW_STEP: f32 = 80.;
 const COLUMN_STEP: f32 = 220.;
 
+// Named outputs have wire IDs in the same namespace as ordinary outputs.
+// The saved name/domain can still resolve a joined field if its first
+// contributing branch is disconnected.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AttributeOutput {
+    pub id: NodeId,
+    pub member: NodeId,
+    pub name: String,
+    pub domain: Element,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Connection {
+    pub from: NodeId,
+    pub to: NodeId,
+    pub index: usize,
+    pub group: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Node {
     pub id: NodeId,
@@ -709,6 +890,14 @@ pub struct Node {
     pub kind: Kind,
     pub position: [f32; 2],
     pub inputs: Vec<Option<NodeId>>,
+    // Independent of the selection mask. A wire carries one attribute or
+    // the collection from an earlier topology operation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attributes: Vec<NodeId>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub attribute_name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outputs: Vec<AttributeOutput>,
     pub visible: bool,
 }
 
@@ -726,18 +915,94 @@ impl Node {
             kind,
             position,
             inputs,
+            attributes: Vec::new(),
+            attribute_name: String::new(),
+            outputs: Vec::new(),
             visible,
         };
         node.update_sockets();
         node
     }
 
-    // Leave at least two inputs on a join, plus a spare when every slot is in use.
+    // A group exposes one socket for all its links. Keep the underlying slots
+    // stable: saved attributes identify joined mesh parts by their slot paths.
+    pub fn group_input(&self) -> bool {
+        matches!(self.kind, Kind::JoinMesh)
+    }
+
+    pub fn input_socket_count(&self) -> usize {
+        let base = if self.group_input() {
+            1
+        } else {
+            self.inputs.len()
+        };
+        base + usize::from(self.kind.transfers_attributes())
+    }
+
+    fn input_slot(&self, socket: usize) -> Option<usize> {
+        if socket >= self.input_socket_count() || self.attribute_group(socket) {
+            None
+        } else if self.group_input() {
+            self.inputs.iter().position(Option::is_none)
+        } else {
+            Some(socket)
+        }
+    }
+
+    pub fn attribute_group(&self, socket: usize) -> bool {
+        self.kind.transfers_attributes() && socket == self.input_socket_count() - 1
+    }
+
+    pub fn links(&self) -> impl Iterator<Item = Connection> + '_ {
+        self.inputs
+            .iter()
+            .enumerate()
+            .filter_map(|(index, id)| {
+                id.map(|from| Connection {
+                    from,
+                    to: self.id,
+                    index,
+                    group: false,
+                })
+            })
+            .chain(
+                self.attributes
+                    .iter()
+                    .enumerate()
+                    .map(|(index, &from)| Connection {
+                        from,
+                        to: self.id,
+                        index,
+                        group: true,
+                    }),
+            )
+    }
+
+    pub fn link_socket(&self, link: Connection) -> usize {
+        if link.group {
+            self.input_socket_count() - 1
+        } else if self.group_input() {
+            0
+        } else {
+            link.index
+        }
+    }
+
+    pub fn uses(&self, id: NodeId) -> bool {
+        self.inputs.contains(&Some(id)) || self.attributes.contains(&id)
+    }
+
+    pub fn field_name(&self) -> &str {
+        let name = self.attribute_name.trim();
+        if name.is_empty() { &self.name } else { name }
+    }
+
     fn update_sockets(&mut self) {
-        if matches!(self.kind, Kind::Transform(_) | Kind::AttributeMath(_)) {
+        if self.kind.masked_modifier() || matches!(self.kind, Kind::AttributeMath(_)) {
             self.inputs.resize(2, None);
         }
-        if self.kind == Kind::JoinMesh {
+        if self.group_input() {
+            // Preserve the project format and leave a free slot for the next link.
             while self.inputs.len() > 2 && self.inputs.ends_with(&[None, None]) {
                 self.inputs.pop();
             }
@@ -759,12 +1024,21 @@ impl Node {
         !self.attribute() && !self.kind.sink()
     }
 
+    // The deformation preserves the third mesh's topology and local axes.
+    pub fn primary_input(&self) -> Option<NodeId> {
+        let index = if matches!(self.kind, Kind::SurfaceDeform(_)) {
+            2
+        } else {
+            0
+        };
+        self.inputs.get(index).copied().flatten()
+    }
+
     pub fn mask_input(&self, slot: usize) -> bool {
         self.kind.attribute_filter()
-            || matches!(
-                (&self.kind, slot),
-                (Kind::Transform(_), 1) | (Kind::SaveAttribute(_), 0)
-            )
+            || (matches!(self.kind, Kind::ApplySubset(_)) && slot == 2)
+            || (self.kind.masked_modifier() && slot == 1)
+            || (matches!(self.kind, Kind::SaveAttribute(_)) && slot == 0)
     }
 
     // Attribute reads a mesh but does not produce one. It cannot replace a
@@ -784,6 +1058,8 @@ pub struct Graph {
     next_id: NodeId,
     #[serde(skip)]
     filters: cache::FilterCache,
+    #[serde(skip)]
+    pub(crate) models: ModelCache,
 }
 
 impl Default for Graph {
@@ -814,6 +1090,7 @@ impl Default for Graph {
             ],
             next_id: 4,
             filters: Default::default(),
+            models: Default::default(),
         }
     }
 }
@@ -824,18 +1101,39 @@ impl Graph {
             nodes: Vec::new(),
             next_id: 1,
             filters: Default::default(),
+            models: Default::default(),
         }
     }
 
     pub fn validate(&self) -> Result<(), &'static str> {
-        let by_id: HashMap<_, _> = self
+        let mut by_id: HashMap<_, _> = self
             .nodes
             .iter()
             .enumerate()
             .map(|(i, n)| (n.id, i))
             .collect();
-        if by_id.len() != self.nodes.len()
-            || self.next_id == NodeId::MAX
+        if by_id.len() != self.nodes.len() {
+            return Err("Duplicate node ID.");
+        }
+        for (index, node) in self.nodes.iter().enumerate() {
+            if node.attribute_name.contains(['\n', '\r'])
+                || (!node.attribute_name.is_empty() && !node.attribute())
+            {
+                return Err("Invalid attribute name.");
+            }
+            for output in &node.outputs {
+                if !node.kind.transfers_attributes()
+                    || !(1..self.next_id).contains(&output.member)
+                    || output.member == output.id
+                    || output.name.trim().is_empty()
+                    || output.name.contains(['\n', '\r'])
+                    || by_id.insert(output.id, index).is_some()
+                {
+                    return Err("Invalid named output.");
+                }
+            }
+        }
+        if self.next_id == NodeId::MAX
             || self.next_id == 0
             || by_id.keys().any(|&id| id == 0 || id >= self.next_id)
         {
@@ -867,11 +1165,50 @@ impl Graph {
                         && (0.0..=1.).contains(&m.roughness)
                         && (0.0..=1.).contains(&m.metallic)
                 }
+                Kind::Subdivision(s) => slots == 1 && s.levels <= MAX_LEVELS,
+                // Version 1 projects originally stored only the mesh socket.
+                Kind::LoopCut(c) => (1..=2).contains(&slots) && c.valid(),
+                Kind::Extrude(e) => slots == 2 && e.distance.is_finite(),
+                Kind::Inset(i) => {
+                    slots == 2
+                        && i.thickness.is_finite()
+                        && i.thickness >= 0.
+                        && i.depth.is_finite()
+                }
+                Kind::Bevel(b) => {
+                    slots == 2
+                        && b.width.is_finite()
+                        && b.width >= 0.
+                        && (1..=MAX_SEGMENTS).contains(&b.segments)
+                }
+                Kind::Delete(_) | Kind::Fill(_) | Kind::GridFill(_) | Kind::TriangulateFaces(_) => {
+                    slots == 2
+                }
+                Kind::PokeFaces(p) => slots == 2 && (-1000.0..=1000.).contains(&p.offset),
+                Kind::Solidify(s) => {
+                    slots == 2 && s.thickness.is_finite() && (-1.0..=1.).contains(&s.offset)
+                }
+                Kind::TrisToQuads(q) => {
+                    slots == 2
+                        && (0.0..=180.).contains(&q.face_angle)
+                        && (0.0..=90.).contains(&q.shape_angle)
+                }
+                Kind::BridgeEdgeLoops(b) => slots == 2 && b.cuts <= MAX_CUTS,
+                Kind::Dissolve(d) => slots == 2 && (0.0..=180.).contains(&d.angle),
+                Kind::Merge(ref m) => {
+                    slots == 2
+                        && m.distance.is_finite()
+                        && m.distance >= 0.
+                        && m.cursor.iter().all(|v| v.is_finite())
+                }
                 Kind::JoinMesh => slots >= 2 && node.inputs.contains(&None),
+                Kind::Subset => slots == 2,
+                Kind::ApplySubset(_) => slots == 3,
+                Kind::SurfaceDeform(s) => slots == 3 && s.valid(),
                 Kind::SmoothAttribute(s) => {
                     slots == 1
                         && !node.visible
-                        && (1..=100).contains(&s.iterations)
+                        && (1..=Smooth::MAX_ITERATIONS).contains(&s.iterations)
                         && (0.0..=1.0).contains(&s.strength)
                 }
                 Kind::LoadAttribute(ref n) => {
@@ -884,6 +1221,7 @@ impl Graph {
                 Kind::AttributeMath(settings) => {
                     slots == 2 && !node.visible && settings.values.iter().all(|n| n.is_finite())
                 }
+                Kind::GetAttribute(_) => slots == 1 && !node.visible,
                 Kind::RemapAttribute(ref curve) => slots == 1 && !node.visible && curve.valid(),
                 Kind::InvertAttribute => slots == 1 && !node.visible,
                 Kind::Attribute(_) | Kind::SaveAttribute(_) | Kind::ConvertAttribute(_) => {
@@ -904,11 +1242,30 @@ impl Graph {
                     .get(id)
                     .ok_or("Connection points to a missing node.")?;
                 let source = &self.nodes[from];
-                if (!seen.insert(id) && !matches!(node.kind, Kind::AttributeMath(_)))
+                let named = source.id != *id;
+                let compatible = if matches!(node.kind, Kind::GetAttribute(_)) {
+                    !named && source.kind.transfers_attributes()
+                } else {
+                    node.mask_input(slot) == (named || source.attribute())
+                };
+                if (!seen.insert(id) && !node.kind.allows_repeated_inputs())
                     || source.kind.sink()
-                    || node.mask_input(slot) != source.attribute()
+                    || !compatible
                 {
                     return Err("Invalid node connection.");
+                }
+                consumers[from].push(i);
+                incoming[i] += 1;
+            }
+            seen.clear();
+            for id in &node.attributes {
+                let &from = by_id.get(id).ok_or("Missing attribute group source.")?;
+                let source = &self.nodes[from];
+                if !node.kind.transfers_attributes()
+                    || !seen.insert(id)
+                    || !(source.attribute() || source.kind.transfers_attributes())
+                {
+                    return Err("Invalid attribute group connection.");
                 }
                 consumers[from].push(i);
                 incoming[i] += 1;
@@ -938,6 +1295,9 @@ impl Graph {
         // A legacy save node inherits the domain of its old source. An
         // unloaded legacy file node has no domain information and uses Vertex.
         for node in &mut self.nodes {
+            if matches!(node.kind, Kind::LoopCut(_)) {
+                node.update_sockets();
+            }
             if let Kind::LoadAttribute(load) = &mut node.kind
                 && load.domain.is_none()
             {
@@ -997,6 +1357,9 @@ impl Graph {
             let name = self.unique_name(requested, Some(id));
             if let Some(node) = self.get_mut(id) {
                 node.name = name;
+                if node.attribute() {
+                    self.sync_field_name(id);
+                }
             }
         }
     }
@@ -1012,23 +1375,40 @@ impl Graph {
     // Constants have no topology. Follow the first mesh-backed branch,
     // respecting conversions along that branch even if A is a number.
     fn attribute_context(&self, id: NodeId) -> Option<(Option<NodeId>, Element)> {
-        let mut pending = vec![(id, None)];
+        let mut pending = vec![(id, None, None)];
         let mut seen = HashSet::new();
-        while let Some((id, target)) = pending.pop() {
+        while let Some((id, target, mesh)) = pending.pop() {
             if !seen.insert(id) {
                 continue;
             }
-            let node = self.get(id)?;
+            let Some(node) = self.get(id) else {
+                let (owner, output) = self.output(id)?;
+                return Some((mesh.or(Some(owner.id)), target.unwrap_or(output.domain)));
+            };
             let target = match &node.kind {
-                Kind::Attribute(a) => return Some((node.inputs[0], target.unwrap_or(a.domain))),
+                Kind::GetAttribute(_) => {
+                    if let Ok((modifier, source)) = self.attribute_choice(node) {
+                        pending.push((source, target, mesh.or(Some(modifier))));
+                    }
+                    continue;
+                }
+                Kind::Attribute(a) => {
+                    return Some((mesh.or(node.inputs[0]), target.unwrap_or(a.domain)));
+                }
                 Kind::LoadAttribute(load) => {
-                    return Some((node.inputs[0], target.or(load.domain)?));
+                    return Some((mesh.or(node.inputs[0]), target.or(load.domain)?));
                 }
                 Kind::ConvertAttribute(domain) => target.or(Some(*domain)),
                 kind if kind.attribute_filter() => target,
                 _ => continue,
             };
-            pending.extend(node.inputs.iter().rev().flatten().map(|&id| (id, target)));
+            pending.extend(
+                node.inputs
+                    .iter()
+                    .rev()
+                    .flatten()
+                    .map(|&id| (id, target, mesh)),
+            );
         }
         None
     }
@@ -1053,7 +1433,15 @@ impl Graph {
     // Visit shared dependencies once. Fold scalar-only branches before
     // building any per-element buffers for the mesh-backed nodes.
     pub fn filter_output(&self, id: NodeId) -> Result<FilterOutput<'_>, &'static str> {
-        let root = self.get(id).ok_or("Missing attribute.")?;
+        let Some(root) = self.get(id) else {
+            let (owner, output) = self.output(id).ok_or("Missing attribute.")?;
+            if let Some(data) = self.filters.get(self, id) {
+                return Ok(FilterOutput::Weights(Cow::Owned(data)));
+            }
+            let data = self.read_output(owner, output)?;
+            self.filters.store(self, id, &data);
+            return Ok(FilterOutput::Weights(Cow::Owned(data)));
+        };
         if !root.kind.attribute_filter() {
             return root
                 .kind
@@ -1064,24 +1452,52 @@ impl Graph {
         if let Some(data) = self.filters.get(self, id) {
             return Ok(FilterOutput::Weights(Cow::Owned(data)));
         }
+        if matches!(root.kind, Kind::GetAttribute(_)) {
+            let data = self.read_attribute(root)?;
+            self.filters.store(self, id, &data);
+            return Ok(FilterOutput::Weights(Cow::Owned(data)));
+        }
         let mut order = Vec::new();
+        let mut transferred = HashMap::new();
         let mut domains = HashMap::new();
         let mut constants = HashMap::new();
-        let mut pending = vec![(root, false)];
+        let mut pending = vec![(root.id, false)];
         let mut mesh = None;
-        while let Some((node, visited)) = pending.pop() {
-            if domains.contains_key(&node.id) || constants.contains_key(&node.id) {
+        while let Some((wire, visited)) = pending.pop() {
+            if domains.contains_key(&wire) || constants.contains_key(&wire) {
                 continue;
             }
+            let current = self.get(wire);
+            if current.is_none_or(|n| matches!(n.kind, Kind::GetAttribute(_))) {
+                let data = self.evaluated_attribute(wire)?.into_owned();
+                let source = self
+                    .attribute_mesh(wire)
+                    .ok_or("Connect the attributes output.")?;
+                if !self.same_topology(*mesh.get_or_insert(source), source) {
+                    return Err("A and B need attributes from the same mesh.");
+                }
+                domains.insert(wire, data.domain);
+                // Feed a computed member to the ordinary filter evaluator
+                // as a leaf. The weight arrays stay shared.
+                let leaf = Node::new(
+                    wire,
+                    Kind::Attribute(data),
+                    [0., 0.],
+                    vec![Some(source)],
+                    false,
+                );
+                transferred.insert(wire, leaf);
+                order.push(wire);
+                continue;
+            }
+            let node = current.unwrap();
             if node.kind.attribute_filter() && !visited {
-                pending.push((node, true));
+                pending.push((node.id, true));
                 for wire in node.inputs.iter().rev() {
                     if wire.is_none() && matches!(node.kind, Kind::AttributeMath(_)) {
                         continue;
                     }
-                    let source = wire
-                        .and_then(|id| self.get(id))
-                        .ok_or("Connect an attribute to the orange input.")?;
+                    let source = wire.ok_or("Connect an attribute to the orange input.")?;
                     pending.push((source, false));
                 }
                 continue;
@@ -1129,13 +1545,17 @@ impl Graph {
                 data.domain
             };
             domains.insert(node.id, domain);
-            order.push(node);
+            order.push(node.id);
         }
 
         if let Some(&value) = constants.get(&id) {
             return Ok(FilterOutput::Constant(value));
         }
         let input = mesh.unwrap();
+        let order: Vec<_> = order
+            .into_iter()
+            .map(|id| transferred.get(&id).or_else(|| self.get(id)).unwrap())
+            .collect();
         let primary = order[0].kind.attribute_data().unwrap();
         let mut scene = Scene::default();
         let evaluation = if primary.individual_pivot.is_some() {
@@ -1202,14 +1622,33 @@ impl Graph {
     // evaluating whole mesh branches or building masked deformations for it.
     pub fn input_orientation(&self, node: &Node) -> Quat {
         let mut layers = Vec::new();
-        let mut source = node.inputs.first().copied().flatten();
+        let mut source = node.primary_input();
         while let Some(input) = source.and_then(|id| self.get(id)) {
             match input.kind {
                 Kind::Transform(t) if input.inputs[1].is_none() => layers.push(t),
-                Kind::Transform(_) | Kind::Material(_) => {}
+                Kind::Transform(_)
+                | Kind::Material(_)
+                | Kind::Subset
+                | Kind::ApplySubset(_)
+                | Kind::SurfaceDeform(_)
+                | Kind::Subdivision(_)
+                | Kind::LoopCut(_)
+                | Kind::Extrude(_)
+                | Kind::Inset(_)
+                | Kind::Bevel(_)
+                | Kind::Delete(_)
+                | Kind::Dissolve(_)
+                | Kind::Fill(_)
+                | Kind::GridFill(_)
+                | Kind::TriangulateFaces(_)
+                | Kind::TrisToQuads(_)
+                | Kind::PokeFaces(_)
+                | Kind::Solidify(_)
+                | Kind::BridgeEdgeLoops(_)
+                | Kind::Merge(_) => {}
                 _ => break,
             }
-            source = input.inputs[0];
+            source = input.primary_input();
         }
         layers
             .into_iter()
@@ -1225,9 +1664,32 @@ impl Graph {
         loop {
             let node = self.get(id)?;
             match node.kind {
-                Kind::Source(_) | Kind::JoinMesh => return Some(id),
-                Kind::Transform(_) | Kind::Material(_) => id = node.inputs[0]?,
-                Kind::Attribute(_)
+                Kind::Source(_)
+                | Kind::JoinMesh
+                | Kind::Subset
+                | Kind::Subdivision(_)
+                | Kind::LoopCut(_)
+                | Kind::Extrude(_)
+                | Kind::Inset(_)
+                | Kind::Bevel(_)
+                | Kind::Delete(_)
+                | Kind::Dissolve(_)
+                | Kind::Fill(_)
+                | Kind::GridFill(_)
+                | Kind::TriangulateFaces(_)
+                | Kind::TrisToQuads(_)
+                | Kind::PokeFaces(_)
+                | Kind::Solidify(_)
+                | Kind::BridgeEdgeLoops(_)
+                | Kind::Merge(_) => {
+                    return Some(id);
+                }
+                Kind::Transform(_)
+                | Kind::Material(_)
+                | Kind::ApplySubset(_)
+                | Kind::SurfaceDeform(_) => id = node.primary_input()?,
+                Kind::GetAttribute(_)
+                | Kind::Attribute(_)
                 | Kind::LoadAttribute(_)
                 | Kind::SaveAttribute(_)
                 | Kind::SaveObj(_)
@@ -1252,28 +1714,60 @@ impl Graph {
     // An unconnected mask socket means the whole mesh. An invalid connected
     // mask must leave geometry unchanged, even if its mesh wire is missing.
     pub fn transform_mask(&self, node: &Node) -> Result<Option<Cow<'_, Attribute>>, &'static str> {
-        let [geometry, Some(mask_id)] = node.inputs.as_slice() else {
-            return Ok(None);
+        self.modifier_mask(node)
+    }
+
+    pub fn modifier_mask(&self, node: &Node) -> Result<Option<Cow<'_, Attribute>>, &'static str> {
+        let (geometry, mask_id) = match node.inputs.as_slice() {
+            [geometry, _, Some(mask)] if matches!(node.kind, Kind::ApplySubset(_)) => {
+                (geometry, mask)
+            }
+            [geometry, Some(mask)] if node.kind.masked_modifier() => (geometry, mask),
+            _ if matches!(node.kind, Kind::Subset | Kind::ApplySubset(_)) => {
+                return Err("Connect a Face Attribute to select the subset.");
+            }
+            _ => return Ok(None),
         };
-        let target = geometry.ok_or("Connect a mesh to the Transform node.")?;
+        let target = geometry.ok_or("Connect a mesh to the geometry input.")?;
         let attribute = match self.filter_output(*mask_id)? {
             FilterOutput::Weights(data) => {
                 let source = self
                     .attribute_mesh(*mask_id)
                     .ok_or("Connect a mesh to the Attribute node.")?;
                 if !self.same_topology(source, target) {
-                    return Err("Attribute and Transform need the same mesh.");
+                    return Err("Attribute and modifier need the same mesh.");
                 }
                 data
             }
             FilterOutput::Constant(value) => {
+                if !matches!(node.kind, Kind::Transform(_)) {
+                    return Err("Connect a mesh attribute to give the mask a domain.");
+                }
                 let mut scene = Scene::default();
                 self.append(target, &mut scene, Evaluation::Topology);
                 Cow::Owned(Attribute::uniform(&scene, target, value))
             }
         };
+        if matches!(node.kind, Kind::LoopCut(_)) && attribute.domain != Element::Edge {
+            return Err("Loop Cut needs an Edge Attribute.");
+        }
+        if matches!(node.kind, Kind::BridgeEdgeLoops(_)) && attribute.domain != Element::Edge {
+            return Err("Bridge Edge Loops needs an Edge Attribute.");
+        }
+        if matches!(node.kind, Kind::GridFill(_)) && attribute.domain != Element::Edge {
+            return Err("Grid Fill needs an Edge Attribute.");
+        }
+        if node.kind.mask_domain() == Some(Element::Face) && attribute.domain != Element::Face {
+            return Err("Connect a Face Attribute to the mask input.");
+        }
+        if matches!(node.kind, Kind::Fill(_)) && attribute.domain == Element::Face {
+            return Err("Fill needs a Vertex or Edge Attribute.");
+        }
         if attribute.parts.is_empty() {
             return Err("The connected selection is empty.");
+        }
+        if matches!(node.kind, Kind::ApplySubset(_)) {
+            self.check_subset_mask(node, &attribute)?;
         }
         Ok(Some(attribute))
     }
@@ -1281,52 +1775,152 @@ impl Graph {
     // Visibility chooses preview roots only. A hidden input still contributes
     // geometry, once per path, with that path's own transform and material.
     fn append(&self, root: NodeId, scene: &mut Scene, evaluation: Evaluation<'_>) {
+        // Cross-part modifiers need all input paths at once. A return marker
+        // pauses downstream layers until those paths have been visited.
+        // Keep this iterative even for deeply nested graphs.
+        #[derive(Default)]
+        struct Collect {
+            // Each input may contribute several joined parts or none.
+            start: [usize; 3],
+            next: usize,
+        }
         let mut stack = vec![(
             root,
             None,
             Vec::new(),
-            Vec::<(Transform, Option<Cow<Attribute>>, usize)>::new(),
+            Vec::<(Layer, usize)>::new(),
+            None::<Collect>,
         )];
-        while let Some((id, mut material, slots, mut layers)) = stack.pop() {
+        // A deformation can feed several branches of the next modifier.
+        // Reuse it before applying downstream layers or join slot prefixes.
+        let mut applied = HashMap::<NodeId, Vec<Part>>::new();
+        let mut combining = 0;
+        while let Some((id, mut material, slots, mut layers, finish)) = stack.pop() {
             let Some(node) = self.get(id) else {
                 continue;
             };
             match &node.kind {
                 Kind::Source(Primitive::Obj(None)) => continue,
                 Kind::Source(shape) => {
-                    let mut part =
+                    let part =
                         Part::new(root, id, slots, shape.clone(), material.unwrap_or_default());
-                    // A join starts a new object frame shared by all its inputs.
-                    let mut level = part.key.slots.len();
-                    for (transform, mask, depth) in layers.into_iter().rev() {
-                        if depth != level {
-                            part.orientation = Quat::IDENTITY;
-                            level = depth;
+                    self.apply_layers(scene, part, &layers);
+                    continue;
+                }
+                Kind::Subset
+                | Kind::ApplySubset(_)
+                | Kind::SurfaceDeform(_)
+                | Kind::Merge(_)
+                | Kind::Fill(_)
+                | Kind::BridgeEdgeLoops(_) => {
+                    let inputs = match node.kind {
+                        Kind::SurfaceDeform(_) => 3,
+                        Kind::ApplySubset(_) => 2,
+                        _ => 1,
+                    };
+                    if finish.is_none() {
+                        if let Some(parts) = applied.get(&id) {
+                            self.append_parts(
+                                scene,
+                                parts.iter().cloned(),
+                                &slots,
+                                material,
+                                &layers,
+                            );
+                            continue;
                         }
-                        part.transform(transform, mask.as_deref(), depth);
+                        combining += 1;
                     }
-                    if level != 0 {
-                        part.orientation = Quat::IDENTITY;
+                    let mut state = finish.unwrap_or_default();
+                    if state.next < inputs {
+                        let slot = state.next;
+                        state.start[slot] = scene.parts.len();
+                        state.next += 1;
+                        stack.push((id, material, slots, layers, Some(state)));
+                        if let Some(input) = node.inputs[slot] {
+                            stack.push((input, None, Vec::new(), Vec::new(), None));
+                        }
+                        continue;
                     }
-                    scene.parts.push(part);
+                    combining -= 1;
+                    let [first, second, third] = state.start;
+                    let mut parts = scene.parts.split_off(first);
+                    match node.kind {
+                        Kind::SurfaceDeform(settings) => {
+                            let mut deform = parts.split_off(third - first);
+                            let (source, target) = parts.split_at(second - first);
+                            self.models
+                                .surface_deform(id, source, target, &mut deform, settings);
+                            parts = deform;
+                        }
+                        Kind::ApplySubset(shared) => {
+                            let subset = parts.split_off(second - first);
+                            if let Ok(Some(mask)) = self.modifier_mask(node) {
+                                self.models
+                                    .apply_subset(id, &mut parts, &subset, &mask, shared);
+                            }
+                        }
+                        Kind::Subset => {
+                            // Finish upstream part-indexed operations before dropping
+                            // unselected parts. The subset starts its own numbering.
+                            let Ok(Some(mask)) = self.modifier_mask(node) else {
+                                continue;
+                            };
+                            layers.push((Layer::Model(node, first, Some(mask)), slots.len()));
+                        }
+                        _ => {
+                            if let Ok(mask) = self.modifier_mask(node)
+                                && !self.models.combine_parts(node, &mut parts, mask.as_deref())
+                            {
+                                layers.push((Layer::Model(node, first, mask), slots.len()));
+                            }
+                        }
+                    }
+                    if inputs > 1 {
+                        applied.insert(id, parts.clone());
+                    }
+                    self.append_parts(scene, parts, &slots, material, &layers);
                     continue;
                 }
                 Kind::Transform(t) => {
-                    if let Evaluation::Full(preview) = evaluation
+                    // Cross-part topology depends on upstream transforms even if
+                    // the caller only requested connectivity for a filter.
+                    let preview = match evaluation {
+                        Evaluation::Full(p) => Some(p),
+                        Evaluation::Topology => (combining > 0).then_some(&[][..]),
+                    };
+                    if let Some(preview) = preview
                         && let Ok(mask) = self.transform_mask(node)
                     {
                         let transform = preview
                             .iter()
                             .find(|(target, _)| *target == id)
                             .map_or(*t, |(_, value)| *value);
-                        layers.push((transform, mask, slots.len()));
+                        layers.push((Layer::Transform(transform, mask), slots.len()));
                     }
                 }
                 Kind::Material(m) => {
                     material.get_or_insert(*m);
                 }
                 Kind::JoinMesh => {}
-                Kind::Attribute(_)
+                Kind::Subdivision(_)
+                | Kind::LoopCut(_)
+                | Kind::Extrude(_)
+                | Kind::Inset(_)
+                | Kind::Bevel(_)
+                | Kind::Delete(_)
+                | Kind::GridFill(_)
+                | Kind::TriangulateFaces(_)
+                | Kind::TrisToQuads(_)
+                | Kind::PokeFaces(_)
+                | Kind::Solidify(_)
+                | Kind::Dissolve(_) => {
+                    if let Ok(mask) = self.modifier_mask(node) {
+                        layers.push((Layer::Model(node, scene.parts.len(), mask), slots.len()));
+                    }
+                }
+                Kind::GetAttribute(_)
+                | Kind::Attribute(_)
                 | Kind::LoadAttribute(_)
                 | Kind::SaveAttribute(_)
                 | Kind::SaveObj(_)
@@ -1343,21 +1937,90 @@ impl Graph {
                     if let Some(input) = *input {
                         let mut path = slots.clone();
                         path.push(slot);
-                        stack.push((input, material, path, layers.clone()));
+                        stack.push((input, material, path, layers.clone(), None));
                     }
                 }
             } else if let Some(input) = node.inputs[0] {
-                stack.push((input, material, slots, layers));
+                stack.push((input, material, slots, layers, None));
             }
         }
+    }
+
+    fn append_parts(
+        &self,
+        scene: &mut Scene,
+        parts: impl IntoIterator<Item = Part>,
+        slots: &[usize],
+        material: Option<Material>,
+        layers: &[(Layer<'_>, usize)],
+    ) {
+        for mut part in parts {
+            part.key.slots.splice(..0, slots.iter().copied());
+            if let Some(m) = material {
+                part.material = m;
+            }
+            self.apply_layers(scene, part, layers);
+        }
+    }
+
+    fn apply_layers(&self, scene: &mut Scene, mut part: Part, layers: &[(Layer<'_>, usize)]) {
+        let mut flat_cube = matches!(part.shape, Primitive::Cube { .. });
+        let mut level = part.key.slots.len();
+        for (layer, depth) in layers.iter().rev() {
+            if *depth != level {
+                part.orientation = Quat::IDENTITY;
+                level = *depth;
+            }
+            match layer {
+                Layer::Transform(transform, mask) => {
+                    part.transform(*transform, mask.as_deref(), *depth)
+                }
+                Layer::Model(modifier, first, mask) => {
+                    let subset = matches!(modifier.kind, Kind::Subset);
+                    if let Ok(Some(data)) = self.models.evaluate(
+                        modifier,
+                        &part,
+                        scene.parts.len() - first,
+                        mask.as_deref().map(|m| (m, *depth)),
+                    ) {
+                        if let Kind::Subdivision(s) = &modifier.kind
+                            && s.method == crate::modeling::Method::CatmullClark
+                        {
+                            flat_cube = false;
+                        }
+                        part.key.resolution = (0, 0);
+                        part.key.obj = Some(data.topology.clone());
+                        part.shape = Primitive::Obj(Some(data));
+                        part.deformations.clear();
+                    } else if subset {
+                        // Unselected parts of a join don't belong to the extracted mesh.
+                        return;
+                    }
+                }
+            }
+        }
+        if level != 0 {
+            part.orientation = Quat::IDENTITY;
+        }
+        if flat_cube && matches!(part.shape, Primitive::Obj(_)) {
+            part.material.smooth = false;
+        }
+        scene.parts.push(part);
     }
 
     fn downstream(&self, id: NodeId) -> HashSet<NodeId> {
         let mut found = HashSet::from([id]);
         let mut stack = vec![id];
         while let Some(source) = stack.pop() {
+            if let Some(node) = self.get(source) {
+                for output in &node.outputs {
+                    if found.insert(output.id) {
+                        stack.push(output.id);
+                    }
+                }
+            }
             for node in &self.nodes {
-                if node.inputs.contains(&Some(source)) && found.insert(node.id) {
+                if node.uses(source) && found.insert(node.id) {
                     stack.push(node.id);
                 }
             }
@@ -1371,53 +2034,122 @@ impl Graph {
         let mut found = HashSet::new();
         let mut pending = Vec::from_iter(root);
         while let Some(id) = pending.pop() {
-            if found.insert(id)
-                && let Some(node) = self.get(id)
-            {
+            if !found.insert(id) {
+                continue;
+            }
+            if let Some(node) = self.get(id) {
                 pending.extend(node.inputs.iter().flatten().copied());
+                pending.extend(node.attributes.iter().copied());
+            } else if let Some((owner, _)) = self.output(id) {
+                pending.push(owner.id);
             }
         }
         found
     }
 
-    pub fn connect(&mut self, from: NodeId, to: NodeId, slot: usize) -> bool {
-        let Some(source) = self.get(from) else {
+    pub fn connect(&mut self, from: NodeId, to: NodeId, socket: usize) -> bool {
+        let Some(source) = self.source_node(from) else {
             return false;
         };
-        let attribute = source.attribute();
-        if let Some(Node {
-            kind: Kind::SaveAttribute(save),
-            ..
-        }) = self.get(to)
+        let Some(target) = self.get(to) else {
+            return false;
+        };
+        if target.attribute_group(socket) {
+            if !(source.attribute() || source.kind.transfers_attributes())
+                || target.attributes.contains(&from)
+                || self.downstream(to).contains(&from)
+            {
+                return false;
+            }
+            self.get_mut(to).unwrap().attributes.push(from);
+            self.rebind_outputs();
+            return true;
+        }
+        if matches!(target.kind, Kind::GetAttribute(_)) {
+            if socket != 0
+                || source.id != from
+                || !source.kind.transfers_attributes()
+                || target.inputs[0] == Some(from)
+                || self.downstream(to).contains(&from)
+            {
+                return false;
+            }
+            let first = self.attribute_members(from).first().copied();
+            let target = self.get_mut(to).unwrap();
+            target.inputs[0] = Some(from);
+            target.kind = Kind::GetAttribute(first);
+            return true;
+        }
+        let Some(slot) = target.input_slot(socket) else {
+            return false;
+        };
+        if source.kind.sink()
+            || (source.id != from || source.attribute()) != target.mask_input(socket)
+            || target.inputs[slot] == Some(from)
+            || (target.inputs.contains(&Some(from)) && !target.kind.allows_repeated_inputs())
+        {
+            return false;
+        }
+        if let Kind::SaveAttribute(save) = &target.kind
             && let Some(domain) = self.attribute_domain(from)
             && save.domain != Some(domain)
         {
             return false;
         }
-        if source.kind.sink() || self.downstream(to).contains(&from) {
+        if target.mask_input(socket)
+            && let Some(domain) = target.kind.mask_domain()
+            && self.attribute_domain(from).is_some_and(|d| d != domain)
+        {
+            return false;
+        }
+        if self.downstream(to).contains(&from) {
             return false;
         }
         let Some(node) = self.get_mut(to) else {
             return false;
         };
-        if slot >= node.inputs.len()
-            || node.inputs[slot] == Some(from)
-            || (node.inputs.contains(&Some(from)) && !matches!(node.kind, Kind::AttributeMath(_)))
-            || attribute != node.mask_input(slot)
-        {
-            return false;
-        }
         node.inputs[slot] = Some(from);
         node.update_sockets();
+        if slot == 1 && matches!(node.kind, Kind::ApplySubset(_)) {
+            self.complete_subset_inputs(to, from);
+        }
         true
     }
 
+    // Disconnect a specific link, including just one member of a group.
     pub fn disconnect(&mut self, id: NodeId, slot: usize) {
         if let Some(node) = self.get_mut(id)
             && let Some(input) = node.inputs.get_mut(slot)
         {
             *input = None;
             node.update_sockets();
+        }
+    }
+
+    pub fn disconnect_link(&mut self, link: Connection) {
+        self.disconnect_links(&mut [link]);
+    }
+
+    pub fn disconnect_links(&mut self, links: &mut [Connection]) {
+        // Remove higher indices first so each link still addresses its
+        // original slot. Rebind named outputs only after the entire stroke.
+        links.sort_unstable_by_key(|link| std::cmp::Reverse(link.index));
+        let mut rebind = false;
+        for link in links {
+            let Some(node) = self.get_mut(link.to) else {
+                continue;
+            };
+            if link.group {
+                if node.attributes.get(link.index) == Some(&link.from) {
+                    node.attributes.remove(link.index);
+                    rebind = true;
+                }
+            } else if node.inputs.get(link.index) == Some(&Some(link.from)) {
+                self.disconnect(link.to, link.index);
+            }
+        }
+        if rebind {
+            self.rebind_outputs();
         }
     }
 
@@ -1428,11 +2160,19 @@ impl Graph {
             remap.insert(node.id, self.next_id);
             node.id = self.next_id;
             self.next_id += 1;
+            for output in &mut node.outputs {
+                remap.insert(output.id, self.next_id);
+                output.id = self.next_id;
+                self.next_id += 1;
+            }
         }
         // Keep external inputs shared. Only wires within the copied subgraph
         // should point to the new nodes, regardless of selection order.
         let mut selection = Vec::with_capacity(copies.len());
         for mut node in copies {
+            if node.attribute() && node.attribute_name.is_empty() {
+                node.attribute_name = node.name.clone();
+            }
             node.name = self.unique_name(&node.name, None);
             if let Some(attribute) = node.kind.attribute_data_mut() {
                 let remap_key = |mut key: MeshKey| {
@@ -1446,7 +2186,7 @@ impl Graph {
                     .map(|(k, v)| (remap_key(k), v))
                     .collect();
             }
-            for input in node.inputs.iter_mut().flatten() {
+            for input in node.inputs.iter_mut().flatten().chain(&mut node.attributes) {
                 if let Some(&copy) = remap.get(input) {
                     *input = copy;
                 }
@@ -1454,17 +2194,46 @@ impl Graph {
             selection.push(node.id);
             self.nodes.push(node);
         }
+        // A partial copy can still read a collection on the original branch.
+        // Only switch names to the copy if the whole wire path was copied.
+        for &id in &selection {
+            if self.get(id).is_some_and(|node| !node.outputs.is_empty()) {
+                let members = self.attribute_members(id);
+                for output in &mut self.get_mut(id).unwrap().outputs {
+                    if let Some(&copy) = remap.get(&output.member)
+                        && members.contains(&copy)
+                    {
+                        output.member = copy;
+                    }
+                }
+            }
+            let Some(reader) = self.get(id) else { continue };
+            if let Kind::GetAttribute(Some(source)) = reader.kind
+                && let Some(&copy) = remap.get(&source)
+                && let Some(op) = reader.inputs[0]
+                && self.attribute_members(op).contains(&copy)
+            {
+                self.get_mut(id).unwrap().kind = Kind::GetAttribute(Some(copy));
+            }
+        }
         selection
     }
 
     pub fn clear(&mut self) {
         self.nodes.clear();
         self.filters.clear();
+        self.models.clear();
     }
 
     pub fn remove(&mut self, ids: &[NodeId]) {
         self.filters.clear();
-        let ids: HashSet<_> = ids.iter().copied().collect();
+        self.models.clear();
+        let mut ids: HashSet<_> = ids.iter().copied().collect();
+        for node in &self.nodes {
+            if ids.contains(&node.id) {
+                ids.extend(node.outputs.iter().map(|o| o.id));
+            }
+        }
         let removed: HashMap<_, _> = self
             .nodes
             .extract_if(.., |n| ids.contains(&n.id))
@@ -1473,25 +2242,37 @@ impl Graph {
         // Resolve chains against the original inputs, independent of the order
         // the nodes were selected. A multi-input join has no single bypass.
         for node in &mut self.nodes {
+            node.attributes.retain(|id| !ids.contains(id));
             for i in 0..node.inputs.len() {
                 let mut input = node.inputs[i];
                 while let Some(old) = input.and_then(|id| removed.get(&id)) {
+                    if matches!(node.kind, Kind::GetAttribute(_))
+                        || matches!(old.kind, Kind::GetAttribute(_))
+                    {
+                        input = None;
+                        break;
+                    }
                     if old.kind.attribute_filter() && old.inputs.len() == 1 {
                         input = old.inputs[0];
+                        continue;
+                    }
+                    if matches!(old.kind, Kind::ApplySubset(_) | Kind::SurfaceDeform(_)) {
+                        input = old.primary_input();
                         continue;
                     }
                     let mut sources = old.geometry_sources();
                     input = sources.next().filter(|_| sources.next().is_none());
                 }
+                input = input.filter(|id| !ids.contains(id));
                 if node.inputs[i] != input {
                     node.inputs[i] = input.filter(|id| {
-                        matches!(node.kind, Kind::AttributeMath(_))
-                            || !node.inputs.contains(&Some(*id))
+                        node.kind.allows_repeated_inputs() || !node.inputs.contains(&Some(*id))
                     });
                 }
             }
             node.update_sockets();
         }
+        self.rebind_outputs();
         // Restore previews at the surviving ends of deleted visible branches.
         // Deleting a duplicate must not unhide an input still used elsewhere.
         let used: HashSet<_> = self.nodes.iter().flat_map(Node::geometry_sources).collect();
@@ -1525,8 +2306,60 @@ impl Graph {
         self.add(Kind::Transform(transform), Some(input))
     }
 
+    fn add_surface_deform(&mut self, kind: Kind, selected: &[NodeId]) -> NodeId {
+        let meshes: Vec<_> = selected
+            .iter()
+            .copied()
+            .filter(|&id| self.get(id).is_some_and(Node::mesh))
+            .take(3)
+            .collect();
+        let inputs = match meshes.as_slice() {
+            [deform] => vec![None, None, Some(*deform)],
+            _ => (0..3).map(|i| meshes.get(i).copied()).collect(),
+        };
+        let mut position = [0.; 2];
+        if let Some(bottom) = self
+            .nodes
+            .iter()
+            .filter(|n| meshes.is_empty() || meshes.contains(&n.id))
+            .max_by(|a, b| a.position[1].total_cmp(&b.position[1]))
+        {
+            let x = match meshes.as_slice() {
+                [first, .., last] => {
+                    (self.get(*first).unwrap().position[0] + self.get(*last).unwrap().position[0])
+                        * 0.5
+                }
+                _ => bottom.position[0],
+            };
+            let y = self
+                .nodes
+                .iter()
+                .filter(|n| (n.position[0] - x).abs() < COLUMN_STEP)
+                .map(|n| n.position[1])
+                .fold(bottom.position[1], f32::max);
+            position = [x, y + ROW_STEP];
+        }
+        if inputs[2].is_some() {
+            for id in meshes {
+                self.get_mut(id).unwrap().visible = false;
+            }
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut node = Node::new(id, kind, position, inputs, true);
+        node.name = self.unique_name(&node.name, None);
+        self.nodes.push(node);
+        id
+    }
+
     // Selection order defines A and B, including for subtraction and division.
     pub fn add_from_selection(&mut self, kind: Kind, selected: &[NodeId]) -> NodeId {
+        if matches!(kind, Kind::SurfaceDeform(_)) {
+            return self.add_surface_deform(kind, selected);
+        }
+        if matches!(kind, Kind::ApplySubset(_)) {
+            return self.add_apply_subset(kind, selected);
+        }
         if let &[a, b] = selected
             && matches!(kind, Kind::AttributeMath(_))
             && [a, b]
@@ -1539,19 +2372,46 @@ impl Graph {
     }
 
     pub fn add(&mut self, kind: Kind, selected: Option<NodeId>) -> NodeId {
+        if matches!(kind, Kind::SurfaceDeform(_)) {
+            return self.add_surface_deform(kind, selected.as_slice());
+        }
+        if matches!(kind, Kind::ApplySubset(_)) {
+            return self.add_apply_subset(kind, selected.as_slice());
+        }
+        if matches!(kind, Kind::Subdivision(_))
+            && let Some(attribute) = selected
+            && let Some(mesh) = self.attribute_mesh(attribute)
+        {
+            let modifier = self.add_node(kind, Some(mesh), None);
+            self.connect(attribute, modifier, 1);
+            return modifier;
+        }
         self.add_node(kind, selected, None)
     }
 
-    fn add_node(&mut self, kind: Kind, selected: Option<NodeId>, second: Option<NodeId>) -> NodeId {
-        // Adding a Transform after an Attribute forks its input mesh to the
+    fn add_node(
+        &mut self,
+        mut kind: Kind,
+        selected: Option<NodeId>,
+        second: Option<NodeId>,
+    ) -> NodeId {
+        // Adding a masked modifier after an Attribute forks its input mesh to the
         // geometry socket and connects the captured selection to the mask.
         let (selected, mask) = match selected.and_then(|id| self.get(id)) {
+            Some(n) if matches!(kind, Kind::GetAttribute(_)) => {
+                if let Kind::GetAttribute(choice) = &mut kind
+                    && choice.is_none()
+                {
+                    *choice = self.attribute_members(n.id).first().copied();
+                }
+                (n.kind.transfers_attributes().then_some(n.id), None)
+            }
             Some(n) if kind.attribute_filter() || matches!(kind, Kind::SaveAttribute(_)) => {
                 let compatible = !matches!(&kind, Kind::SaveAttribute(save) if self.attribute_domain(n.id).is_some_and(|d| save.domain != Some(d)));
                 ((n.attribute() && compatible).then_some(n.id), None)
             }
             Some(n) if n.mesh() => (Some(n.id), None),
-            Some(n) if n.attribute() && matches!(kind, Kind::Transform(_)) => {
+            Some(n) if n.attribute() && kind.masked_modifier() => {
                 (self.attribute_mesh(n.id), Some(n.id))
             }
             Some(n)
@@ -1567,7 +2427,8 @@ impl Graph {
         let mut visible = true;
         let mut inputs = vec![];
         match &kind {
-            Kind::Attribute(_)
+            Kind::GetAttribute(_)
+            | Kind::Attribute(_)
             | Kind::LoadAttribute(_)
             | Kind::SaveObj(_)
             | Kind::SaveAttribute(_)
@@ -1581,7 +2442,9 @@ impl Graph {
                 if let Some(parent) = selected.and_then(|id| self.get(id)) {
                     position = [
                         parent.position[0]
-                            + if kind.attribute_filter() || kind.sink() {
+                            + if (kind.attribute_filter() && !matches!(kind, Kind::GetAttribute(_)))
+                                || kind.sink()
+                            {
                                 0.
                             } else {
                                 COLUMN_STEP
@@ -1634,7 +2497,40 @@ impl Graph {
                     inputs.push(Some(root.id));
                 }
             }
-            Kind::Transform(_) | Kind::Material(_) => {
+            Kind::ApplySubset(_) | Kind::SurfaceDeform(_) => unreachable!(
+                "Multiple geometry inputs are handled before adding a single-input modifier"
+            ),
+            Kind::Subset => {
+                inputs = vec![
+                    selected,
+                    mask.filter(|&id| self.attribute_domain(id) == Some(Element::Face)),
+                ];
+                // Fork a new branch. Existing users of the full mesh must
+                // stay connected to the original geometry.
+                if let Some(parent) = selected.and_then(|id| self.get(id)) {
+                    let anchor = mask.and_then(|id| self.get(id)).unwrap_or(parent);
+                    position = [anchor.position[0], anchor.position[1] + ROW_STEP];
+                    let source = parent.id;
+                    self.get_mut(source).unwrap().visible = false;
+                }
+            }
+            Kind::Transform(_)
+            | Kind::Material(_)
+            | Kind::Subdivision(_)
+            | Kind::LoopCut(_)
+            | Kind::Extrude(_)
+            | Kind::Inset(_)
+            | Kind::Bevel(_)
+            | Kind::Delete(_)
+            | Kind::Dissolve(_)
+            | Kind::Fill(_)
+            | Kind::GridFill(_)
+            | Kind::TriangulateFaces(_)
+            | Kind::TrisToQuads(_)
+            | Kind::PokeFaces(_)
+            | Kind::Solidify(_)
+            | Kind::BridgeEdgeLoops(_)
+            | Kind::Merge(_) => {
                 inputs.push(selected);
                 if mask.is_some() {
                     inputs.push(mask);

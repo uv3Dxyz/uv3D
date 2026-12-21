@@ -5,6 +5,7 @@ mod curve;
 mod files;
 mod geometry;
 mod graph;
+mod modeling;
 mod nodes;
 mod obj;
 mod project;
@@ -123,21 +124,34 @@ impl Studio {
                     self.selected = restored;
                     if let Some(&id) = self.selected.last()
                         && let Some(n) = graph.get(id)
-                        && matches!(n.kind, graph::Kind::Transform(_))
+                        && n.kind.masked_modifier()
                         && let [Some(parent), Some(mask)] = n.inputs.as_slice()
                         && self.selected.contains(mask)
                     {
-                        self.objects.inherit_edit(*parent, id);
+                        if matches!(n.kind, graph::Kind::Transform(_)) {
+                            self.objects.set_mode(graph, id, viewport::Mode::Object);
+                        } else if self.objects.editing(*parent) {
+                            self.objects.select_model_result(graph, id);
+                        }
                         self.selected = vec![id];
                     }
                 } else if let Some(&id) = self.selected.last()
                     && graph.get(id).is_none()
                     && let Some(node) = self.graph.get(id)
-                    && matches!(node.kind, graph::Kind::Transform(_))
+                    && node.kind.masked_modifier()
                     && let Some(source) = node.inputs[0]
                 {
                     self.selected = vec![source];
                 }
+            }
+            if let Some(&id) = self.selected.last()
+                && self.objects.mode(id) == viewport::Mode::Edit
+                && self.objects.domain(id) == graph::Element::Face
+                && let (Some(a), Some(b)) = (self.graph.get(id), graph.get(id))
+                && b.kind.tracks_face_selection()
+                && a.kind != b.kind
+            {
+                self.objects.select_model_result(graph, id);
             }
             self.graph.clone_from(graph);
             self.selected.retain(|&id| self.graph.get(id).is_some());
@@ -371,7 +385,7 @@ impl Studio {
         p.rect_filled(rect, 0, BAR);
         let start = rect.left_center() + vec2(20., 0.);
         Icon::Mouse.draw(p, start, 14., MUTED);
-        let operation = self.objects.hint();
+        let operation = self.editor.cut_hint().or_else(|| self.objects.hint());
         let hints = if let Some(hint) = operation.as_deref() {
             hint
         } else if self.editor.placing() {
@@ -419,7 +433,7 @@ impl Studio {
             .last()
             .is_some_and(|&id| self.objects.editing(id))
         {
-            "L  Linked    •    Ctrl + L  Extend linked    •    H  Hide    •    Shift + H  Isolate    •    Alt + H  Reveal    •    Alt + Z  X-Ray"
+            "F  Fill   •   Ctrl+F  Face menu   •   Ctrl+E  Edge menu   •   E  Extrude   •   I  Inset   •   Ctrl+B  Bevel   •   Ctrl+R  Loop Cut   •   X  Delete / Dissolve   •   M  Merge   •   H  Hide   •   Alt+H  Reveal"
         } else {
             "Click  Select     •     G  Move     •     R  Rotate     •     S  Scale     •     Tab  Edit Mode"
         };
@@ -530,12 +544,15 @@ impl Studio {
             &mut self.objects,
             &mut self.rename,
         );
-        if self.workspace == Workspace::Layout {
+        if self.objects.picking_cut() && self.workspace == Workspace::Nodes {
+            self.workspace = Workspace::Layout;
+            ui.ctx().request_repaint();
+        } else if self.workspace == Workspace::Layout {
             self.viewport(ui, left);
         }
         if ui.rect_contains_pointer(nodes) {
             Some(
-                "Drag  Box select     •     Shift + Click  Toggle     •     Middle drag  Pan     •     Tab or right click  Add",
+                "Drag  Box select     •     Shift + Click  Toggle     •     Ctrl + Right drag  Cut wires     •     Middle drag  Pan     •     Tab or right click  Add",
             )
         } else if ui.rect_contains_pointer(props) && !self.selected.is_empty() {
             if ui.ctx().text_edit_focused() {
@@ -648,6 +665,7 @@ impl eframe::App for Studio {
             status.right_top() - vec2(0., 2.),
         );
         self.objects.retain(&self.graph);
+        self.objects.consume_tool_scroll(&ctx);
         let panel_hint = self.panels(ui, panels);
         self.rename.finish(&ctx, &mut self.graph, &self.selected);
         if close_requested && (self.dirty() || self.project.pending.is_some()) {
@@ -677,9 +695,22 @@ impl eframe::App for Studio {
                 ui.label("Release after selecting to type one value for all selected fields. Enter confirms and Esc cancels.");
                 ui.strong("3D Viewport");
                 ui.label("Click a mesh to select its node. Tab switches Object and Edit modes.");
+                ui.label("Ctrl+Tab opens the mode pie. Click a mode or move toward it and release Tab.");
                 ui.label("1 selects vertices, 2 edges and 3 faces. A selects all, Ctrl+I inverts and Alt+A clears.");
                 ui.label("Alt+Z toggles X-Ray. Click a face center dot to pick a face behind another.");
                 ui.label("Alt-click an edge for a loop or Ctrl+Alt-click for a ring. Hold Shift to toggle it.");
+                ui.label("E extrudes, I insets and Ctrl+B bevels the Edit Mode selection. Move or type a value. Scroll for bevel segments.");
+                ui.label("Left-click or Enter confirms the modifier and mask. Right-click or Esc cancels.");
+                ui.label("F connects two selected vertices with an edge or fills selected vertices or edges with a face.");
+                ui.label("Ctrl+F opens the Face menu. Grid Fill makes quads inside an even edge loop. Adjust Span and Offset in Node Properties.");
+                ui.label("Ctrl+T triangulates selected faces. Alt+J joins pairs of selected triangles into quads.");
+                ui.label("Ctrl+F → Poke Faces adds a center vertex to each selected face. Adjust Offset to raise or lower the centers.");
+                ui.label("Ctrl+F → Solidify gives the selected faces thickness. Offset 0 centers the shell on the original surface.");
+                ui.label("Ctrl+E opens the Edge menu. Bridge Edge Loops joins separate loops or chains. Adjust cuts and twist in Node Properties.");
+                ui.label("X opens Delete and Dissolve. M opens Merge. Click a choice or use the arrow keys and Enter.");
+                ui.label("Merge by Distance can weld joined parts. Dissolve Edges or Faces turns a connected region into one polygon.");
+                ui.label("Each operation saves your selection in an Attribute node. Ctrl+Z undoes both nodes together.");
+                ui.label("Ctrl+R previews a Loop Cut. Scroll to adjust the count, click to confirm or Esc to cancel.");
                 ui.label("Ctrl-click to extend a shortest path from the active vertex, edge or face.");
                 ui.label("Ctrl+Numpad + grows the selection by one layer. Ctrl+Numpad − shrinks it.");
                 ui.label("L selects linked geometry under the pointer. Ctrl+L expands from the selection.");
@@ -688,7 +719,7 @@ impl eframe::App for Studio {
                 ui.label("Shift-drag adds and Ctrl-drag subtracts. Use [ and ] to resize the circle. Esc cancels a drag.");
                 ui.label("G moves, R rotates and S scales. X, Y or Z locks an axis. Shift excludes it.");
                 ui.label("On a Transform node, Object Mode changes its existing transform.");
-                ui.label("In Transform Edit Mode, G moves the pivot and R rotates it. S is disabled.");
+                ui.label("New Transform nodes start in Object Mode. In Edit Mode, G moves the pivot and R rotates it. S is disabled.");
                 ui.label("Repeat the axis to switch Global / Local. A third press clears the constraint.");
                 ui.label("Type a number or expression like 360/8. Tab advances to the next axis.");
                 ui.label("Shift+Tab toggles snapping. Hold Ctrl during a transform to invert it.");
@@ -710,6 +741,12 @@ impl eframe::App for Studio {
                 ui.label("Drag a box to select. Shift-click toggles a node. Shift-drag adds a box.");
                 ui.label("Drag any selected node to move the group. Shift+D duplicates it. Del deletes it.");
                 ui.label("Middle- or right-drag to pan. Scroll to zoom. Tab or right-click opens node search.");
+                ui.label("Hold Ctrl and right-drag across wires. Release to cut the highlighted wires or press Esc to cancel.");
+                ui.label("Connect an Edge Attribute to Loop Cut to choose one or more rings.");
+                ui.label("Ctrl+F → Subset extracts selected faces. Add Apply Subset after editing to merge positions and choose which mesh controls the shared vertices.");
+                ui.label("Surface Deform transfers changes from Source to Target onto a third mesh. Select Source, Target and Deform in that order. Keep the first two meshes’ vertex indices and connectivity the same.");
+                ui.label("Subdivision smooths with Catmull-Clark. Choose Simple to keep the original shape.");
+                ui.label("Right-click a wide orange output to expose an attribute. Click the new socket to preview its weights.");
                 ui.label("Convert Attribute averages connected elements on a new domain.");
                 ui.label("Select two attributes in A, B order and add Attribute Math to combine their weights.");
                 ui.label("Enter a number on an empty input. Two mesh attributes need matching domains and geometry.");
@@ -727,15 +764,15 @@ impl eframe::App for Studio {
                     "Click an eye to preview a node. Ctrl-click to show only that node.",
                 );
                 ui.label(
-                    "Join Mesh combines visible nodes. Connect more meshes to its free inputs.",
+                    "Join Mesh combines meshes on green and attributes on orange. Matching names and domains merge. Missing values are zero.",
                 );
                 ui.label(
-                    "Drag from a bottom output to a top input. Right-click an input to disconnect.",
+                    "Drag from an output to an input. Right-click a socket or use × in Connections to disconnect a wire.",
                 );
                 ui.label(
                     "Click a name in Node Properties to rename it. Enter confirms and Esc cancels.",
                 );
-                ui.label("F frames the graph or mesh outside Paint Mode. Ctrl+Z / Ctrl+Y undo and redo.");
+                ui.label("F frames the graph or the viewport in Object Mode. Ctrl+Z / Ctrl+Y undo and redo.");
             });
         // A pause during a drag should never split a group move into two undos.
         if !self.objects.busy() && !self.editor.placing() && !ui.input(|i| i.pointer.any_down()) {

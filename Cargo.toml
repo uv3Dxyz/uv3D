@@ -13,7 +13,7 @@ itoa = "1"
 rfd = "0.16"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
-smallvec = "1"
+smallvec = { version = "1", features = ["serde"] }
 tempfile = "3"
 wgpu = { version = "30", default-features = false, features = ["vulkan", "wgsl"] }
 zmij = "1"

@@ -20,11 +20,11 @@ impl Picker {
     }
 }
 
-// Approximate surface distance by crossing quads at shared vertices and at
+// Approximate surface distance by crossing polygons at shared vertices and at
 // the closest point on each boundary edge. The latter lets a dab wrap over
 // a long edge even when neither endpoint is inside the brush.
 pub(in crate::viewport) struct SurfaceBrush {
-    faces: Vec<[usize; 8]>,
+    faces: Vec<smallvec::SmallVec<[usize; 8]>>,
     incident: Vec<Vec<usize>>,
     wave: Wave,
 }
@@ -73,31 +73,17 @@ impl SurfaceBrush {
             .collect();
         let mut incident = vec![vec![]; vertices + edges.len()];
         let faces = mesh
-            .indices
-            .as_chunks::<6>()
-            .0
+            .faces
             .iter()
             .enumerate()
-            .map(|(i, &[a, b, c, _, _, d])| {
-                let edge = |u: u32, v: u32| {
-                    if u == v {
-                        u as usize
-                    } else {
-                        edges[&(u.min(v), u.max(v))]
-                    }
-                };
-                let sites = [
-                    a as usize,
-                    b as usize,
-                    c as usize,
-                    d as usize,
-                    edge(a, b),
-                    edge(b, c),
-                    edge(c, d),
-                    edge(d, a),
-                ];
+            .map(|(i, f)| {
+                let mut sites = smallvec::SmallVec::<[usize; 8]>::with_capacity(f.len() * 2);
+                for (j, &u) in f.iter().enumerate() {
+                    let v = f[(j + 1) % f.len()];
+                    sites.extend([u as usize, edges[&(u.min(v), u.max(v))]]);
+                }
                 if !mesh.hidden.get(Element::Face, i) {
-                    for site in sites {
+                    for &site in &sites {
                         incident[site].push(i);
                     }
                 }
@@ -153,7 +139,7 @@ impl SurfaceBrush {
             if domain == Element::Face {
                 mark(face, travelled);
             }
-            for site in self.faces[face] {
+            for &site in &self.faces[face] {
                 if wave.distances[site] <= travelled {
                     continue;
                 }

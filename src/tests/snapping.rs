@@ -277,6 +277,9 @@ fn hidden_vertices_are_excluded_from_snapping_and_preserve_transform_indices() {
     let mesh = h.studio.objects.mesh(&scene, Some(h.studio.selected[0]));
     assert_eq!(mesh.vertices[4].position, [-1., -1., 1.]);
     assert_ne!(mesh.vertices[4].position, mesh.vertices[5].position);
+    assert!(!h.studio.objects.editing(h.studio.selected[0]));
+    assert_eq!(h.studio.objects.hidden_count(), 0);
+    h.key(Key::Tab, Modifiers::NONE);
     assert_eq!(h.studio.objects.hidden_count(), 1);
 }
 

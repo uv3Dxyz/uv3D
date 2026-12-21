@@ -55,6 +55,40 @@ fn old_transforms_default_to_unrotated_pivots_and_nonfinite_angles_are_rejected(
 }
 
 #[test]
+fn group_links_preserve_saved_join_paths_when_an_input_is_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("group.uv");
+    let mut studio = Studio::default();
+    let g = &mut studio.graph;
+    let cube = g.add(Kind::Source(Primitive::CUBE), None);
+    let join = g.add(Kind::JoinMesh, None);
+    let mask = vertex_mask(&g.evaluate_node(join).parts[1], 0);
+    let output = g.add_transform(
+        join,
+        Transform {
+            translation: [1., 0., 0.],
+            ..Default::default()
+        },
+        Some(mask),
+    );
+    let before = g.evaluate_node(output);
+    let attribute = g.get(output).unwrap().inputs[1].unwrap();
+    assert!(!g.connect(attribute, join, 0));
+    g.disconnect(join, 0);
+    assert_eq!(g.get(join).unwrap().inputs, [None, Some(cube), None]);
+    studio.save_project(&path).unwrap();
+    let mut restored = Studio::default();
+    restored.load_project(&path).unwrap();
+    let g = &mut restored.graph;
+    let remaining = g.evaluate_node(output);
+    assert_eq!(remaining.parts.len(), 1);
+    assert_eq!(remaining.parts[0].key.slots, [1]);
+    assert_eq!(remaining.parts[0].deformations.len(), 1);
+    assert!(g.connect(3, join, 0));
+    assert_eq!(g.evaluate_node(output).parts, before.parts);
+}
+
+#[test]
 fn project_preserves_joined_mesh_loaded_values_and_workspace_without_external_files() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("joined mesh 🎨.uv");

@@ -9,6 +9,9 @@ use eframe::App;
 mod attribute_files;
 mod attributes;
 mod filters;
+mod join_attributes;
+mod modal_tools;
+mod modeling_nodes;
 mod obj_files;
 mod parameters;
 mod performance;
@@ -17,6 +20,7 @@ mod remap;
 mod selection;
 mod snapping;
 mod transforms;
+mod wire_cut;
 
 struct Harness {
     ctx: Context,
@@ -580,6 +584,8 @@ fn dragging_cube_vertices_changes_only_the_active_node_and_is_undoable() {
     assert_eq!(h.studio.graph, initial);
     h.key(Key::Y, Modifiers::COMMAND);
     assert_eq!(h.studio.graph.evaluate().parts, scene.parts);
+    assert!(!h.studio.objects.editing(output));
+    h.key(Key::Tab, Modifiers::NONE);
     h.key(Key::A, Modifiers::NONE);
     assert_eq!(h.studio.objects.count(), 8);
     h.key(Key::Tab, Modifiers::NONE);
@@ -755,12 +761,14 @@ fn modal_transforms_preview_then_create_an_attribute_and_transform_together() {
         let mesh = h.studio.objects.mesh(&scene, Some(output));
         assert_ne!(mesh.vertices[4].position, [-1., -1., 1.]);
         assert_eq!(mesh.vertices[6].position, [-1., 1., 1.]);
-        assert_eq!(h.studio.objects.domain(output), Element::Face);
+        assert!(!h.studio.objects.editing(output));
         h.key(Key::Z, Modifiers::COMMAND);
         assert_eq!(h.studio.graph, original);
         assert_eq!(h.studio.selected, [cube]);
         h.key(Key::Y, Modifiers::COMMAND);
         assert_eq!(h.studio.selected, [output]);
+        assert!(!h.studio.objects.editing(output));
+        h.key(Key::Tab, Modifiers::NONE);
         assert_eq!(h.studio.objects.domain(output), Element::Face);
         assert_eq!(h.studio.graph.evaluate().parts, scene.parts);
     }
@@ -884,7 +892,7 @@ fn disconnect_and_rewire_a_socket() {
 }
 
 #[test]
-fn add_cube_join_and_rewire_its_second_socket() {
+fn join_group_socket_adds_in_either_direction_and_removes_one_named_link() {
     let mut h = Harness::new(vec2(1440., 920.));
     let cube = h.add("Cube");
     assert_eq!(h.studio.graph.evaluate().counts(), (8200, 16396));
@@ -904,12 +912,62 @@ fn add_cube_join_and_rewire_its_second_socket() {
         [Some(3), Some(shift), None]
     );
     assert_eq!(h.studio.graph.evaluate().counts(), (8200, 16396));
-    let slot = h.node(joined).center_top();
-    h.drag(PointerButton::Secondary, slot, slot);
+    let group = h.node(joined).left_top() + vec2(h.node(joined).width() / 3., 0.);
+    assert_eq!(h.studio.graph.get(joined).unwrap().input_socket_count(), 2);
+    h.drag(PointerButton::Secondary, group, group);
+    h.label("Disconnect mesh");
+    h.click(h.label("Transform.001"));
+    assert!(!Popup::is_any_open(&h.ctx));
     assert_eq!(h.studio.graph.evaluate().counts(), Tube::KNOT.counts());
-    let slot = h.node(joined).center_top() + vec2(h.node(joined).width() / 6., 0.);
-    h.drag(PointerButton::Primary, h.node(shift).center_bottom(), slot);
+    h.drag(PointerButton::Primary, h.node(shift).center_bottom(), group);
     assert_eq!(h.studio.graph.evaluate().counts(), (8200, 16396));
+    let two_inputs = h.studio.graph.clone();
+    h.drag(PointerButton::Primary, group, h.node(cube).center_bottom());
+    assert_eq!(h.studio.graph.evaluate().counts(), (8208, 16408));
+    assert_eq!(
+        h.studio.graph.get(joined).unwrap().inputs,
+        [Some(3), Some(shift), Some(cube), None]
+    );
+    h.key(Key::Z, Modifiers::COMMAND);
+    assert_eq!(h.studio.graph, two_inputs);
+    h.key(Key::Y, Modifiers::COMMAND);
+    assert_eq!(h.studio.graph.evaluate().parts.len(), 3);
+}
+
+#[test]
+fn join_stays_compact_from_zero_to_many_meshes() {
+    let mut h = Harness::new(vec2(1440., 920.));
+    let cube = h.only_cube();
+    let join = h.add("Join Mesh");
+    let group = h.node(join).left_top() + vec2(h.node(join).width() / 3., 0.);
+    h.drag(PointerButton::Secondary, group, group);
+    assert!(!Popup::is_any_open(&h.ctx));
+    assert!(h.studio.graph.evaluate_node(join).parts.is_empty());
+    // Both ends of the wider hit area should work while the group is empty or full.
+    h.drag(
+        PointerButton::Primary,
+        h.node(cube).center_bottom(),
+        group - vec2(13., 0.),
+    );
+    let g = &mut h.studio.graph;
+    for _ in 0..15 {
+        let next = g.add(Kind::Source(Primitive::CUBE), None);
+        assert!(g.connect(next, join, 0));
+    }
+    assert_eq!(g.evaluate_node(join).parts.len(), 16);
+    assert_eq!(g.get(join).unwrap().input_socket_count(), 2);
+    assert!(g.validate().is_ok());
+    h.frame(vec![]);
+    assert_eq!(h.node(join).width(), h.node(cube).width());
+    h.drag(
+        PointerButton::Secondary,
+        group + vec2(13., 0.),
+        group + vec2(13., 0.),
+    );
+    h.label("Disconnect mesh");
+    h.key(Key::Escape, Modifiers::NONE);
+    assert!(!Popup::is_any_open(&h.ctx));
+    assert_eq!(h.studio.graph.evaluate_node(join).parts.len(), 16);
 }
 
 #[test]
@@ -1017,16 +1075,16 @@ fn branching_graph_rejects_cycles_and_duplicate_connections() {
     for (from, to, slot) in [
         (join, 2, 0),
         (join, shift, 0),
-        (join, join, 2),
+        (join, join, 0),
         (cube, 1, 0),
-        (shift, join, 2),
+        (shift, join, 0),
         (99, 2, 0),
-        (1, join, 42),
+        (1, join, 1),
     ] {
         assert!(!g.connect(from, to, slot));
     }
     assert_eq!(g, before);
-    assert!(g.connect(1, join, 2));
+    assert!(g.connect(1, join, 0));
     assert_eq!(g.get(join).unwrap().inputs.len(), 4);
     assert_eq!(g.evaluate().parts.len(), 3);
     g.remove(&[shift]);

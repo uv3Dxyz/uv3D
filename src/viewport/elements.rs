@@ -85,21 +85,25 @@ impl Range<'_> {
         mesh.hidden.get(domain, offset + index)
     }
 
-    // Each face uses two triangle slots, with padding for triangles. The edge
-    // buffer contains only boundary edges, with no triangulation diagonals.
-    pub fn vertices(&self, mesh: &Mesh, domain: Element, index: usize) -> [usize; 4] {
+    pub fn edge_vertices(&self, mesh: &Mesh, i: usize) -> [usize; 2] {
+        mesh.edges.as_chunks::<2>().0[self.edge + i].map(|v| v as usize)
+    }
+
+    pub fn vertices(
+        &self,
+        mesh: &Mesh,
+        domain: Element,
+        index: usize,
+    ) -> crate::obj::Polygon<usize> {
         match domain {
-            Element::Vertex => [self.first + index; 4],
-            Element::Edge => {
-                let i = 2 * (self.edge + index);
-                let a = mesh.edges[i] as usize;
-                let b = mesh.edges[i + 1] as usize;
-                [a, b, a, b]
-            }
-            Element::Face => {
-                let i = 6 * (self.face + index);
-                [0, 1, 2, 5].map(|j| mesh.indices[i + j] as usize)
-            }
+            Element::Vertex => smallvec::smallvec![self.first + index],
+            Element::Edge => smallvec::SmallVec::from_slice(&self.edge_vertices(mesh, index)),
+            Element::Face => mesh
+                .faces
+                .get(self.face + index)
+                .iter()
+                .map(|&v| v as usize)
+                .collect(),
         }
     }
 }
@@ -228,7 +232,7 @@ impl Edit {
 impl SelectionPart {
     // All producers know the element order already. Pack sorted weights once,
     // keeping the Boolean representation when every stored weight is one.
-    pub(super) fn from_sorted(
+    pub(crate) fn from_sorted(
         range: Range<'_>,
         mesh: &Mesh,
         domain: Element,
@@ -288,6 +292,38 @@ impl SelectionPart {
 }
 
 impl Attribute {
+    // Two opposite edges cover a quad's vertices but don't select its entire
+    // boundary. Check the original selection domain before capturing faces.
+    pub(super) fn complete_faces(&self, scene: &Scene, mesh: &Mesh, id: NodeId) -> Self {
+        let mut result = Self {
+            domain: Element::Face,
+            ..Default::default()
+        };
+        for r in ranges(scene).filter(|r| r.part.owner == id) {
+            let Some(part) = self.parts.get(&r.part.key) else {
+                continue;
+            };
+            let edges =
+                (self.domain == Element::Edge).then(|| super::topology::face_edges(r, mesh));
+            let selected = |i| part.elements.binary_search(&i).is_ok();
+            let faces = (0..r.len(Element::Face))
+                .filter(|&i| !r.hidden(mesh, Element::Face, i))
+                .filter(|&i| match &edges {
+                    Some(edges) => edges[i].iter().all(|&e| selected(e as u32)),
+                    None => mesh
+                        .faces
+                        .get(r.face + i)
+                        .iter()
+                        .all(|&v| selected(v - r.first as u32)),
+                })
+                .map(|i| (i as u32, 1.));
+            if let Some(data) = SelectionPart::from_sorted(r, mesh, Element::Face, faces) {
+                result.parts.insert(r.part.key.clone(), data);
+            }
+        }
+        result
+    }
+
     pub fn write(&mut self, scene: &Scene, mesh: &Mesh, id: NodeId, mut changes: Values) {
         for r in ranges(scene).filter(|r| r.part.owner == id) {
             let key = &r.part.key;
@@ -339,7 +375,7 @@ impl Attribute {
             };
             let mut parent: Vec<_> = (0..r.len(Element::Vertex)).collect();
             let selected = &part.elements;
-            let mut connect = |indices: [usize; 4]| {
+            let mut connect = |indices: &[usize]| {
                 let a = root(&mut parent, indices[0] - r.first);
                 for i in &indices[1..] {
                     let b = root(&mut parent, *i - r.first);
@@ -353,12 +389,12 @@ impl Attribute {
                         .iter()
                         .all(|&v| selected.binary_search(&((v - r.first) as u32)).is_ok())
                     {
-                        connect(edge);
+                        connect(&edge);
                     }
                 }
             } else {
                 for &element in selected.iter() {
-                    connect(r.vertices(mesh, self.domain, element as usize));
+                    connect(&r.vertices(mesh, self.domain, element as usize));
                 }
             }
             let mut groups = BTreeMap::<usize, Vec<u32>>::new();
@@ -491,7 +527,6 @@ impl MeshCache {
             // A wider orange strip under a painted edge keeps selection visible.
             mesh.edge_weights.resize(mesh.highlights.len() / 2, -2.);
         }
-        let mut selected_face = 0;
         let mut face_indices = (attribute.domain == Element::Face && !attribute.parts.is_empty())
             .then(|| Arc::make_mut(&mut mesh.indices));
         for r in ranges(scene) {
@@ -506,43 +541,53 @@ impl MeshCache {
                 match attribute.domain {
                     Element::Vertex => mesh.vertices[r.first + i].weight = weight,
                     Element::Edge => {
-                        let [a, b, _, _] = r.vertices(&source, Element::Edge, i);
+                        let [a, b] = r.edge_vertices(&source, i);
                         mesh.highlights.extend([a as u32, b as u32]);
                         mesh.edge_weights.push(weight);
                     }
                     Element::Face => {
-                        let start = 6 * (r.face + i);
+                        let face = r.face + i;
                         let first = mesh.vertices.len() as u32;
-                        let corners = r.vertices(&source, Element::Face, i);
-                        let count = if corners[2] == corners[3] { 3 } else { 4 };
-                        for &v in &corners[..count] {
-                            let mut vertex = source.vertices[v];
+                        let corners = source.faces.get(face);
+                        for &v in corners {
+                            let mut vertex = source.vertices[v as usize];
                             vertex.weight = weight;
                             mesh.vertices.push(vertex);
                         }
-                        let indices = [0, 1, 2, 0, 2, count as u32 - 1].map(|v| first + v);
-                        let dst = face_indices.as_mut().unwrap();
-                        dst[start..start + 6].copy_from_slice(&indices);
+                        let layout = Arc::make_mut(&mut mesh.faces);
+                        let range = layout.range(face);
+                        for (j, v) in layout.corners[range].iter_mut().enumerate() {
+                            *v = first + j as u32;
+                        }
+                        let dst = &mut face_indices.as_mut().unwrap()[layout.indices(face)];
+                        if corners.len() <= 4 {
+                            for v in dst.iter_mut() {
+                                *v = first
+                                    + corners.iter().position(|&old| old == *v).unwrap() as u32;
+                            }
+                        } else {
+                            let mapping: ahash::HashMap<_, _> = corners
+                                .iter()
+                                .copied()
+                                .enumerate()
+                                .map(|(i, v)| (v, first + i as u32))
+                                .collect();
+                            for v in dst {
+                                *v = mapping[v];
+                            }
+                        }
                     }
                 }
             }
         }
-        if attribute.domain == Element::Face && !mesh.highlights.is_empty() {
-            // Both index lists follow the same part and face order.
-            for (original, colored) in source
-                .indices
-                .as_chunks::<6>()
-                .0
-                .iter()
-                .zip(mesh.indices.as_chunks::<6>().0)
-            {
-                if mesh.highlights[selected_face..selected_face + 6] == *original {
-                    mesh.highlights[selected_face..selected_face + 6].copy_from_slice(colored);
-                    selected_face += 6;
-                    if selected_face == mesh.highlights.len() {
-                        break;
-                    }
-                }
+        if attribute.domain == Element::Face
+            && self.domain == Element::Face
+            && !mesh.highlights.is_empty()
+        {
+            mesh.highlights.clear();
+            for &i in &self.marked {
+                mesh.highlights
+                    .extend_from_slice(&mesh.indices[mesh.faces.indices(i as usize)]);
             }
         }
         let mesh = Arc::new(mesh);
@@ -615,12 +660,11 @@ impl MeshCache {
                 if let Some(set) = state.selected.get(&r.part.key) {
                     self.count += set.len();
                     for &i in set {
-                        let [a, b, c, d] =
-                            r.vertices(&self.base, domain, i as usize).map(|i| i as u32);
                         match domain {
-                            Element::Vertex => marked.push(a),
-                            Element::Edge => marked.extend([a, b]),
-                            Element::Face => marked.extend([a, b, c, a, c, d]),
+                            Element::Vertex => marked.push(r.first as u32 + i),
+                            Element::Edge => marked
+                                .extend(r.edge_vertices(&self.base, i as usize).map(|v| v as u32)),
+                            Element::Face => marked.push(r.face as u32 + i),
                         }
                     }
                 }
@@ -643,6 +687,12 @@ impl MeshCache {
                 let mesh = Arc::make_mut(&mut self.mesh);
                 for r in ranges(scene) {
                     for op in &r.part.deformations {
+                        if !op.positions.is_empty() {
+                            for (&v, &p) in op.vertices.iter().zip(op.positions.iter()) {
+                                mesh.vertices[r.first + v as usize].position = p;
+                            }
+                            continue;
+                        }
                         for (i, &v) in op.vertices.iter().enumerate() {
                             let vertex = &mut mesh.vertices[r.first + v as usize];
                             let start = Vec3::from(vertex.position);
@@ -664,7 +714,14 @@ impl MeshCache {
                         mesh.vertices[i as usize].selected = 1;
                     }
                 } else {
-                    mesh.highlights.clone_from(&self.marked);
+                    if domain == Element::Face {
+                        for &i in &self.marked {
+                            mesh.highlights
+                                .extend_from_slice(&mesh.indices[mesh.faces.indices(i as usize)]);
+                        }
+                    } else {
+                        mesh.highlights.clone_from(&self.marked);
+                    }
                 }
             }
         }
@@ -680,7 +737,14 @@ impl MeshCache {
             };
             let mut count = 0usize;
             let mut sum = glam::DVec3::ZERO;
-            for &index in &self.marked {
+            let indices = self.marked.iter().flat_map(|index| {
+                if domain == Element::Face {
+                    self.mesh.faces.get(*index as usize)
+                } else {
+                    std::slice::from_ref(index)
+                }
+            });
+            for &index in indices {
                 let index = index as usize;
                 if !seen.is_empty() && std::mem::replace(&mut seen[index], true) {
                     continue;

@@ -125,7 +125,7 @@ impl SelectionTools {
             if editing && tool == SelectTool::Lasso {
                 continue;
             }
-            if ctx.input(|i| i.key_pressed(key)) {
+            if ctx.input(|i| ui::pressed_once(i, key, Modifiers::NONE)) {
                 self.active = tool;
                 ctx.request_repaint();
             }

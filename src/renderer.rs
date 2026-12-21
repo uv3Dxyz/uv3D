@@ -221,17 +221,25 @@ impl MeshBuffers {
             face_dots: need_dots.then(|| {
                 // Both lists are in mesh order. The attribute preview may
                 // have split vertices, so use its final triangle indices.
-                let mut selected = mesh.highlights.as_chunks::<6>().0.iter().peekable();
+                let mut selected = mesh.highlights.as_slice();
                 let dots = mesh
-                    .indices
-                    .as_chunks::<6>()
-                    .0
+                    .faces
                     .iter()
-                    .map(|quad| {
-                        let mut dot = mesh.vertices[quad[0] as usize];
-                        let center = mesh.center([0, 1, 2, 5].map(|i| quad[i] as usize));
-                        dot.position = center.to_array();
-                        dot.selected = selected.next_if(|h| *h == quad).is_some() as u32;
+                    .enumerate()
+                    .map(|(i, f)| {
+                        let mut dot = mesh.vertices[f[0] as usize];
+                        dot.position = (f
+                            .iter()
+                            .map(|&v| Vec3::from(mesh.vertices[v as usize].position))
+                            .sum::<Vec3>()
+                            / f.len() as f32)
+                            .to_array();
+                        let tris = &mesh.indices[mesh.faces.indices(i)];
+                        let active = selected.starts_with(tris);
+                        if active {
+                            selected = &selected[tris.len()..];
+                        }
+                        dot.selected = active as u32;
                         dot
                     })
                     .collect::<Vec<_>>();
@@ -603,7 +611,7 @@ impl egui_wgpu::CallbackTrait for Draw {
             Some(Element::Face) if self.xray => mesh
                 .face_dots
                 .as_ref()
-                .map(|dots| (dots, mesh.triangle_indices / 6)),
+                .map(|dots| (dots, self.mesh.faces.len() as u32)),
             _ => None,
         };
         if let Some((vertices, count)) = handles {

@@ -1,8 +1,12 @@
 mod controls;
+mod cut;
+mod edit_menu;
 mod elements;
 pub(crate) use elements::{MeshCache, Values, ranges};
 mod filters;
 mod gizmo;
+mod mode_pie;
+mod model_tool;
 mod objects;
 mod operation;
 mod paint;
@@ -24,6 +28,14 @@ use crate::{
     renderer,
     ui::*,
 };
+
+fn modal_cancelled(ctx: &Context) -> bool {
+    ctx.input(|i| {
+        i.key_pressed(Key::Escape)
+            || i.pointer.secondary_pressed()
+            || i.events.contains(&Event::WindowFocused(false))
+    })
+}
 
 #[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Viewport {
@@ -122,6 +134,77 @@ impl Viewport {
         );
         let body = Rect::from_min_max(head.left_bottom(), rect.max);
         let aspect = body.aspect_ratio();
+        objects.preview_output = objects.preview_output.filter(|&pin| {
+            selected
+                .last()
+                .and_then(|&id| graph.get(id))
+                .is_some_and(|node| node.outputs.iter().any(|o| o.id == pin))
+                && !ui.input(|i| i.key_pressed(Key::Escape))
+        });
+        if ui.is_enabled()
+            && objects.preview_output.is_none()
+            && !objects.busy()
+            && ui.rect_contains_pointer(body)
+            && !ui.ctx().egui_wants_keyboard_input()
+            && !Popup::is_any_open(ui.ctx())
+            && ui.input(|i| !i.pointer.any_down())
+            && let Some(&id) = selected.last()
+        {
+            if mode_pie::shortcut(ui) {
+                let modes = Mode::available(graph, id);
+                if !modes.is_empty()
+                    && let Some(pos) = ui.ctx().pointer_interact_pos()
+                {
+                    objects.pie = Some(mode_pie::ModePie::new(id, pos));
+                    ui.ctx().request_repaint();
+                }
+            } else if ui.input(|i| pressed_once(i, Key::R, Modifiers::CTRL))
+                && graph.get(id).is_some_and(|node| node.mesh())
+            {
+                objects.begin_cut(id, false);
+            } else if objects.mode(id) == Mode::Edit
+                && let Some(action) = ui.input(edit_menu::Action::shortcut)
+            {
+                action.apply(ui.ctx(), graph, id, selected, objects);
+            } else if objects.mode(id) == Mode::Edit
+                && let Some(menu) = edit_menu::EditMenu::shortcut(ui, id, objects.domain(id))
+            {
+                objects.edit_menu = Some(menu);
+                ui.ctx().request_repaint();
+            } else if objects.mode(id) == Mode::Edit
+                && let Some(kind) = ui.input(|i| {
+                    if pressed_once(i, Key::E, Modifiers::NONE) {
+                        Some(Kind::Extrude(Default::default()))
+                    } else if pressed_once(i, Key::I, Modifiers::NONE) {
+                        Some(Kind::Inset(Default::default()))
+                    } else if pressed_once(i, Key::B, Modifiers::CTRL)
+                        || pressed_once(i, Key::B, Modifiers::COMMAND)
+                    {
+                        Some(Kind::Bevel(Default::default()))
+                    } else {
+                        None
+                    }
+                })
+                && let Some(pos) = ui.ctx().pointer_interact_pos()
+            {
+                objects.modeling =
+                    model_tool::Preview::begin(graph, objects, id, kind, &self.view(body), pos);
+            }
+        }
+        if let Some(preview) = objects.modeling.take() {
+            if !selected.is_empty() && !modal_cancelled(ui.ctx()) {
+                self.model_preview(ui, [head, body], graph, selected, objects, preview);
+                return;
+            }
+            // Render the original scene immediately on cancellation.
+            ui.ctx().request_repaint();
+        }
+        if let Some(mut cut) = objects.cut.take() {
+            if !self.pick_cut(ui, [head, body], graph, selected, objects, &mut cut) {
+                objects.cut = Some(cut);
+            }
+            return;
+        }
         let p = ui.painter();
         let y = head.center().y;
         let start = if compact { 42. } else { 151. };
@@ -154,13 +237,15 @@ impl Viewport {
             ui.selectable_value(&mut self.ortho, true, "Orthographic");
         });
 
-        let filter_id = selected.last().copied().filter(|&id| {
-            graph
-                .get(id)
-                .is_some_and(|node| node.kind.attribute_filter())
+        let filter_id = objects.preview_output.or_else(|| {
+            selected.last().copied().filter(|&id| {
+                graph
+                    .get(id)
+                    .is_some_and(|node| node.kind.attribute_filter())
+            })
         });
         let active = selected.last().copied().filter(|&id| {
-            if objects.selecting_objects() {
+            if objects.selecting_objects() || filter_id.is_some() {
                 return false;
             }
             graph
@@ -168,8 +253,8 @@ impl Viewport {
                 .is_some_and(|node| node.mesh() || node.kind.attribute_data().is_some())
         });
         let is_attribute = active.is_some_and(|id| graph.attribute(id).is_some());
-        let editable =
-            active.is_some_and(|id| !is_attribute || graph.get(id).unwrap().inputs[0].is_some());
+        let modes = active.map_or(&[][..], |id| Mode::available(graph, id));
+        let editable = modes.contains(&Mode::Edit);
         let mode = active.map_or(Mode::Object, |id| objects.mode(id));
         let editing = mode != Mode::Object;
         let mut next = mode;
@@ -188,7 +273,7 @@ impl Viewport {
                 hit(ui, mode_rect, "object mode").on_hover_text(if is_attribute && !editable {
                     "Connect a mesh to the green input."
                 } else if active.is_some() {
-                    "Switch mode  (Tab)"
+                    "Switch mode  (Tab)   •   Mode pie  (Ctrl+Tab)"
                 } else {
                     "Select an object to edit it"
                 });
@@ -202,20 +287,17 @@ impl Viewport {
             );
             Icon::Down.draw(p, button.rect.right_center() - vec2(14., 0.), 14., color);
             Popup::menu(&button).show(|ui| {
-                ui.selectable_value(&mut next, Mode::Object, Mode::Object.name());
-                ui.add_enabled_ui(editable, |ui| {
-                    ui.selectable_value(&mut next, Mode::Edit, Mode::Edit.name());
-                    if is_attribute {
-                        ui.selectable_value(&mut next, Mode::Paint, Mode::Paint.name());
-                    }
-                });
+                for &option in modes {
+                    ui.selectable_value(&mut next, option, option.name());
+                }
             });
         }
         let shortcuts = ui.is_enabled()
             && ui.rect_contains_pointer(rect)
             && !Popup::is_any_open(ui.ctx())
             && !ui.ctx().text_edit_focused();
-        let snap_toggle = (objects.busy() || shortcuts)
+        let snap_toggle = !objects.menu_open()
+            && (objects.busy() || shortcuts)
             && objects.adjustment.is_none()
             && ui.input_mut(|i| {
                 pressed_once(i, Key::Tab, Modifiers::SHIFT)
@@ -254,7 +336,15 @@ impl Viewport {
         let painting = attribute.is_some() && next == Mode::Paint;
         let pivot_edit =
             edit.is_some_and(|id| matches!(graph.get(id).unwrap().kind, Kind::Transform(_)));
-        let mut scene = graph.viewport_scene(edit.or(filter_id), &[]);
+        let loop_cut = active.is_some_and(|id| {
+            let node = graph.get(id).unwrap();
+            (node.visible || edit == Some(id)) && matches!(node.kind, Kind::LoopCut(_))
+        });
+        let mut scene = if let Some(pin) = objects.preview_output {
+            graph.attribute_preview(pin)
+        } else {
+            graph.viewport_scene(edit.or(filter_id), &[])
+        };
         let pos = |dx| head.right_center() - vec2(dx, 0.);
         if tool(
             ui,
@@ -290,7 +380,7 @@ impl Viewport {
         if tool(ui, pos(48.), Icon::Cube, "Wire overlay  (W)", self.wire).clicked() {
             self.wire = true;
         }
-        let fit_hint = if painting {
+        let fit_hint = if edit.is_some() {
             "Frame visible meshes"
         } else {
             "Frame visible meshes  (F)"
@@ -314,7 +404,8 @@ impl Viewport {
                     self.grid = !self.grid;
                 }
                 if !i.modifiers.any() && shortcuts {
-                    if !painting && i.key_pressed(Key::F) {
+                    if edit.is_none() && !objects.busy() && pressed_once(i, Key::F, Modifiers::NONE)
+                    {
                         self.frame(&scene, aspect);
                     }
                     if i.key_pressed(Key::W) {
@@ -324,8 +415,9 @@ impl Viewport {
             });
         }
         let delta = response.drag_delta();
-        let interacting = filter_id.is_none()
-            && objects.interact(&response, &self.view(body), &mut scene, graph, selected);
+        let interacting = objects.menu_open()
+            || filter_id.is_none()
+                && objects.interact(&response, &self.view(body), &mut scene, graph, selected);
         if !interacting && response.dragged_by(PointerButton::Middle) {
             if ui.input(|i| i.modifiers.shift) {
                 let (right, up, _) = self.axes();
@@ -352,22 +444,8 @@ impl Viewport {
         let mesh = objects.display_mesh(&scene, edit.filter(|_| !painting), preview);
         let hidden_count = objects.hidden_count();
         let edge_count = mesh.edges.len() / 2;
-        let face_count = mesh.indices.len() / 6;
-        // The scene already knows its triangle count. Only a hidden face
-        // changes it, even when a preview has split its vertex colors.
-        let triangle_count = if edit.is_some()
-            && !painting
-            && face_count != ranges(&scene).map(|r| r.len(Element::Face)).sum::<usize>()
-        {
-            mesh.indices
-                .as_chunks::<6>()
-                .0
-                .iter()
-                .map(|q| if q[2] == q[5] { 1usize } else { 2 })
-                .sum()
-        } else {
-            scene.counts().1 as usize
-        };
+        let face_count = mesh.faces.len();
+        let triangle_count = mesh.indices.len() / 3;
         renderer::paint(
             &p,
             body,
@@ -380,6 +458,7 @@ impl Viewport {
                 xray,
                 wire: overlays
                     && (self.wire
+                        || loop_cut
                         || (xray && edit.is_none())
                         || preview.is_some_and(|a| a.domain == Element::Edge)),
                 selected: if overlays && !painting && filter_id.is_none() {
@@ -428,7 +507,7 @@ impl Viewport {
             brush.menu(ui, menus, a.data_type, painting);
             if let Some(control) = &objects.adjustment {
                 control.show(&p, *brush);
-            } else if painting {
+            } else if painting && objects.pie.is_none() {
                 let brush = *brush;
                 if brush.symmetry.contains(&true)
                     && (paint::over_canvas(&response) || objects.busy())
@@ -443,7 +522,20 @@ impl Viewport {
             label(
                 ui.painter(),
                 menus,
-                "Adjust weights in Node Properties",
+                if objects.preview_output.is_some() {
+                    if filtered.is_some() {
+                        "Esc to end attribute preview"
+                    } else {
+                        "Missing attribute · Esc to exit"
+                    }
+                } else if filter_id
+                    .and_then(|id| graph.get(id))
+                    .is_some_and(|n| matches!(n.kind, Kind::GetAttribute(_)))
+                {
+                    "Choose an attribute in Node Properties"
+                } else {
+                    "Adjust weights in Node Properties"
+                },
                 13.,
                 MUTED,
             );
@@ -493,7 +585,10 @@ impl Viewport {
                 } else {
                     format!("{} selected", objects.count())
                 };
-                format!("{}   •   {}   •   {count}", node.name, a.domain.name())
+                let name = objects
+                    .preview_output
+                    .map_or(node.name.as_str(), |id| graph.field_name(id));
+                format!("{}   •   {}   •   {count}", name, a.domain.name())
             } else if edit == Some(node.id) {
                 let info = if node.visible {
                     ""
@@ -640,6 +735,32 @@ impl Viewport {
                 FontId::proportional(16.),
                 LABEL,
             );
+        }
+        if let Some((message, until)) = objects.edit_warning {
+            if edit.is_none()
+                || painting
+                || objects.busy()
+                || ui.input(|i| i.time >= until || i.pointer.any_pressed())
+            {
+                objects.edit_warning = None;
+            } else {
+                let center = body.center_bottom() - vec2(0., 52.);
+                let text = p.layout(
+                    message.into(),
+                    FontId::proportional(14.),
+                    PINK,
+                    body.width() - 48.,
+                );
+                let rect = Rect::from_center_size(center, text.size());
+                p.rect_filled(rect.expand2(vec2(12., 7.)), 6, BAR);
+                p.galley(rect.min, text, PINK);
+            }
+        }
+        if let Some(menu) = objects.pie.take() {
+            menu.show(ui, body, graph, objects);
+        }
+        if let Some(menu) = objects.edit_menu.take() {
+            menu.show(ui, body, graph, selected, objects);
         }
     }
 

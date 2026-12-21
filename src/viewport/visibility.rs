@@ -79,11 +79,21 @@ impl Mesh {
         }
         let indices = std::sync::Arc::make_mut(&mut result.indices);
         let edges = std::sync::Arc::make_mut(&mut result.edges);
-        for (i, quad) in self.indices.as_chunks::<6>().0.iter().enumerate() {
+        let faces = std::sync::Arc::make_mut(&mut result.faces);
+        for (i, polygon) in self.faces.iter().enumerate() {
             if !self.hidden.get(Element::Face, i)
-                && quad.iter().all(|&v| remap[v as usize].is_some())
+                && polygon.iter().all(|&v| remap[v as usize].is_some())
             {
-                indices.extend(quad.iter().map(|&v| remap[v as usize].unwrap()));
+                let corners: crate::obj::Polygon<_> = polygon
+                    .iter()
+                    .map(|&v| remap[v as usize].unwrap())
+                    .collect();
+                faces.push(&corners);
+                indices.extend(
+                    self.indices[self.faces.indices(i)]
+                        .iter()
+                        .map(|&v| remap[v as usize].unwrap()),
+                );
             }
         }
         for (i, &[a, b]) in self.edges.as_chunks::<2>().0.iter().enumerate() {

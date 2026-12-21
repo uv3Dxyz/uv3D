@@ -24,7 +24,7 @@ fn convert(part: Range<'_>, mesh: &Mesh, values: Vec<f32>, from: Element, to: El
     match (from, to) {
         (Vertex, Edge) | (Edge, Vertex) => {
             for i in 0..part.len(Edge) {
-                let [a, b, _, _] = part.vertices(mesh, Edge, i);
+                let [a, b] = part.edge_vertices(mesh, i);
                 pair(Vertex, a - part.first, i);
                 pair(Vertex, b - part.first, i);
             }
@@ -32,8 +32,7 @@ fn convert(part: Range<'_>, mesh: &Mesh, values: Vec<f32>, from: Element, to: El
         (Vertex, Face) | (Face, Vertex) => {
             for i in 0..part.len(Face) {
                 let corners = part.vertices(mesh, Face, i);
-                let count = if corners[2] == corners[3] { 3 } else { 4 };
-                for &vertex in &corners[..count] {
+                for vertex in corners {
                     pair(Vertex, vertex - part.first, i);
                 }
             }

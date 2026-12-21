@@ -137,12 +137,12 @@ fn concave_obj_face_triangulates_without_exterior_triangles() {
     assert_eq!(scene.counts(), (5, 3));
     let mesh = MeshCache::default().update(&scene, None);
     let part = viewport::ranges(&scene).next().unwrap();
-    assert_eq!(part.len(Face), 3);
+    assert_eq!(part.len(Face), 1);
+    assert_eq!(part.len(Edge), 5);
+    assert_eq!(mesh.faces.get(0), [0, 1, 2, 3, 4]);
     let mut area = 0.;
-    for i in 0..3 {
-        let [a, b, c, _] = part
-            .vertices(&mesh, Face, i)
-            .map(|j| glam::Vec3::from(mesh.vertices[j].position));
+    for triangle in mesh.indices.as_chunks::<3>().0 {
+        let [a, b, c] = triangle.map(|j| glam::Vec3::from(mesh.vertices[j as usize].position));
         let z = (b - a).cross(c - a).z;
         assert!(z > 0.);
         area += z * 0.5;

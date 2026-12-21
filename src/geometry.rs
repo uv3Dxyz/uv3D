@@ -1,5 +1,7 @@
+mod polygons;
 use crate::obj::ObjMesh;
 use glam::{Vec2, Vec3};
+use polygons::{Polygons, triangulate};
 use serde::{Deserialize, Serialize};
 use std::f32::consts::TAU;
 use std::sync::Arc;
@@ -155,6 +157,7 @@ impl Tube {
             edges: Arc::new(Vec::with_capacity(vertices as usize * 4)),
             ..Default::default()
         };
+        let faces = Arc::make_mut(&mut mesh.faces);
         let indices = Arc::make_mut(&mut mesh.indices);
         let edges = Arc::make_mut(&mut mesh.edges);
         let samples: [_; 64] = std::array::from_fn(|i| self.center(TAU * i as f32 / 64.0));
@@ -191,6 +194,7 @@ impl Tube {
                 let b = next_ring * self.sides + side;
                 let c = next_ring * self.sides + next_side;
                 let d = ring * self.sides + next_side;
+                faces.push(&[a, b, c, d]);
                 indices.extend([a, b, c, a, c, d]);
                 edges.extend([a, b, a, d]);
             }
@@ -203,7 +207,7 @@ impl Tube {
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Vertex {
     pub position: [f32; 3],
-    normal: [f32; 3],
+    pub(crate) normal: [f32; 3],
     ao: f32,
     pub part: u32,
     pub selected: u32,
@@ -224,19 +228,34 @@ pub struct Mesh {
     pub vertices: Vec<Vertex>,
     // Vertex edits and weight previews normally share the base topology.
     pub indices: Arc<Vec<u32>>,
+    pub faces: Arc<Polygons>,
     pub edges: Arc<Vec<u32>>,
     pub highlights: Vec<u32>,
     pub edge_weights: Vec<f32>,
     pub hidden: Hidden,
 }
 
-pub fn element_center(indices: [usize; 4], point: impl Fn(usize) -> Vec3) -> Vec3 {
-    let count = if indices[2] == indices[3] { 3 } else { 4 };
-    indices[..count].iter().map(|&i| point(i)).sum::<Vec3>() / count as f32
+pub fn element_center(indices: &[usize], point: impl Fn(usize) -> Vec3) -> Vec3 {
+    indices.iter().map(|&i| point(i)).sum::<Vec3>() / indices.len() as f32
 }
 
 impl Mesh {
     pub fn recompute_normals(&mut self, changed: impl Fn(usize) -> bool) {
+        if self.faces.has_ngons {
+            let indices = Arc::make_mut(&mut self.indices);
+            let mut tris = Vec::new();
+            for (i, f) in self.faces.iter().enumerate() {
+                if f.len() > 4 && changed(self.vertices[f[0] as usize].part as usize) {
+                    tris.clear();
+                    triangulate(f, &self.vertices, &mut tris);
+                    indices[self.faces.indices(i)].copy_from_slice(&tris);
+                }
+            }
+        }
+        self.update_vertex_normals(changed);
+    }
+
+    fn update_vertex_normals(&mut self, changed: impl Fn(usize) -> bool) {
         let mut normals = vec![Vec3::ZERO; self.vertices.len()];
         for &[a, b, c] in self.indices.as_chunks::<3>().0 {
             if !changed(self.vertices[a as usize].part as usize) {
@@ -258,7 +277,7 @@ impl Mesh {
     fn obj(data: &ObjMesh) -> Self {
         let mut mesh = Self {
             vertices: Vec::with_capacity(data.topology.vertices as usize),
-            indices: Arc::new(Vec::with_capacity(data.topology.faces.len() * 6)),
+            indices: Arc::new(Vec::with_capacity(data.topology.triangles as usize * 3)),
             edges: Arc::new(Vec::with_capacity(data.topology.edges.len() * 2)),
             ..Default::default()
         };
@@ -274,15 +293,17 @@ impl Mesh {
         }
         Arc::make_mut(&mut mesh.edges).extend(data.topology.edges.iter().flatten().copied());
         let indices = Arc::make_mut(&mut mesh.indices);
-        for &[a, b, c, d] in &data.topology.faces {
-            indices.extend([a, b, c, a, c, d]);
+        let faces = Arc::make_mut(&mut mesh.faces);
+        for f in &data.topology.faces {
+            faces.push(f);
+            triangulate(f, &mesh.vertices, indices);
         }
-        mesh.recompute_normals(|_| true);
+        mesh.update_vertex_normals(|_| true);
         mesh
     }
 
-    pub fn center(&self, indices: [usize; 4]) -> Vec3 {
-        element_center(indices, |i| self.vertices[i].position.into())
+    pub fn center(&self, indices: impl AsRef<[usize]>) -> Vec3 {
+        element_center(indices.as_ref(), |i| self.vertices[i].position.into())
     }
 
     fn cube(size: f32) -> Self {
@@ -310,6 +331,7 @@ impl Mesh {
             [0, 4, 6, 2],
             [1, 3, 7, 5],
         ] {
+            Arc::make_mut(&mut mesh.faces).push(&[a, b, c, d]);
             Arc::make_mut(&mut mesh.indices).extend([a, b, c, a, c, d]);
         }
         // Opposite corners along one axis differ by exactly one bit.
@@ -343,6 +365,7 @@ impl Mesh {
                 v.part = index as u32;
             }
             result.vertices.append(&mut mesh.vertices);
+            Arc::make_mut(&mut result.faces).append(&mesh.faces, offset);
             Arc::make_mut(&mut result.indices).extend(mesh.indices.iter().map(|i| i + offset));
             Arc::make_mut(&mut result.edges).extend(mesh.edges.iter().map(|i| i + offset));
         }

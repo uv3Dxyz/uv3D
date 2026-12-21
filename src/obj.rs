@@ -6,23 +6,27 @@ use crate::{
     graph::{Element, Graph, Kind, NodeId, Scene},
     viewport::{MeshCache, ranges},
 };
-use glam::{Vec2, Vec3};
+use glam::Vec3;
 use serde::{Deserialize, Serialize};
 use std::{
     cmp::Ordering,
     collections::HashSet,
     io::Write,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
+
+// Triangles and quads stay inline. Only larger polygons need a heap allocation.
+pub type Polygon<T> = smallvec::SmallVec<[T; 4]>;
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "Faces")]
 pub struct ObjTopology {
     pub vertices: u32,
-    // A triangle repeats its final corner. This keeps the renderer's two
-    // triangles per face and a stable face index without adding a real edge.
-    pub faces: Vec<[u32; 4]>,
+    pub faces: Vec<Polygon<u32>>,
+    // Polygon boundaries are implicit. Only edges with no face need storage.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loose: Vec<[u32; 2]>,
     #[serde(skip)]
     pub edges: Vec<[u32; 2]>,
     #[serde(skip)]
@@ -36,10 +40,11 @@ impl Ord for ObjTopology {
         if std::ptr::eq(self, other) {
             return Ordering::Equal;
         }
-        // Edges and triangle counts are derived from the ordered faces.
+        // The other fields are derived from the ordered faces and loose edges.
         self.vertices
             .cmp(&other.vertices)
             .then_with(|| self.faces.cmp(&other.faces))
+            .then_with(|| self.loose.cmp(&other.loose))
     }
 }
 
@@ -52,16 +57,21 @@ impl PartialOrd for ObjTopology {
 #[derive(Deserialize)]
 struct Faces {
     vertices: u32,
-    faces: Vec<[u32; 4]>,
+    faces: Vec<Polygon<u32>>,
+    #[serde(default)]
+    loose: Vec<[u32; 2]>,
 }
 
 impl TryFrom<Faces> for ObjTopology {
     type Error = &'static str;
     fn try_from(data: Faces) -> Result<Self, Self::Error> {
-        let Faces { vertices, faces } = data;
-        if vertices < 3 || faces.is_empty() {
-            return Err("OBJ needs vertices and polygon faces.");
-        }
+        let Faces {
+            vertices,
+            mut faces,
+            loose: lines,
+        } = data;
+        // Generated meshes and saved selections can contain just loose
+        // edges, isolated vertices or the empty result of a deletion.
         // Project attribute keys can contain topology without positions.
         // Check the count before allocating a mesh from an external file.
         let max_buffer = wgpu::Limits::default().max_buffer_size;
@@ -73,22 +83,48 @@ impl TryFrom<Faces> for ObjTopology {
         let mut edges = Vec::with_capacity(faces.len() * 2);
         let mut seen =
             HashSet::with_capacity_and_hasher(faces.len() * 2, ahash::RandomState::new());
-        let mut triangles = 0;
-        for &[a, b, c, d] in &faces {
-            if [a, b, c, d].iter().any(|&v| v >= vertices)
-                || a == b
-                || b == c
-                || a == c
-                || a == d
-                || b == d
-            {
+        let mut triangles = 0usize;
+        let mut unique = ahash::HashSet::default();
+        for face in &mut faces {
+            // Older .uv and attribute files padded triangles to four corners.
+            if face.len() == 4 && face[2] == face[3] {
+                face.pop();
+            }
+            if face.len() < 3 || face.iter().any(|&v| v >= vertices) {
                 return Err("Invalid OBJ face indices.");
             }
-            triangles += if c == d { 1 } else { 2 };
-            for [u, v] in [[a, b], [b, c], [c, d], [d, a]] {
-                if u != v && seen.insert([u.min(v), u.max(v)]) {
+            unique.clear();
+            for (i, &u) in face.iter().enumerate() {
+                let repeated = if face.len() <= 4 {
+                    face[..i].contains(&u)
+                } else {
+                    !unique.insert(u)
+                };
+                if repeated {
+                    return Err("Repeated OBJ face vertex.");
+                }
+                let v = face[(i + 1) % face.len()];
+                if seen.insert([u.min(v), u.max(v)]) {
                     edges.push([u, v]);
                 }
+            }
+            triangles += face.len() - 2;
+        }
+        let corners = triangles + 2 * faces.len();
+        if triangles as u64 * 12 > max_buffer
+            || (vertices as u64 + corners as u64) * size_of::<crate::geometry::Vertex>() as u64
+                > max_buffer
+        {
+            return Err("Mesh exceeds the viewport buffer size.");
+        }
+        let mut loose = Vec::new();
+        for [a, b] in lines {
+            if a >= vertices || b >= vertices || a == b {
+                return Err("Invalid loose edge indices.");
+            }
+            if seen.insert([a.min(b), a.max(b)]) {
+                edges.push([a, b]);
+                loose.push([a, b]);
             }
         }
         if edges.len() as u64 * size_of::<[u32; 2]>() as u64 > max_buffer {
@@ -97,21 +133,24 @@ impl TryFrom<Faces> for ObjTopology {
         Ok(Self {
             vertices,
             faces,
+            loose,
             edges,
-            triangles,
+            triangles: triangles as u32,
         })
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ObjMesh {
     pub path: PathBuf,
     pub positions: Vec<[f32; 3]>,
     pub topology: Arc<ObjTopology>,
+    #[serde(skip)]
+    open_edges: OnceLock<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    uv: Vec<[f32; 2]>,
+    pub(crate) uv: Vec<[f32; 2]>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    uv_faces: Vec<[Option<u32>; 4]>,
+    pub(crate) uv_faces: Vec<Polygon<Option<u32>>>,
 }
 
 impl PartialEq for ObjMesh {
@@ -126,6 +165,56 @@ impl PartialEq for ObjMesh {
 }
 
 impl ObjMesh {
+    // Unmasked bridges need to skip closed parts. Keep the incidence
+    // check off the import, refinement and ordinary display paths.
+    pub fn has_open_edges(&self) -> bool {
+        *self.open_edges.get_or_init(|| {
+            let t = &self.topology;
+            let corners = t.triangles as usize + 2 * t.faces.len();
+            if !t.loose.is_empty() || corners < 2 * t.edges.len() {
+                return true;
+            }
+            // Non-manifold edges can offset open borders in the count.
+            let mut once = ahash::HashMap::default();
+            once.reserve(t.edges.len());
+            for f in &t.faces {
+                for (i, &a) in f.iter().enumerate() {
+                    let b = f[(i + 1) % f.len()];
+                    once.entry([a.min(b), a.max(b)])
+                        .and_modify(|v| *v = false)
+                        .or_insert(true);
+                }
+            }
+            once.values().any(|&v| v)
+        })
+    }
+
+    pub(crate) fn generated(
+        positions: Vec<[f32; 3]>,
+        faces: Vec<Polygon<u32>>,
+        loose: Vec<[u32; 2]>,
+        uv: Vec<[f32; 2]>,
+        uv_faces: Vec<Polygon<Option<u32>>>,
+    ) -> Result<Self, &'static str> {
+        let vertices = u32::try_from(positions.len()).map_err(|_| "Too many vertices.")?;
+        let topology = ObjTopology::try_from(Faces {
+            vertices,
+            faces,
+            loose,
+        })?
+        .into();
+        let data = Self {
+            path: PathBuf::new(),
+            open_edges: OnceLock::new(),
+            positions,
+            topology,
+            uv,
+            uv_faces,
+        };
+        data.validate()?;
+        Ok(data)
+    }
+
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.positions.len() != self.topology.vertices as usize
             || self
@@ -134,6 +223,13 @@ impl ObjMesh {
                 .any(|&p| !Vec3::from(p).length().is_finite())
             || self.uv.iter().flatten().any(|v| !v.is_finite())
             || (!self.uv_faces.is_empty() && self.uv_faces.len() != self.topology.faces.len())
+            || self
+                .uv_faces
+                .iter()
+                .zip(&self.topology.faces)
+                .any(|(uv, f)| {
+                    uv.len() != f.len() && !(f.len() == 3 && uv.len() == 4 && uv[2] == uv[3])
+                })
             || self
                 .uv_faces
                 .iter()
@@ -150,6 +246,7 @@ impl ObjMesh {
     pub fn topology_only(topology: Arc<ObjTopology>) -> Self {
         Self {
             path: PathBuf::new(),
+            open_edges: OnceLock::new(),
             positions: Vec::new(),
             topology,
             uv: vec![],
@@ -190,76 +287,6 @@ fn number(text: Option<&str>) -> Result<f32, &'static str> {
         .ok_or("Expected a finite coordinate.")
 }
 
-// Clip ears in the dominant plane. Unlike a triangle fan this also works
-// for concave n-gons. Triangles and quads keep their original face IDs.
-fn polygon(
-    corners: &[Corner],
-    positions: &[[f32; 3]],
-    mut emit: impl FnMut([Corner; 4]),
-) -> Result<(), &'static str> {
-    match corners {
-        [a, b, c] => {
-            emit([*a, *b, *c, *c]);
-            return Ok(());
-        }
-        [a, b, c, d] => {
-            emit([*a, *b, *c, *d]);
-            return Ok(());
-        }
-        [] | [_] | [_, _] => return Err("A face needs at least three corners."),
-        _ => {}
-    }
-    let points: Vec<Vec3> = corners
-        .iter()
-        .map(|c| positions[c.vertex as usize].into())
-        .collect();
-    let normal = points
-        .iter()
-        .zip(points.iter().cycle().skip(1))
-        .map(|(a, b)| a.cross(*b))
-        .sum::<Vec3>();
-    let axis = normal.abs().max_position();
-    let projected: Vec<Vec2> = points
-        .iter()
-        .map(|p| Vec2::new(p[(axis + 1) % 3], p[(axis + 2) % 3]))
-        .collect();
-    let side = |a: usize, b: usize, c: usize| {
-        (projected[b] - projected[a]).perp_dot(projected[c] - projected[a]) * normal[axis].signum()
-    };
-    let mut remaining: Vec<_> = (0..points.len()).collect();
-    while remaining.len() > 3 {
-        let n = remaining.len();
-        let mut ear = None;
-        for i in 0..n {
-            let (a, b, c) = (
-                remaining[(i + n - 1) % n],
-                remaining[i],
-                remaining[(i + 1) % n],
-            );
-            if side(a, b, c) > 0.
-                && !remaining.iter().any(|&k| {
-                    k != a
-                        && k != b
-                        && k != c
-                        && side(a, b, k) >= 0.
-                        && side(b, c, k) >= 0.
-                        && side(c, a, k) >= 0.
-                })
-            {
-                emit([corners[a], corners[b], corners[c], corners[c]]);
-                ear = Some(i);
-                break;
-            }
-        }
-        remaining.remove(ear.ok_or("Cannot triangulate this OBJ polygon.")?);
-    }
-    let a = corners[remaining[0]];
-    let b = corners[remaining[1]];
-    let c = corners[remaining[2]];
-    emit([a, b, c, c]);
-    Ok(())
-}
-
 fn read_obj(path: &Path) -> Result<ObjMesh, String> {
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     // OBJ keywords and numbers are ASCII. Some exporters use a local
@@ -268,8 +295,9 @@ fn read_obj(path: &Path) -> Result<ObjMesh, String> {
     let mut positions = Vec::new();
     let mut uv = Vec::new();
     let mut normals = 0;
-    let mut faces = Vec::new();
+    let mut faces = Vec::<Polygon<u32>>::new();
     let mut uv_faces = Vec::new();
+    let mut loose = Vec::new();
     let mut logical = String::new();
     let mut corners = Vec::with_capacity(4);
     for (line_no, line) in text.lines().enumerate() {
@@ -312,6 +340,20 @@ fn read_obj(path: &Path) -> Result<ObjMesh, String> {
                     }
                     normals += 1;
                 }
+                Some("l") => {
+                    let mut line =
+                        fields.map(|s| index(s.split('/').next().unwrap(), positions.len()));
+                    let mut prev = line.next().ok_or("A line needs two vertices.")??;
+                    let mut line = line.peekable();
+                    if line.peek().is_none() {
+                        return Err("A line needs two vertices.");
+                    }
+                    for v in line {
+                        let next = v?;
+                        loose.push([prev, next]);
+                        prev = next;
+                    }
+                }
                 Some("f") => {
                     corners.clear();
                     for entry in fields {
@@ -337,13 +379,16 @@ fn read_obj(path: &Path) -> Result<ObjMesh, String> {
                         }
                         corners.push(Corner { vertex, uv: tex });
                     }
-                    polygon(&corners, &positions, |face| {
-                        if !uv_faces.is_empty() || face.iter().any(|c| c.uv.is_some()) {
-                            uv_faces.resize(faces.len(), [None; 4]);
-                            uv_faces.push(face.map(|c| c.uv));
+                    if corners.len() < 3 {
+                        return Err("A face needs at least three corners.");
+                    }
+                    if !uv_faces.is_empty() || corners.iter().any(|c| c.uv.is_some()) {
+                        for face in &faces[uv_faces.len()..] {
+                            uv_faces.push(smallvec::smallvec![None; face.len()]);
                         }
-                        faces.push(face.map(|c| c.vertex));
-                    })?;
+                        uv_faces.push(corners.iter().map(|c| c.uv).collect());
+                    }
+                    faces.push(corners.iter().map(|c| c.vertex).collect());
                 }
                 _ => {}
             }
@@ -355,10 +400,19 @@ fn read_obj(path: &Path) -> Result<ObjMesh, String> {
     if !logical.is_empty() {
         return Err("Incomplete OBJ line continuation.".into());
     }
+    if positions.is_empty() {
+        return Err("OBJ needs vertex positions.".into());
+    }
     let vertices = u32::try_from(positions.len()).map_err(|_| "Too many vertices.")?;
-    let topology = ObjTopology::try_from(Faces { vertices, faces })?.into();
+    let topology = ObjTopology::try_from(Faces {
+        vertices,
+        faces,
+        loose,
+    })?
+    .into();
     let mesh = ObjMesh {
         path: path.to_owned(),
+        open_edges: OnceLock::new(),
         positions,
         topology,
         uv,
@@ -420,10 +474,13 @@ fn write_obj(scene: &Scene, path: &Path) -> Result<(), String> {
             for face in 0..r.len(Element::Face) {
                 let corners = match &mesh {
                     Some(mesh) => r.vertices(mesh, Element::Face, face),
-                    None => obj.unwrap().topology.faces[face].map(|v| r.first + v as usize),
+                    None => obj.unwrap().topology.faces[face]
+                        .iter()
+                        .map(|&v| r.first + v as usize)
+                        .collect(),
                 };
                 let tex = obj.and_then(|m| m.uv_faces.get(face));
-                let count = if corners[2] == corners[3] { 3 } else { 4 };
+                let count = corners.len();
                 out.write_all(b"f")?;
                 for j in 0..count {
                     let k = if reverse { (count - j) % count } else { j };
@@ -439,6 +496,14 @@ fn write_obj(scene: &Scene, path: &Path) -> Result<(), String> {
                 out.write_all(b"\n")?;
             }
             if let Some(data) = obj {
+                for [a, b] in &data.topology.loose {
+                    writeln!(
+                        out,
+                        "l {} {}",
+                        r.first + *a as usize + 1,
+                        r.first + *b as usize + 1
+                    )?;
+                }
                 uv_start += data.uv.len();
             }
         }

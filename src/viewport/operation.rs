@@ -197,7 +197,7 @@ impl Constraint {
 }
 
 #[derive(Default)]
-struct Numbers {
+pub(super) struct Numbers {
     fields: [String; 3],
     index: usize,
 }
@@ -208,6 +208,57 @@ impl Numbers {
         if field.len() + text.len() <= 128 {
             field.push_str(text);
         }
+    }
+
+    fn edit_key(&mut self, key: Key, text_input: bool) {
+        match key {
+            Key::Backspace => {
+                self.fields[self.index].pop();
+            }
+            Key::Delete => *self = Self::default(),
+            _ if !text_input => {
+                let key = key.symbol_or_name();
+                if key.chars().count() == 1 && "0123456789.,-−+*/%^()".contains(key) {
+                    self.push(key);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn distance_input(&mut self, events: &[Event], shortcut: &str) {
+        let text_input = events.iter().any(|e| matches!(e, Event::Text(_)));
+        for event in events {
+            match event {
+                // Ignore native shortcut text and repeats, but keep the
+                // same letter inside an expression such as 1e-3 or pi/4.
+                Event::Text(text) if self.entered() || !text.eq_ignore_ascii_case(shortcut) => {
+                    self.push(text)
+                }
+                Event::Paste(text) => self.push(text.trim()),
+                Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if !modifiers.command && !modifiers.ctrl && !modifiers.alt => {
+                    self.edit_key(*key, text_input)
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub(super) fn distance(&self, mouse: f32) -> Option<f32> {
+        if self.entered() {
+            self.value(0, Tool::Move)
+        } else {
+            Some(mouse.clamp(-10000., 10000.))
+        }
+    }
+
+    pub(super) fn text(&self) -> &str {
+        &self.fields[0]
     }
 
     fn entered(&self) -> bool {
@@ -367,25 +418,11 @@ impl Operation {
                         }
                         self.numbers.index = 0;
                         self.numbers.fields[1..].fill(String::new());
+                    } else if *key == Key::Tab && !modifiers.shift {
+                        let n = self.constraint.fields(self.tool);
+                        self.numbers.index = (self.numbers.index + 1) % n;
                     } else {
-                        match key {
-                            Key::Backspace => {
-                                self.numbers.fields[self.numbers.index].pop();
-                            }
-                            Key::Delete => self.numbers = Numbers::default(),
-                            Key::Tab if !modifiers.shift => {
-                                let n = self.constraint.fields(self.tool);
-                                self.numbers.index = (self.numbers.index + 1) % n;
-                            }
-                            _ if !text_input => {
-                                let key = key.symbol_or_name();
-                                if key.chars().count() == 1 && "0123456789.,-−+*/%^()".contains(key)
-                                {
-                                    self.numbers.push(key);
-                                }
-                            }
-                            _ => {}
-                        }
+                        self.numbers.edit_key(*key, text_input);
                     }
                 }
                 _ => {}

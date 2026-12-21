@@ -203,6 +203,7 @@ pub fn header(ui: &Ui, rect: Rect, icon: Icon, title: &str) -> Rect {
 #[derive(Clone, Copy)]
 pub enum Icon {
     Tweak,
+    Brush,
     SelectBox,
     SelectCircle,
     SelectLasso,
@@ -219,6 +220,24 @@ pub enum Icon {
     Scale,
     Material,
     Join,
+    Subdivision,
+    LoopCut,
+    Extrude,
+    Inset,
+    Bevel,
+    Delete,
+    Dissolve,
+    Fill,
+    GridFill,
+    Triangulate,
+    TrisToQuads,
+    PokeFaces,
+    Solidify,
+    Subset,
+    ApplySubset,
+    SurfaceDeform,
+    Bridge,
+    Merge,
     Eye,
     Hidden,
     Magnet,
@@ -259,6 +278,19 @@ impl Icon {
             );
         };
         match self {
+            Self::Brush => {
+                path(&[(-5., 1.), (6., -9.), (9., -6.), (-1., 5.), (-5., 1.)]);
+                path(&[
+                    (-5., 1.),
+                    (-7., 2.),
+                    (-8., 6.),
+                    (-10., 8.),
+                    (-5., 8.),
+                    (-2., 7.),
+                    (-1., 5.),
+                ]);
+                path(&[(-2., -1.), (1., 2.)]);
+            }
             Self::Tweak => {
                 path(&[
                     (-6., -9.),
@@ -413,6 +445,181 @@ impl Icon {
                     color,
                     Stroke::NONE,
                 ));
+            }
+            Self::Subdivision => {
+                rect(0., 0., 16., 16., 5);
+                path(&[(-8., 0.), (8., 0.)]);
+                path(&[(0., -8.), (0., 8.)]);
+                p.circle_filled(at, 2. * scale, color);
+            }
+            Self::Extrude => {
+                path(&[
+                    (-8., -5.),
+                    (0., -9.),
+                    (8., -5.),
+                    (0., -1.),
+                    (-8., -5.),
+                    (-8., 5.),
+                    (0., 9.),
+                    (8., 5.),
+                    (8., -5.),
+                ]);
+                path(&[(0., -1.), (0., 9.)]);
+                path(&[(-8., 1.), (0., 5.), (8., 1.)]);
+            }
+            Self::Inset => {
+                rect(0., 0., 16., 16., 1);
+                rect(0., 0., 8., 8., 1);
+                for x in [-1., 1.] {
+                    for y in [-1., 1.] {
+                        path(&[(4. * x, 4. * y), (8. * x, 8. * y)]);
+                    }
+                }
+            }
+            Self::Bevel => {
+                path(&[
+                    (-8., 8.),
+                    (-8., -8.),
+                    (2., -8.),
+                    (8., -2.),
+                    (8., 8.),
+                    (-8., 8.),
+                ]);
+                path(&[(-3., -8.), (8., 3.)]);
+            }
+            Self::Delete => {
+                path(&[(-6., -4.), (-5., 8.), (5., 8.), (6., -4.)]);
+                path(&[(-8., -6.), (8., -6.)]);
+                path(&[(-3., -6.), (-2., -9.), (2., -9.), (3., -6.)]);
+                for x in [-2., 2.] {
+                    path(&[(x, -2.), (x, 5.)]);
+                }
+            }
+            Self::Dissolve => {
+                rect(0., 0., 17., 14., 1);
+                for y in [-5., 0., 5.] {
+                    path(&[(0., y - 1.), (0., y + 1.)]);
+                }
+            }
+            Self::Bridge => {
+                for y in [-6., 6.] {
+                    path(&[(-8., y), (0., y + 2.), (8., y)]);
+                    for (x, dy) in [(-8., 0.), (0., 2.), (8., 0.)] {
+                        p.circle_filled(pos(x, y + dy), 1.65 * scale, color);
+                    }
+                }
+                for (x, dy) in [(-8., 0.), (0., 2.), (8., 0.)] {
+                    path(&[(x, -6. + dy), (x, 6. + dy)]);
+                }
+            }
+            Self::SurfaceDeform => {
+                for y in [-5., 0., 5.] {
+                    path(&[(-9., y + 2.), (-3., y + 2.), (3., y - 2.), (9., y - 2.)]);
+                }
+                for (x, y) in [(-9., 2.), (-3., 2.), (3., -2.), (9., -2.)] {
+                    path(&[(x, y - 5.), (x, y + 5.)]);
+                }
+            }
+            Self::Subset | Self::ApplySubset => {
+                path(&[
+                    (-8., -8.),
+                    (0., -8.),
+                    (0., 0.),
+                    (8., 0.),
+                    (8., 8.),
+                    (-8., 8.),
+                    (-8., -8.),
+                ]);
+                path(&[(-8., 0.), (0., 0.), (0., 8.)]);
+                let offset = if matches!(self, Self::Subset) { 2. } else { 0. };
+                p.rect_filled(
+                    Rect::from_center_size(pos(4. + offset, -4. - offset), vec2(7., 7.) * scale),
+                    1,
+                    color,
+                );
+            }
+            Self::Solidify => {
+                path(&[
+                    (-9., -3.),
+                    (0., -8.),
+                    (9., -3.),
+                    (0., 2.),
+                    (-9., -3.),
+                    (-9., 3.),
+                    (0., 8.),
+                    (9., 3.),
+                    (9., -3.),
+                ]);
+                path(&[(0., 2.), (0., 8.)]);
+                p.add(Shape::convex_polygon(
+                    vec![pos(-9., -3.), pos(0., 2.), pos(0., 8.), pos(-9., 3.)],
+                    color.gamma_multiply(0.45),
+                    Stroke::NONE,
+                ));
+            }
+            Self::PokeFaces => {
+                rect(0., 0., 16., 16., 1);
+                for x in [-8., 8.] {
+                    path(&[(x, -8.), (0., -2.), (x, 8.)]);
+                }
+                p.circle_filled(pos(0., -2.), 2.5 * scale, color);
+            }
+            Self::Triangulate | Self::TrisToQuads => {
+                rect(0., 0., 16., 16., 1);
+                if matches!(self, Self::Triangulate) {
+                    path(&[(-8., 8.), (8., -8.)]);
+                    p.add(Shape::convex_polygon(
+                        vec![pos(-8., -8.), pos(8., -8.), pos(-8., 8.)],
+                        color.gamma_multiply(0.35),
+                        Stroke::NONE,
+                    ));
+                } else {
+                    for x in [-8., 8.] {
+                        for y in [-8., 8.] {
+                            p.circle_filled(pos(x, y), 2. * scale, color);
+                        }
+                    }
+                    path(&[(-4., 4.), (-3., 3.)]);
+                    path(&[(3., -3.), (4., -4.)]);
+                }
+            }
+            Self::GridFill => {
+                rect(0., 0., 16., 16., 2);
+                for d in [-2.7, 2.7] {
+                    path(&[(d, -8.), (d, 8.)]);
+                    path(&[(-8., d), (8., d)]);
+                }
+                p.rect_filled(
+                    Rect::from_center_size(at, Vec2::splat(5.4 * scale)),
+                    0,
+                    color,
+                );
+            }
+            Self::Fill => {
+                let points = [(-8., 6.), (-5., -6.), (7., -7.), (6., 6.)];
+                p.add(Shape::convex_polygon(
+                    points.iter().map(|&(x, y)| pos(x, y)).collect(),
+                    color.gamma_multiply(0.35),
+                    Stroke::new(1.5 * scale, color),
+                ));
+                for (x, y) in points {
+                    p.circle_filled(pos(x, y), 2. * scale, color);
+                }
+            }
+            Self::Merge => {
+                for s in [-1., 1.] {
+                    circle(s * 7., -7., 2.);
+                    circle(s * 7., 7., 2.);
+                    path(&[(s * 6., -5.), (0., 0.), (s * 6., 5.)]);
+                }
+                p.circle_filled(at, 2.7 * scale, color);
+            }
+            Self::LoopCut => {
+                path(&[(-8., -6.), (8., -6.), (8., 6.), (-8., 6.), (-8., -6.)]);
+                path(&[(0., -9.), (0., 9.)]);
+                for y in [-6., 6.] {
+                    p.circle_filled(pos(0., y), 2. * scale, color);
+                }
             }
             Self::Join => {
                 for s in [-1., 1.] {

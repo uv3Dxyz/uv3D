@@ -177,16 +177,13 @@ impl Picker {
         let rows = (rect.height() / TILE) as usize + 1;
         let mut tiles = vec![vec![]; columns * rows];
         for (i, tri) in mesh.indices.as_chunks::<3>().0.iter().enumerate() {
-            if tri[1] == tri[2] || mesh.hidden.get(Element::Face, i / 2) {
+            let face = mesh.faces.triangle_faces[i] as usize;
+            if mesh.hidden.get(Element::Face, face) {
                 continue;
             }
             // Exclude the whole face
             // when any of its vertices participates in the transform.
-            if !moving.is_empty()
-                && mesh.indices.as_chunks::<6>().0[i / 2]
-                    .iter()
-                    .any(|&v| moving[v as usize])
-            {
+            if !moving.is_empty() && mesh.faces.get(face).iter().any(|&v| moving[v as usize]) {
                 continue;
             }
             let ps = tri.map(|v| points[v as usize]);
@@ -241,7 +238,7 @@ impl Picker {
                 let weights = Vec3::new((1. - u - v) * a.inv_w, u * b.inv_w, v * c.inv_w);
                 visit(Hit {
                     owner: self.owners[part as usize],
-                    face: i / 2,
+                    face: self.mesh.faces.triangle_faces[i] as usize,
                     z,
                     world: (a.world * weights.x + b.world * weights.y + c.world * weights.z)
                         / weights.element_sum(),
@@ -297,13 +294,13 @@ impl Picker {
             && (self.xray || self.front(p.screen).is_none_or(|h| p.z <= h.z + 0.000001))
     }
 
-    fn sample(&self, indices: [usize; 4], domain: Element, near: Option<Pos2>) -> Point {
+    fn sample(&self, indices: &[usize], domain: Element, near: Option<Pos2>) -> Point {
         let a = self.points[indices[0]];
         if domain == Element::Vertex {
             return a;
         }
-        if domain == Element::Face && (self.xray || indices[2] == indices[3]) {
-            // Use the same quad center as the rendered face dot, even on
+        if domain == Element::Face && (self.xray || indices.len() != 4) {
+            // Use the same polygon center as the rendered face dot, even on
             // non-planar quads and under perspective projection.
             let world = crate::geometry::element_center(indices, |i| self.points[i].world);
             let clip = self.view.vp * world.extend(1.);
@@ -321,6 +318,22 @@ impl Picker {
             ((pos - a.screen).dot(edge) / edge.length_sq().max(0.00001)).clamp(0., 1.)
         });
         a.along(b, t)
+    }
+
+    // A loop may be picked anywhere on the visible face. Use its nearest
+    // boundary edge, never the diagonal introduced by triangulation.
+    pub(super) fn loop_edge(&self, pos: Pos2) -> Option<[u32; 2]> {
+        let hit = self.front(pos)?;
+        let face = self.mesh.faces.get(hit.face);
+        let distance = |[i, j]: [u32; 2]| {
+            let start = self.points[i as usize].screen;
+            let line = self.points[j as usize].screen - start;
+            let t = ((pos - start).dot(line) / line.length_sq().max(1e-10)).clamp(0., 1.);
+            (start + line * t).distance_sq(pos)
+        };
+        (0..face.len())
+            .map(|i| [face[i], face[(i + 1) % face.len()]])
+            .min_by(|&x, &y| distance(x).total_cmp(&distance(y)))
     }
 
     pub fn element(
@@ -352,7 +365,7 @@ impl Picker {
                 if r.hidden(&self.mesh, domain, i) {
                     continue;
                 }
-                let p = self.sample(r.vertices(&self.mesh, domain, i), domain, Some(pos));
+                let p = self.sample(&r.vertices(&self.mesh, domain, i), domain, Some(pos));
                 let dist = p.screen.distance_sq(pos);
                 if (dist < best || (dist == best && p.z < depth)) && self.visible(p) {
                     best = dist;
@@ -390,12 +403,13 @@ impl Picker {
             (key, face, Element::Face)
         };
         let r = ranges(scene).find(|r| r.part.owner == id && r.part.key == key)?;
-        let [a, b, _, _] = r.vertices(&self.mesh, source, index as usize);
+        let verts = r.vertices(&self.mesh, source, index as usize);
+        let (a, b) = (verts[0], verts[1]);
         let seed = if domain == Element::Vertex {
             a - r.first
         } else {
             (0..r.len(Element::Edge)).find(|&edge| {
-                let [u, v, _, _] = r.vertices(&self.mesh, Element::Edge, edge);
+                let [u, v] = r.edge_vertices(&self.mesh, edge);
                 (u == a && v == b) || (u == b && v == a)
             })?
         };
@@ -455,7 +469,7 @@ impl Picker {
                 if r.hidden(&self.mesh, domain, i) {
                     continue;
                 }
-                let p = self.sample(r.vertices(&self.mesh, domain, i), domain, None);
+                let p = self.sample(&r.vertices(&self.mesh, domain, i), domain, None);
                 if region.contains(p.screen) && self.visible(p) {
                     if subtract {
                         selected.remove(&(i as u32));
@@ -528,15 +542,15 @@ impl Picker {
                     }
                 };
                 if domain == Element::Edge {
-                    let [a, b, _, _] = indices.map(|v| self.points[v].screen);
+                    let [a, b] = [indices[0], indices[1]].map(|v| self.points[v].screen);
                     if !area.intersects(Rect::from_two_pos(a, b)) {
                         continue;
                     }
                     for pos in samples() {
-                        test(self.sample(indices, domain, Some(pos)), pos);
+                        test(self.sample(&indices, domain, Some(pos)), pos);
                     }
                 } else {
-                    let p = self.sample(indices, domain, None);
+                    let p = self.sample(&indices, domain, None);
                     if !area.contains(p.screen) {
                         continue;
                     }

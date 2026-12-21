@@ -38,6 +38,8 @@ impl Mode {
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct Objects {
+    #[serde(skip)]
+    pub preview_output: Option<NodeId>,
     #[serde(default)]
     pub selection: SelectionTools,
     pub gizmo: Gizmo,
@@ -46,7 +48,7 @@ pub struct Objects {
     pub overlays: Overlays,
     // MeshCache holds a weak reference. Arc::make_mut invalidates the
     // display on edits without copying an otherwise unshared selection.
-    editing: BTreeMap<NodeId, Arc<Edit>>,
+    pub(super) editing: BTreeMap<NodeId, Arc<Edit>>,
     pub brushes: BTreeMap<NodeId, Brush>,
     #[serde(skip)]
     projection: Option<(Arc<Picker>, Vec<glam::Mat4>)>,
@@ -59,7 +61,19 @@ pub struct Objects {
     #[serde(skip)]
     marquee: Option<Gesture>,
     #[serde(skip)]
-    cache: MeshCache,
+    pub(super) cut: Option<super::cut::PickCut>,
+    #[serde(skip)]
+    pub(super) modeling: Option<Box<super::model_tool::Preview>>,
+    #[serde(skip)]
+    pub(super) pie: Option<super::mode_pie::ModePie>,
+    #[serde(skip)]
+    pub(super) edit_menu: Option<super::edit_menu::EditMenu>,
+    #[serde(skip)]
+    pub(super) edit_warning: Option<(&'static str, f64)>,
+    #[serde(skip)]
+    tool_scroll: bool,
+    #[serde(skip)]
+    pub(super) cache: MeshCache,
 }
 
 // Compare persistent settings without cloning render buffers, picks, or
@@ -106,7 +120,41 @@ impl SavedTools {
 }
 
 impl Objects {
+    pub fn begin_cut(&mut self, id: NodeId, replace: bool) {
+        self.cut = Some(super::cut::PickCut::new(id, replace));
+    }
+
+    pub fn picking_cut(&self) -> bool {
+        self.cut.is_some()
+    }
+
+    // egui spreads a single wheel notch over multiple frames. Consume its
+    // tail even after confirming a tool so the camera stays where it was.
+    pub fn consume_tool_scroll(&mut self, ctx: &Context) {
+        let active = self.modeling.is_some() || self.cut.is_some() || self.menu_open();
+        if !active && !self.tool_scroll {
+            return;
+        }
+        ctx.input_mut(|i| {
+            if i.events
+                .iter()
+                .any(|e| matches!(e, Event::MouseWheel { .. }))
+            {
+                self.tool_scroll = active;
+            } else if !i.is_scrolling() && i.smooth_scroll_delta() == Vec2::ZERO {
+                self.tool_scroll = false;
+            }
+            if active || self.tool_scroll {
+                i.smooth_scroll_delta = Vec2::ZERO;
+            }
+        });
+    }
+
     pub fn end_interaction(&mut self) {
+        self.cut = None;
+        self.modeling = None;
+        self.pie = None;
+        self.edit_menu = None;
         self.stroke = None;
         self.operation = None;
         self.adjustment = None;
@@ -175,13 +223,32 @@ impl Objects {
     pub fn selecting_objects(&self) -> bool {
         self.marquee.as_ref().is_some_and(Gesture::objects)
     }
+    pub fn menu_open(&self) -> bool {
+        self.pie.is_some() || self.edit_menu.is_some()
+    }
+
     pub fn busy(&self) -> bool {
-        self.operation.is_some()
+        self.cut.is_some()
+            || self.modeling.is_some()
+            || self.menu_open()
+            || self.operation.is_some()
             || self.stroke.is_some()
             || self.adjustment.is_some()
             || self.selecting()
     }
     pub fn hint(&self) -> Option<String> {
+        if let Some(preview) = &self.modeling {
+            return Some(preview.hint());
+        }
+        if self.pie.is_some() {
+            return Some("Choose a mode    •    Click or release Tab over a mode    •    Right click or Esc  Cancel".to_owned());
+        }
+        if self.edit_menu.is_some() {
+            return Some("Choose an operation    •    Click or press Enter    •    Right click or Esc  Cancel".to_owned());
+        }
+        if self.picking_cut() {
+            return Some("Hover an edge to preview   •   Wheel  Cuts   •   Left click  Confirm   •   Right click or Esc  Cancel".to_owned());
+        }
         if self.adjustment.is_some() {
             return Some("Move mouse  Adjust     •     Left click or Enter  Confirm     •     Right click or Esc  Cancel".to_owned());
         }
@@ -199,12 +266,6 @@ impl Objects {
     }
     pub fn domain(&self, id: NodeId) -> Element {
         self.editing.get(&id).map_or(Element::Vertex, |s| s.domain)
-    }
-
-    pub fn inherit_edit(&mut self, parent: NodeId, output: NodeId) {
-        if let Some(edit) = self.editing.get(&parent).cloned() {
-            self.editing.insert(output, edit);
-        }
     }
 
     pub fn toggle(&mut self, id: NodeId) {
@@ -226,6 +287,23 @@ impl Objects {
         if mode == Mode::Object {
             self.editing.remove(&id);
         } else {
+            // New transforms start in Object Mode. Restore the mask as the
+            // selection when the user explicitly enters pivot editing.
+            if !self.editing(id)
+                && let Some(node) = graph.get(id)
+                && matches!(node.kind, Kind::Transform(_))
+                && let Ok(Some(mask)) = graph.transform_mask(node)
+            {
+                self.show_selection(id, &mask);
+                // Keep a matching source selection's hidden elements and
+                // active element when explicitly switching back to Edit.
+                if let Some(source) = node.inputs[0].and_then(|i| self.editing.get(&i))
+                    && source.domain == mask.domain
+                    && source.selected == self.editing[&id].selected
+                {
+                    self.editing.insert(id, source.clone());
+                }
+            }
             let edit = Arc::make_mut(self.editing.entry(id).or_default());
             if let Some(attribute) = graph.attribute(id) {
                 edit.domain = attribute.domain;
@@ -258,6 +336,84 @@ impl Objects {
         self.cache.hidden_vertices
     }
 
+    pub fn select_model_result(&mut self, graph: &Graph, id: NodeId) {
+        let scene = graph.evaluate_node(id);
+        self.editing
+            .insert(id, Self::model_result(graph, id, &scene));
+    }
+
+    pub(super) fn model_result(graph: &Graph, id: NodeId, scene: &Scene) -> Arc<Edit> {
+        let mut state = Edit {
+            domain: Element::Face,
+            ..Default::default()
+        };
+        for (index, part) in scene
+            .parts
+            .iter()
+            .filter(|part| part.owner == id)
+            .enumerate()
+        {
+            if let Some((domain, selected)) = graph.models.selection(id, index, &part.shape)
+                && (state.selected.is_empty() || domain == state.domain)
+            {
+                state.domain = domain;
+                if selected.is_empty() {
+                    continue;
+                }
+                state
+                    .selected
+                    .insert(part.key.clone(), selected.iter().copied().collect());
+            }
+        }
+        Arc::new(state)
+    }
+
+    pub fn active_edge(&self, scene: &Scene, id: NodeId) -> Option<(u32, u32)> {
+        let state = self.editing.get(&id)?;
+        if state.domain != Element::Edge {
+            return None;
+        }
+        let (key, index) = state.active(scene, id)?;
+        let part = scene.parts.iter().position(|p| &p.key == key)?;
+        Some((part as u32 + 1, index + 1))
+    }
+
+    pub(super) fn select_new_loops(
+        &mut self,
+        scene: &Scene,
+        id: NodeId,
+        cut: crate::modeling::LoopCut,
+        old_vertices: usize,
+    ) {
+        let Some(part) = scene.parts.get(cut.part as usize - 1) else {
+            return;
+        };
+        let crate::geometry::Primitive::Obj(Some(mesh)) = &part.shape else {
+            return;
+        };
+        let old = old_vertices as u32;
+        // New vertices are appended in groups, one group per split edge.
+        // Only edges between groups belong to a new loop.
+        let edges = mesh
+            .topology
+            .edges
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &[a, b])| {
+                (a >= old && b >= old && (a - old) / cut.cuts != (b - old) / cut.cuts)
+                    .then_some(i as u32)
+            })
+            .collect::<std::collections::BTreeSet<_>>();
+        if edges.is_empty() {
+            return;
+        }
+        let edit = Arc::make_mut(self.editing.entry(id).or_default());
+        edit.clear();
+        edit.domain = Element::Edge;
+        edit.hidden.clear();
+        edit.selected.insert(part.key.clone(), edges);
+    }
+
     pub fn can_capture(&self, scene: &Scene, id: NodeId) -> bool {
         self.editing.get(&id).is_some_and(|edit| {
             scene
@@ -265,6 +421,23 @@ impl Objects {
                 .iter()
                 .any(|p| edit.selected.get(&p.key).is_some_and(|set| !set.is_empty()))
         })
+    }
+
+    pub(super) fn model_input(
+        &mut self,
+        graph: &Graph,
+        id: NodeId,
+    ) -> Option<(NodeId, Scene, Attribute)> {
+        let (source, input) = if graph.get(id)?.mesh() {
+            (id, graph.evaluate_node(id))
+        } else {
+            (graph.attribute_mesh(id)?, graph.attribute_preview(id))
+        };
+        if !self.can_capture(&input, id) {
+            return None;
+        }
+        let mask = self.capture(&input, id, false);
+        (mask.count() > 0).then_some((source, input, mask))
     }
 
     pub fn capture(&mut self, scene: &Scene, id: NodeId, individual: bool) -> Attribute {
@@ -391,9 +564,7 @@ impl Objects {
                     continue;
                 }
                 let output = graph.add_transform(id, transform, op.mask.clone());
-                if op.mask.is_some() {
-                    self.inherit_edit(id, output);
-                }
+                self.set_mode(graph, output, Mode::Object);
                 outputs.push(output);
             }
             *selected = outputs;

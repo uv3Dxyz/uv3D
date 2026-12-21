@@ -55,24 +55,202 @@ Click the active node's name at the top of **Node Properties** to rename it. **E
 2. Select the mesh you want to export, add **Save OBJ**, then click **Save OBJ…** and choose a destination. The node exports its green input, including transforms, masked edits and joined parts. It only writes when you click the button.
 3. Save your **.uv** project to embed the imported mesh. **Reload** reads the original OBJ again. If loading fails, the existing mesh stays in place. Undo restores changes in the graph and leaves exported files on disk intact.
 
-Import combines object and group records into one mesh, preserving vertex order, triangle and quad faces, and UV seams. Larger polygons are triangulated. Export writes one object per joined part in world coordinates. The viewport recalculates normals. OBJ material libraries, custom normals, standalone lines and point primitives are outside the current import and export support.
+Import combines object and group records into one mesh, preserving vertex order, triangles, quads, n-gons and UV seams. Each polygon remains a single editable face on import and export. The viewport triangulates faces for display and picking. Internal diagonals stay out of wireframes and edge selection. Export writes one object per joined part in world coordinates. The viewport recalculates normals. Meshes with only vertices or loose edges round-trip as OBJ vertex and line records. OBJ material libraries, custom normals and explicit point primitives are outside the current import and export support.
 
 ## Join a cube to the starter mesh
 
 1. Choose **Add → Cube**. Set its edge length with **Size**.
 2. With Cube selected, choose **Add → Transform** and set **Translation X** to **4 m**. Press **F** over the viewport to frame both meshes.
 3. Choose **Add → Join Mesh**. It connects the visible nodes and switches their individual previews off. Each input keeps its transform and material.
-4. To include another mesh, drag its bottom socket to the empty socket on top of Join Mesh. Another socket appears when all inputs are occupied. Turn off the new source’s eye to display it only through the join.
+4. Drag each additional mesh’s bottom output to the same wide green **group socket** on top of Join Mesh. Turn off the new source’s eye to display it only through the join.
+5. Hover over the group socket to see the connection count. Right-click it to disconnect one mesh by name. If only one mesh is connected, right-click removes that link immediately.
 
-Join Mesh combines geometry into one indexed mesh. Overlapping surfaces and separate vertices are preserved. A modifier after the join affects the entire result.
+Join Mesh combines geometry into one indexed mesh. Overlapping surfaces and separate vertices are preserved. Subdivision refines each part separately. Loop Cut follows a ring on one part.
+
+Connect each branch’s attributes or entire attribute group to the **wide orange input** on Join Mesh. Set **Attribute name** in Node Properties to share a name across branches. Leaving it blank uses the unique node name.
+
+Join Mesh combines attributes when both name and domain match. For example, two vertex attributes named `Weight` become one vertex field, while a face attribute named `Weight` stays separate. Missing values are zero. Mixing Boolean and float inputs gives a float result. If several definitions apply to one branch, the closest one along its mesh wire wins. For a tie, the first connected definition wins.
+
+## Carry attributes through topology changes
+
+1. Connect the mesh to the modifier’s green input. Create attributes on that same input mesh and give them descriptive names.
+2. Drag any number of vertex, edge or face attributes to the **wide orange input**. The round orange input still controls which elements the modifier edits. You can connect the same attribute to both. Adding **Subdivision** with an attribute selected connects the mesh and attribute for you.
+3. To chain modifiers, connect both the green mesh wire and the wide orange **Attributes** wire to the next modifier. Hover over the orange socket to see the names. Right-click the group input to remove a wire.
+4. Right-click the **wide orange output** on Join Mesh or a modifier. Choose an attribute by name and domain to add a round orange output to that node. Click that socket to preview weights and press **Esc** to exit. Drag it to a mask, filter or Save Attribute input. Dragging the wide output straight to a single input exposes and connects the first compatible attribute.
+5. To disconnect a wire, right-click an output and choose its destination, or click **×** beside the wire in **Node Properties → Connections**. Right-click a round attribute socket and choose **Remove output socket** to remove it and all its outgoing wires. Existing projects with Get Attribute nodes still open.
+
+The original attributes stay editable upstream. Subdivision follows the chosen smoothing method. Loop Cut follows the slide position. Duplicated corners keep their weights, split edges and faces inherit their parent values, and welded vertices and combined faces average their inputs. New edges and faces without a source start at zero. Boolean values use a 50% threshold. Unaffected parts pass through unchanged.
+
+## Subdivision and Loop Cut
+
+Select a mesh and use **Tab** in the Node Editor to add either modifier. You can stack them, edit their settings later, undo with **Ctrl+Z** and save the graph in a **.uv** project. Both modifiers preserve OBJ UV seams.
+
+**Subdivision** defaults to **Catmull-Clark** with one level of smoothing. Choose **Simple** to add geometry while keeping the original shape. Each level creates one quad per face corner, so a triangle becomes three quads and a six-sided face becomes six. Set **Levels** from 1 to 6, or use 0 to bypass the node. Press **W** in the viewport to see the edges.
+
+**Loop Cut** uses the active edge in Edit Mode when added from the menu. You can also create it directly in the viewport.
+
+1. Select the mesh and press **Ctrl+R** over the viewport. Hover near an edge of a quad to preview the cut in yellow.
+2. Scroll to choose the number of cuts and left-click to confirm. **Esc** or right-click cancels. In Edit Mode the new loop edges are selected for the next transform.
+3. Use **Pick Edge** in Node Properties to change the ring. **Edge** and **Mesh part** count from 1. **Cuts** ranges from 1 to 64. **Slide** moves all cuts together along the crossed edges, with 0 for even spacing and a range of −0.99 to 0.99.
+
+The cut follows opposite edges across quads. It stops at a boundary or an n-gon. The cut adds vertices to the n-gon’s outline or divides a neighboring triangle into a fan to keep the surface connected. If a ring crosses itself, twists or encounters a non-manifold edge, Node Properties shows a warning and the affected part keeps its input geometry. The same applies if a refinement would exceed the viewport buffer limit.
+
+**Edge masks** can drive Loop Cut through the orange input. Select an Edge Attribute and add Loop Cut to connect both inputs automatically. Each positive edge selects its ring. Multiple edges on the same ring count once, and crossing rings form a grid on quads. Disconnect the mask to use **Pick Edge** again.
+
+## Extrude, Inset and Bevel
+
+Select a mesh, press **Tab** over the viewport for Edit Mode and select elements. Press a shortcut and move the pointer to preview the result. For **E**, move right or up to extend and left or down to retract. For **I** and **Ctrl+B**, move farther from the starting point to increase thickness or width. Scroll during **Ctrl+B** to change the segment count.
+
+Type a number or expression such as `1/4` to override the mouse. **Backspace** edits the value and **Delete** returns to mouse control. Left-click or press **Enter** to confirm. Right-click or press **Esc** to cancel and keep the original selection.
+
+Confirming creates an Attribute node containing the selection and connects it to the modifier’s orange mask input. The green input carries the original mesh. **Ctrl+Z** undoes both nodes together.
+
+| Shortcut | Node | Controls |
+| --- | --- | --- |
+| **E** | Extrude | Set a signed **Distance** along **Normals** or a local X, Y or Z axis. Faces form caps with side walls. Edges form strips. Isolated vertices extend into loose edges, visible in Edit Mode or with **W**. |
+| **I** | Inset | Adjust **Thickness** to create a rim and **Depth** to move the inset faces along their normals. Select faces or all the vertices or edges around a face. |
+| **Ctrl+B** | Bevel | Set **Width** and use 1 to 32 **Segments** for the edge profile. An edge mask selects edges, a face mask selects their borders and a vertex mask trims corners. Open borders trim their end corners. |
+
+Try selecting the top of a cube in Face Mode, then press **I 0.36 Enter** and **E 0.72 Enter**. The new cap stays selected. Press **Ctrl+B**, type `0.2`, scroll up four notches and click to confirm a five-segment bevel.
+
+Adjust the settings in Node Properties. To change the original selection, edit its Attribute node. Positive mask values include an element and zero excludes it. The mask and modifier must use the same mesh topology.
+
+For Extrude and Inset, **Region** keeps neighboring faces together and **Individual** gives each face a separate rim. **Auto** uses a region when there is a border and separates faces on a fully selected closed surface. Each modifier also works from the node menu. With the orange socket empty it applies to the whole mesh. An empty or incompatible connected mask leaves the input unchanged.
+
+## Fill an edge or face
+
+Press **Tab** over the viewport for Edit Mode. Select elements and press **F** to create a **Fill** node.
+
+| Selection | Result |
+| --- | --- |
+| Two vertices | Connect them with a new edge. |
+| Three or more vertices | Create a triangle, quad or n-gon. Fill follows existing edges and orders loose vertices by position. |
+| Open edge chain or two separate edges | Add the missing sides and make a face. |
+| Closed edge loops | Cap each loop with one editable face. |
+
+The new geometry stays selected. The original selection is saved as a **Vertex Attribute** or **Edge Attribute** on the orange mask socket. Edit that attribute to change the fill. **Ctrl+Z** undoes both nodes together. If the boundary crosses itself, branches or already has a face, **F** leaves the selection and graph unchanged.
+
+Fill follows the winding of neighboring faces. Set **Face normals** to **Flipped** to reverse the new faces. A selection spanning joined parts uses their transformed positions and the first participating part’s material.
+
+You can also search for **Fill** with **Tab** in the Node Editor. Without a mask it caps open boundaries on each surface, or uses all vertices of a mesh without faces.
+
+## Grid Fill
+
+1. In Edit Mode, press **2** and select the rim of a hole with an even number of edges, at least four. A closed loop of loose edges works too. You can also select just two opposite sides if each pair of opposite sides has equal edge counts.
+2. Press **Ctrl+F** over the viewport and choose **Grid Fill** from the Face menu. **Enter** or **1** picks it directly. **Esc** and right-click cancel.
+3. Use **Span** to set the number of columns. **0** fits the grid to the boundary automatically. On a regular 12-edge loop, automatic sizing creates a 3 × 3 grid. A span of **2** creates a 2 × 4 grid.
+4. Change **Offset** to shift the starting corner around the rim, one vertex per step. Positive and negative values move in opposite directions and wrap around the loop.
+
+The new quads stay selected. An **Edge Attribute** stores the original edge selection and feeds the Grid Fill mask. **Ctrl+Z** removes both nodes together. Invalid selections leave the graph unchanged. For an odd number of edges, press **F** to fill the loop with one polygon.
+
+You can also find **Grid Fill** with **Tab** in the Node Editor. Without a mask it uses all open boundaries on each mesh part.
+
+## Triangulate Faces and Tris to Quads
+
+In Edit Mode press **3**, select faces, then open the **Ctrl+F** Face menu or use a shortcut directly.
+
+| Shortcut | Node | Effect |
+|---|---|---|
+| **Ctrl+T** | **Triangulate Faces** | Split selected quads and n-gons into editable triangles. |
+| **Alt+J** | **Tris to Quads** | Remove the shared diagonal between compatible pairs of selected triangles. |
+
+Both shortcuts store the original selection in a **Face Attribute** and select the resulting faces. In vertex or edge selection, only complete face boundaries count. **Ctrl+Z** undoes the modifier and mask together. Adding either node with **Tab** in the Node Editor applies it to the whole mesh unless you connect a face mask.
+
+For **Triangulate Faces**, **Beauty** favors well-shaped triangles. On quads you can also fix either diagonal or choose the shortest or longest one. Concave quads use the interior diagonal. On n-gons, **Clip** keeps the viewport triangulation.
+
+For **Tris to Quads**, **Face Angle** limits the bend between triangles and **Shape Angle** limits how far each corner can deviate from 90°. Both default to 40°. **Compare UVs** protects UV seams by default. Unpaired triangles stay intact.
+
+## Poke Faces
+
+In Edit Mode, press **3**, select faces and choose **Ctrl+F → Poke Faces** (or press **5** in the menu). Each selected polygon gets one center vertex and a triangle for each of its edges. The new triangles stay selected. The original selection feeds the node through a **Face Attribute** mask. **Ctrl+Z** removes both nodes together.
+
+| Parameter | Effect |
+|---|---|
+| **Offset** | Move the center along the face normal. Use positive values for peaks and negative values for dents. Zero keeps the center at its calculated position. |
+| **Relative Offset** | Scale the offset by the average distance from the center to the corners of each face. Larger faces get proportionally taller peaks. |
+| **Center Mode** | **Weighted Median** gives longer edges more influence. **Median** averages the corner positions. **Bounds** uses the midpoint of the face’s bounding box. |
+
+You can also search for **Poke Faces** with **Tab** in the Node Editor. Without a mask it processes every face. For concave polygons, check that the chosen center can connect to every corner without crossing the boundary.
+
+## Subset and Apply Subset
+
+1. In Edit Mode, press **3**, select faces and choose **Ctrl+F → Subset**. This creates a Face Attribute and extracts the selected polygons into a separate mesh. You can also add **Subset** from node search with a Face Attribute selected. The wide orange input carries additional attributes onto the extracted geometry.
+2. Move vertices on the subset or add a Transform. Keep the vertex order and polygon connectivity intact.
+3. With the edited branch selected, add **Apply Subset**. The three top sockets take the original mesh, edited subset and original face mask, from left to right. When the edited branch leads back to Subset, the node fills these inputs for you. You can also connect them manually, including after saving and reloading the subset as OBJ.
+4. Choose **Shared vertices** in Node Properties. **Subset** (default) moves the boundary with the edit. **Original** pins vertices that also belong to unselected faces or loose edges. Vertices belonging only to the subset always take its edited coordinates.
+
+The full mesh keeps its topology, vertex order, UVs and material. A missing or incompatible input leaves the full mesh unchanged. Check the Result section for details. On a closed mesh, selecting just one face can leave every vertex shared, so **Original** can hold the entire face in place.
+
+## Surface Deform
+
+Use a simple surface to drive a different mesh. In the Node Editor, select three meshes in order, press **Tab** and search for **Surface Deform**. The green inputs run from left to right.
+
+| Input | What to connect |
+| --- | --- |
+| Source | The surface in its rest shape. |
+| Target | The edited surface. Keep the Source vertex indices and polygon connectivity. A masked Transform on a branch of Source works well. |
+| Deform | The mesh to move. It can have different topology and more detail. |
+
+With one mesh selected, the node connects it to **Deform**. With two, it connects **Source** and **Target**. You can also wire the three inputs manually. Only the Deform mesh goes to the output, keeping its vertex order, UVs and materials.
+
+The node binds automatically in world space. Place Deform near Source where you want it to follow the surface. Editing Source or Deform rebuilds the binding. Editing Target reuses it. **Strength** blends from the original mesh at 0 to the full deformation at 1. Lower **Interpolation falloff** gives adjacent faces more influence on vertices away from the surface.
+
+If Source and Target are incompatible, the node leaves Deform unchanged and explains the issue under **Result**. Equal vertex counts alone do not guarantee matching topology.
+
+## Solidify
+
+In Edit Mode press **3**, select faces and choose **Ctrl+F → Solidify** (or press **6** in the menu). The original selection becomes a **Face Attribute** mask. The two surfaces and the rim faces stay selected. **Ctrl+Z** removes both nodes together. Use **Tab** in the Node Editor to add Solidify directly. Without a mask it processes every face.
+
+**Thickness** sets the distance between the surfaces in local mesh units. It defaults to **0.01 m**. Zero passes the original mesh through. Negative values reverse the direction.
+
+| Offset | Placement with positive thickness |
+|---|---|
+| **−1** (default) | Keep the outer surface in place and build inward. |
+| **0** | Split the thickness equally across the original surface. |
+| **+1** | Keep the inner surface in place and build outward. |
+
+Adjacent selected faces form a shared shell. Side walls close its borders, including holes. Vertices along the mask boundary split from unselected faces so the surrounding geometry stays in place. Closed surfaces get a second surface with reversed winding. Use consistent face normals and reduce Thickness if the shell intersects itself at tight folds.
+
+## Bridge Edge Loops
+
+1. In Edit Mode press **2** for edge selection. Select two separate boundary loops or two open edge chains. You can also use loose edges or select across parts of a **Join Mesh**.
+2. Press **Ctrl+E** over the viewport and choose **Bridge Edge Loops**. Press **Enter** or **1** to choose it directly. **Esc** and right-click cancel.
+3. In Node Properties, set **Number of Cuts** from 0 to 64. Zero connects the sides directly. Each cut adds one intermediate row of vertices.
+4. On closed loops, **Twist** shifts the destination by a signed number of vertices. Try **1** and **−1** to turn the bridge in opposite directions. Open chains keep their endpoints aligned.
+
+The new faces stay selected. An **Edge Attribute** stores the original edge selection and feeds the orange mask socket. Edit that attribute to change the boundaries. **Ctrl+Z** removes both nodes together. You can also use **Tab** to add the node after an Edge Attribute. Without a mask it uses all open borders and loose edges.
+
+Matching counts produce quads. Different counts add triangles where needed. For a stack of three or more loops, Bridge orders their centers along the widest axis. Intermediate loops need both sides free. The selection must form separate, unbranched paths of the same kind. Edges with two faces are already occupied. Bridging joined parts uses their transformed positions and the first participating part’s material.
+
+## Delete, Dissolve and Merge
+
+Select elements in Edit Mode and press **X** or **M** over the viewport. Click an option, press its number, or use the arrow keys and **Enter**. **Esc**, right-click or a click outside the menu cancels. Each choice creates a modifier and an Attribute node with the original vertex, edge or face selection. **Ctrl+Z** removes both together.
+
+| Menu | Options | Result |
+| --- | --- | --- |
+| **X** | Vertices, Edges, Faces | Delete the chosen elements. Deleting vertices also removes their incident edges and faces. Deleting edges removes incident faces. Deleting faces removes the edges and vertices they leave unused. |
+| **X** | Only Edges & Faces, Only Faces | Keep the vertices, or keep both the vertices and edges. Switch to vertex or edge selection to work on the remaining geometry. |
+| **X** | Dissolve Vertices, Dissolve Edges, Dissolve Faces | Remove internal edges and rebuild each connected region as one face. Use **Edge Loops** to remove a selected loop and its intermediate vertices, including on curved sides. |
+| **X** | Limited Dissolve | Join neighboring faces within the **Max angle** in Node Properties. The default is 5°. |
+| **M** | At Center, At Cursor | Merge to the average vertex position or the captured 3D cursor position. **Use 3D Cursor** updates that stored position. |
+| **M** | At First, At Last | In vertex selection, use the first or last clicked vertex. Selections without click history use the lowest or highest selected vertex index. |
+| **M** | Collapse, By Distance | Collapse each connected group of selected edges to its center, or weld nearby selected vertices using the **Distance** in Node Properties. |
+
+You can add all three nodes from the Node Editor with **Tab**. When added after an Attribute, **Mask Domain** chooses the matching vertex, edge or face operation. An unconnected mask applies to the whole input. A connected empty mask leaves the mesh unchanged.
+
+**Weld a seam across parts.** Select **Join Mesh**, enter Edit Mode and press **1** for vertices. Select the vertices on both sides of the seam, or press **A** to select all. Choose **M → By Distance**. Then press **3**, select the adjacent faces and choose **X → Dissolve Faces**. You can also select the shared edge and choose **X → Dissolve Edges**. The resulting n-gon selects, paints and extrudes as one face.
+
+Merge uses the transformed positions of all participating parts. Across parts, **Distance** uses world units and the combined mesh takes the first participating part’s material. Unselected parts keep their transforms and materials. Within one part, **Distance** uses local mesh units. **Collapse** operates on each connected group separately.
+
+Dissolve needs one continuous boundary per region. For a closed shell or a region with a hole, Node Properties reports the problem and keeps the affected part unchanged. Dissolve those regions in smaller sections.
 
 ## Edit a mesh
 
 1. In **Object Mode**, click a mesh in the viewport. The Node Editor selects the visible node that produced it. For example, clicking the starter mesh selects Material. Clicking either part of a joined mesh selects Join Mesh.
-2. Press **Tab** over the viewport to enter Edit Mode. Choose **1** for vertices, **2** for edges or **3** for faces. The viewport toolbar also offers all three modes.
+2. Press **Tab** over the viewport to enter Edit Mode. **Ctrl+Tab** opens a pie menu with the selected node’s available modes. Meshes offer Object and Edit, and connected Attribute nodes also offer Paint. Click a mode, or hold **Ctrl+Tab**, move toward a mode and release **Tab**. Right-click or press **Esc** to dismiss the menu. In Edit Mode, choose **1** for vertices, **2** for edges or **3** for faces.
 3. Click an element, **Shift+click** to toggle individual elements, or drag a box from empty space. **Shift+drag** adds to the selection. The box selects visible vertices, edge midpoints or face centers. **A** selects all elements in the current mode except those hidden with **H** or **Shift+H**.
-4. On a source, Join Mesh or Material, press **G** to move the selection, **R** to rotate or **S** to scale. Move the pointer to preview the result. Left-click or press **Enter** to confirm. Right-click or press **Esc** to cancel. The resulting Transform node becomes active. Its Edit Mode shortcuts control the pivot. You can still drag selected elements directly to make another masked edit.
-5. Press **Tab** to return to Object Mode. Use the same transform shortcuts on selected visible objects. **Ctrl+drag** is a shortcut for moving an object.
+4. On a mesh node other than Transform, press **G** to move the selection, **R** to rotate or **S** to scale. Move the pointer to preview the result. Left-click or press **Enter** to confirm. Right-click or press **Esc** to cancel. The new Transform node becomes active in **Object Mode**. Press **Tab** to edit its pivot or drag selected elements directly to make another masked edit.
+5. In Object Mode, use the same transform shortcuts on selected visible objects. **Ctrl+drag** is a shortcut for moving an object.
 
 ### Viewport selection tools
 
@@ -239,7 +417,7 @@ Select a filter to preview its output without changing the source. These filters
 
 Select an attribute or a loaded mask and add **Smooth Attribute**. Its orange output keeps the same domain and supplies Float weights, including when its input is Boolean. Select the filter to preview the weights. Edit the source node to change the original mask. Connect the filter to a **Transform**, another **Smooth Attribute** or the matching Save node.
 
-Each iteration averages an element with its immediate neighbors, then mixes the old value toward that mean by **Strength**. The defaults are one iteration and 0.5 strength. At strength 1, an isolated vertex of weight 1 on a cube gives itself and its three neighbors a weight of 0.25 after one iteration. More iterations spread the weights farther along connected geometry.
+Each iteration averages an element with its immediate neighbors, then mixes the old value toward that mean by **Strength**. Set **Iterations** from 1 to 1,000. The defaults are one iteration and 0.5 strength. At strength 1, an isolated vertex of weight 1 on a cube gives itself and its three neighbors a weight of 0.25 after one iteration. More iterations spread the weights farther along connected geometry.
 
 ### Save and load attributes
 
@@ -297,9 +475,10 @@ Each mesh node remembers its mode when you switch nodes. Editing a hidden node t
 | Placement | After **Shift+D** or choosing a result from the right-click or **Tab** menu, move the pointer over the canvas and left-click to place. Right-click or **Esc** restores the previous graph and selection. The **Add** button retains automatic placement. New modifiers connect after the active node. |
 | Visibility | Click a node’s eye to show or hide its preview. **Ctrl+click** the eye to show only that node. Hidden nodes still feed downstream nodes. |
 | Grid snapping | The magnet toggles snapping. Use the arrow beside it to change **Grid width** and **Grid height** independently. New and dragged nodes snap by their centers. The default spacing is 20 × 20 graph units. |
-| Connections | Drag from a node’s bottom output socket to the next node’s top input socket. Right-click an input to disconnect it. |
+| Connections | Drag between a bottom output and a top input. Wide group inputs accept multiple outputs. Right-click an input or output to disconnect a wire, or click **×** in **Node Properties → Connections**. |
+| Cut connections | Hold **Ctrl** and drag the **right mouse button** across wires. Crossed wires turn red. Release to cut them together, press **Esc** to cancel, or use **Ctrl+Z** to restore the entire cut. |
 | Node Properties | Drag values, click the arrows to step, or type a value and press Enter. Click a node under **Connections** to inspect it. |
-| Shortcuts | **F** frames the mesh or graph under the pointer. Use the viewport's frame button in Paint Mode. **Ctrl+Z** undoes a graph edit and **Ctrl+Y** redoes it. **F1** toggles the controls guide. |
+| Shortcuts | **F** frames the graph or the viewport in Object Mode. In Edit Mode it fills the selection. In Paint Mode it adjusts brush radius. The viewport’s frame button works in every mode. **Ctrl+Z** undoes a graph edit and **Ctrl+Y** redoes it. **F1** toggles the controls guide. |
 
 ## Development
 
@@ -307,6 +486,7 @@ Each mesh node remembers its mode when you switch nodes. Editing a hidden node t
 - `src/project.rs` handles project files and keyboard shortcuts. `src/files.rs` replaces a saved file only after the new data has been written successfully.
 - `src/attribute_file.rs` reads, validates and writes versioned JSON attribute files.
 - `src/geometry.rs` builds and joins indexed cubes and tubes. Tube winding ratios reduce to a single closed path. Extreme dimensions can cause self-intersections.
+- `src/modeling.rs` caches generated meshes. `src/modeling/` implements subdivision, loop cuts, extrusion, insets and bevels, and `src/viewport/cut.rs` previews rings on the input mesh.
 - `src/viewport/` handles object and element picking, mesh selection and interactive transforms. The renderer and picker share the evaluated mesh.
 - `src/renderer.rs` and `src/viewport.wgsl` draw the grid, mesh, selection outlines, wire overlay and vertex handles. Geometry buffers are reused when only the camera, transform or material changes.
 - `src/main.rs`, `src/ui.rs`, `src/viewport.rs`, `src/nodes.rs`, `src/nodes/menu.rs` and `src/properties.rs` handle the window, layout and interaction.

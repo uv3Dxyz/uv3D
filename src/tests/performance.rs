@@ -109,4 +109,27 @@ fn benchmark_grid() {
     );
     h.studio.selected = vec![t];
     measure("masked transform", 11, || h.frame(vec![]));
+    let cut = h
+        .studio
+        .graph
+        .add(Kind::LoopCut(Default::default()), Some(t));
+    h.studio.selected = vec![cut];
+    measure("loop cut frame", 21, || h.frame(vec![]));
+    measure("changing loop slide", 9, || {
+        let Kind::LoopCut(settings) = &mut h.studio.graph.get_mut(cut).unwrap().kind else {
+            unreachable!()
+        };
+        settings.slide += 0.01;
+        h.frame(vec![]);
+    });
+    let sub = h
+        .studio
+        .graph
+        .add(Kind::Subdivision(Default::default()), Some(cut));
+    h.studio.selected = vec![sub];
+    measure("subdivision frame", 21, || h.frame(vec![]));
+    measure("rebuild both modifiers", 7, || {
+        h.studio.graph.models.clear();
+        h.frame(vec![]);
+    });
 }

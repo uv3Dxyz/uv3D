@@ -1,8 +1,9 @@
+mod cut;
 mod menu;
 
 use crate::{
     geometry::Primitive,
-    graph::{Graph, Kind, Node, NodeId},
+    graph::{Connection, Graph, Kind, Node, NodeId},
     ui::*,
     viewport::Objects,
 };
@@ -21,7 +22,26 @@ impl Kind {
             Self::Transform(_) => (Icon::Move, BLUE, "Geometry modifier"),
             Self::Material(_) => (Icon::Material, PINK, "Surface shading"),
             Self::JoinMesh => (Icon::Join, MINT, "Geometry modifier"),
+            Self::Subset => (Icon::Subset, MINT, "Geometry modifier"),
+            Self::ApplySubset(_) => (Icon::ApplySubset, MINT, "Geometry modifier"),
+            Self::SurfaceDeform(_) => (Icon::SurfaceDeform, MINT, "Geometry modifier"),
+            Self::Subdivision(_) => (Icon::Subdivision, MINT, "Geometry modifier"),
+            Self::LoopCut(_) => (Icon::LoopCut, MINT, "Geometry modifier"),
+            Self::Extrude(_) => (Icon::Extrude, MINT, "Geometry modifier"),
+            Self::Inset(_) => (Icon::Inset, MINT, "Geometry modifier"),
+            Self::Bevel(_) => (Icon::Bevel, MINT, "Geometry modifier"),
+            Self::Delete(_) => (Icon::Delete, MINT, "Geometry modifier"),
+            Self::Dissolve(_) => (Icon::Dissolve, MINT, "Geometry modifier"),
+            Self::Merge(_) => (Icon::Merge, MINT, "Geometry modifier"),
+            Self::Fill(_) => (Icon::Fill, MINT, "Geometry modifier"),
+            Self::GridFill(_) => (Icon::GridFill, MINT, "Geometry modifier"),
+            Self::TriangulateFaces(_) => (Icon::Triangulate, MINT, "Geometry modifier"),
+            Self::TrisToQuads(_) => (Icon::TrisToQuads, MINT, "Geometry modifier"),
+            Self::PokeFaces(_) => (Icon::PokeFaces, MINT, "Geometry modifier"),
+            Self::Solidify(_) => (Icon::Solidify, MINT, "Geometry modifier"),
+            Self::BridgeEdgeLoops(_) => (Icon::Bridge, MINT, "Geometry modifier"),
             Self::Attribute(_) => (Icon::Grid, MASK, "Attribute"),
+            Self::GetAttribute(_) => (Icon::Grid, MASK, "Attribute filter"),
             Self::SmoothAttribute(_) => (Icon::Sliders, MASK, "Filter"),
             Self::ConvertAttribute(_) => (Icon::Convert, MASK, "Filter"),
             Self::AttributeMath(_) => (Icon::Math, MASK, "Filter"),
@@ -34,17 +54,21 @@ impl Kind {
 }
 
 fn node_size(node: &Node) -> Vec2 {
-    if matches!(node.kind, Kind::SaveAttribute(_) | Kind::LoadAttribute(_)) {
-        return vec2(206., NODE_SIZE.y);
+    let socket_width = 28. * (node.outputs.len() + 3) as f32;
+    if matches!(
+        node.kind,
+        Kind::SaveAttribute(_)
+            | Kind::LoadAttribute(_)
+            | Kind::BridgeEdgeLoops(_)
+            | Kind::SurfaceDeform(_)
+            | Kind::TriangulateFaces(_)
+    ) {
+        return vec2(206_f32.max(socket_width), NODE_SIZE.y);
     }
     if node.attribute() {
         return vec2(182., NODE_SIZE.y);
     }
-    // A join can grow to accommodate additional inputs.
-    vec2(
-        NODE_SIZE.x.max((node.inputs.len() + 1) as f32 * 24.),
-        NODE_SIZE.y,
-    )
+    vec2(NODE_SIZE.x.max(socket_width), NODE_SIZE.y)
 }
 
 fn node_bounds(node: &Node) -> Rect {
@@ -54,21 +78,203 @@ fn node_bounds(node: &Node) -> Rect {
 #[derive(Clone, Copy, PartialEq, Debug, Hash)]
 struct Socket {
     node: NodeId,
-    // None denotes the single output on the bottom edge.
-    input: Option<usize>,
+    port: Port,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug, Hash)]
+enum Port {
+    Input(usize),
+    Output,
+    Attributes,
+    Member(NodeId),
 }
 
 impl Socket {
-    fn position(self, rect: Rect, count: usize) -> Pos2 {
-        if let Some(slot) = self.input {
+    fn position(self, rect: Rect, node: &Node) -> Pos2 {
+        if let Port::Input(slot) = self.port {
             pos2(
-                rect.left() + rect.width() * (slot + 1) as f32 / (count + 1) as f32,
+                rect.left()
+                    + rect.width() * (slot + 1) as f32 / (node.input_socket_count() + 1) as f32,
                 rect.top(),
+            )
+        } else if !node.outputs.is_empty() {
+            let index = match self.port {
+                Port::Output => 1,
+                Port::Member(id) => 2 + node.outputs.iter().position(|o| o.id == id).unwrap_or(0),
+                _ => node.outputs.len() + 2,
+            };
+            pos2(
+                rect.left() + rect.width() * index as f32 / (node.outputs.len() + 3) as f32,
+                rect.bottom(),
+            )
+        } else if node.kind.transfers_attributes() {
+            let x = if self.port == Port::Attributes {
+                node.input_socket_count()
+            } else {
+                1
+            };
+            pos2(
+                rect.left() + rect.width() * x as f32 / (node.input_socket_count() + 1) as f32,
+                rect.bottom(),
             )
         } else {
             rect.center_bottom()
         }
     }
+
+    fn connect(self, end: Self, graph: &mut Graph) {
+        let (output, to, slot) = match (self.port, end.port) {
+            (Port::Output | Port::Attributes | Port::Member(_), Port::Input(i)) => {
+                (self, end.node, i)
+            }
+            (Port::Input(i), Port::Output | Port::Attributes | Port::Member(_)) => {
+                (end, self.node, i)
+            }
+            _ => return,
+        };
+        let Some(target) = graph.get(to) else { return };
+        if let Port::Member(id) = output.port {
+            graph.connect(id, to, slot);
+            return;
+        }
+        let group = target.attribute_group(slot) || matches!(target.kind, Kind::GetAttribute(_));
+        if output.port == Port::Attributes && !group {
+            graph.connect_member(output.node, to, slot);
+            return;
+        }
+        if group
+            && output.port == Port::Output
+            && graph
+                .get(output.node)
+                .is_some_and(|n| n.kind.transfers_attributes())
+        {
+            return;
+        }
+        graph.connect(output.node, to, slot);
+    }
+}
+
+fn group_socket_menu(
+    port: &Response,
+    graph: &Graph,
+    node: &Node,
+    attributes: bool,
+) -> Option<Connection> {
+    let links = || node.links().filter(|l| l.group == attributes);
+    let mut connected = links();
+    let first = connected.next()?;
+    if connected.next().is_none() {
+        return port.secondary_clicked().then_some(first);
+    }
+    let mut remove = None;
+    port.context_menu(|ui| {
+        ui.set_min_width(160.);
+        ui.set_max_width(320.);
+        ui.strong(if attributes {
+            "Disconnect attributes"
+        } else {
+            "Disconnect mesh"
+        });
+        ui.separator();
+        ScrollArea::vertical().max_height(280.).show(ui, |ui| {
+            for link in links() {
+                if ui
+                    .add(Button::new(graph.source_label(link.from)).truncate())
+                    .clicked()
+                {
+                    remove = Some(link);
+                    ui.close();
+                }
+            }
+        });
+    });
+    remove
+}
+
+enum LinkAction {
+    Expose(NodeId, NodeId),
+    RemoveOutput(NodeId),
+    Disconnect(Connection),
+}
+
+fn output_menu(port: &Response, graph: &Graph, node: &Node, kind: Port) -> Option<LinkAction> {
+    let mut action = None;
+    port.context_menu(|ui| {
+        ui.set_min_width(196.);
+        ui.set_max_width(360.);
+        ScrollArea::vertical().max_height(344.).show(ui, |ui| {
+            if kind == Port::Attributes {
+                ui.strong("Expose attribute");
+                let members = graph.attribute_members(node.id);
+                if members.is_empty() {
+                    ui.weak("Connect attributes to the wide orange input.");
+                }
+                let exposed: Vec<_> = node
+                    .outputs
+                    .iter()
+                    .filter_map(|o| graph.output_member(o, &members))
+                    .collect();
+                for &member in &members {
+                    let active = exposed.contains(&member);
+                    if ui
+                        .add_enabled(
+                            !active && graph.attribute_domain(member).is_some(),
+                            Button::new(graph.field_label(member))
+                                .selected(active)
+                                .truncate(),
+                        )
+                        .clicked()
+                    {
+                        action = Some(LinkAction::Expose(node.id, member));
+                        ui.close();
+                    }
+                }
+            }
+            let id = match kind {
+                Port::Member(id) => id,
+                _ => node.id,
+            };
+            let mut found = false;
+            for other in &graph.nodes {
+                for link in other.links().filter(|l| l.from == id) {
+                    let collection = node.kind.transfers_attributes()
+                        && id == node.id
+                        && other.is_collection_link(link);
+                    if collection != (kind == Port::Attributes) {
+                        continue;
+                    }
+                    if !found {
+                        if kind == Port::Attributes {
+                            ui.separator();
+                        }
+                        ui.strong("Disconnect");
+                        found = true;
+                    }
+                    let name = format!("{} · {}", other.name, other.input_label(link));
+                    if ui.add(Button::new(name).truncate()).clicked() {
+                        action = Some(LinkAction::Disconnect(link));
+                        ui.close();
+                    }
+                }
+            }
+            if let Port::Member(id) = kind {
+                if found {
+                    ui.separator();
+                }
+                if ui
+                    .button("Remove output socket")
+                    .on_hover_text("Also disconnects this socket’s wires.")
+                    .clicked()
+                {
+                    action = Some(LinkAction::RemoveOutput(id));
+                    ui.close();
+                }
+            } else if !found && kind == Port::Output {
+                ui.weak("No connections");
+            }
+        });
+    });
+    action
 }
 
 #[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -195,6 +401,8 @@ pub struct NodeEditor {
     #[serde(skip)]
     drag: Option<Socket>,
     #[serde(skip)]
+    cut: cut::WireCut,
+    #[serde(skip)]
     drag_origin: Vec2,
     #[serde(skip)]
     marquee: Option<SelectionBox>,
@@ -226,6 +434,7 @@ impl NodeEditor {
     pub fn reset_view(&mut self) {
         self.last_size = Vec2::ZERO;
         self.drag = None;
+        self.cut = Default::default();
         self.marquee = None;
     }
 
@@ -383,9 +592,20 @@ impl NodeEditor {
         let menu_open = Popup::is_any_open(ui.ctx());
         let already_placing = self.placing();
         let canvas = ui.interact(body, Id::unique("canvas"), Sense::click_and_drag());
+        self.cut.update(
+            ui,
+            body,
+            ui.is_enabled()
+                && !menu_open
+                && !already_placing
+                && self.drag.is_none()
+                && self.marquee.is_none(),
+        );
+        let cutting = self.cut.active();
         // Only a completed click opens search. Right drags still pan and a
         // socket owns its own click, including when it overlaps a node.
         let context_click = ui.is_enabled()
+            && !cutting
             && !menu_open
             && !already_placing
             && self.drag.is_none()
@@ -406,7 +626,28 @@ impl NodeEditor {
             {
                 *attribute = objects.capture(&graph.evaluate_node(id), id, false);
             }
-            let id = graph.add_from_selection(kind, selected);
+            if let Kind::LoopCut(cut) = &mut kind
+                && let Some(&id) = selected.last()
+                && graph.get(id).is_some_and(Node::mesh)
+                && let Some((part, edge)) = objects.active_edge(&graph.evaluate_node(id), id)
+            {
+                cut.part = part;
+                cut.edge = edge;
+            }
+            let id = if matches!(kind, Kind::Subset)
+                && let Some(&id) = selected.last()
+                && graph.get(id).is_some_and(Node::mesh)
+                && objects.editing(id)
+                && objects.domain(id) == crate::graph::Element::Face
+                && let scene = graph.evaluate_node(id)
+                && objects.can_capture(&scene, id)
+            {
+                let mask = objects.capture(&scene, id, false);
+                let faces = graph.add(Kind::Attribute(mask), Some(id));
+                graph.add(kind, Some(faces))
+            } else {
+                graph.add_from_selection(kind, selected)
+            };
             let previous = std::mem::replace(selected, vec![id]);
             if let Some(before) = before {
                 self.start_placement(before, previous, graph, selected);
@@ -427,11 +668,15 @@ impl NodeEditor {
         .clicked();
         let p = ui.painter().with_clip_rect(body);
         p.rect_filled(body, 0, CANVAS);
-        if canvas.dragged_by(PointerButton::Middle) || canvas.dragged_by(PointerButton::Secondary) {
+        if !cutting
+            && (canvas.dragged_by(PointerButton::Middle)
+                || canvas.dragged_by(PointerButton::Secondary))
+        {
             self.pan += canvas.drag_delta();
         }
         let pointer = ui.input(|i| i.pointer.interact_pos());
         if ui.rect_contains_pointer(body)
+            && !cutting
             && !ui.ctx().egui_wants_keyboard_input()
             && !menu_open
             && !self.placing()
@@ -491,35 +736,53 @@ impl NodeEditor {
         let node_rect = |node: &Node| {
             Rect::from_center_size(origin + Vec2::from(node.position) * z, node_size(node) * z)
         };
-        let selection_rect = if menu_open || already_placing {
+        let selection_rect = if menu_open || already_placing || cutting {
             None
         } else {
             self.select_box(&canvas, graph, selected, node_rect)
         };
         for node in &graph.nodes {
-            for (slot, input) in node.inputs.iter().enumerate() {
-                if let Some(source) = input.and_then(|id| graph.get(id)) {
-                    let from = node_rect(source).center_bottom();
+            for link in node.links() {
+                if let Some(source) = graph.source_node(link.from) {
+                    let port = if source.id != link.from {
+                        Port::Member(link.from)
+                    } else if node.is_collection_link(link) && source.kind.transfers_attributes() {
+                        Port::Attributes
+                    } else {
+                        Port::Output
+                    };
+                    let from = Socket {
+                        node: source.id,
+                        port,
+                    }
+                    .position(node_rect(source), source);
                     let to = Socket {
                         node: node.id,
-                        input: Some(slot),
+                        port: Port::Input(node.link_socket(link)),
                     }
-                    .position(node_rect(node), node.inputs.len());
-                    wire(
-                        &p,
+                    .position(node_rect(node), node);
+                    let mut curve = wire(
                         from,
                         to,
                         z,
-                        if node.mask_input(slot) { MASK } else { MINT },
+                        if link.group || node.mask_input(link.index) {
+                            MASK
+                        } else {
+                            MINT
+                        },
                     );
+                    self.cut.preview(link, &mut curve, |point| {
+                        body.contains(point)
+                            && !graph.nodes.iter().any(|n| node_rect(n).contains(point))
+                    });
+                    p.add(curve);
                 }
             }
         }
         let mut target = None;
-        let mut disconnect = None;
-        let mut solo = None;
-        let mut visibility_changed = false;
-        let mut nodes: Vec<_> = graph.nodes.iter_mut().collect();
+        let mut action = None;
+        let mut visibility = None;
+        let mut nodes: Vec<_> = graph.nodes.iter().collect();
         nodes.sort_by_key(|node| selected.contains(&node.id));
         let shift = ui.input(|i| i.modifiers.shift);
         let mut move_by = Vec2::ZERO;
@@ -533,6 +796,7 @@ impl NodeEditor {
                 )
                 .on_hover_cursor(CursorIcon::Grab);
             if drag.clicked() && !menu_open {
+                objects.preview_output = None;
                 if shift {
                     if selected.contains(&node.id) {
                         selected.retain(|&id| id != node.id);
@@ -590,12 +854,8 @@ impl NodeEditor {
                         "Show preview   •   Ctrl+click to show only this node"
                     });
                 if toggle.clicked() {
-                    visibility_changed = true;
-                    if ui.input(|i| i.modifiers.ctrl || i.modifiers.command) {
-                        solo = Some(node.id);
-                    } else {
-                        node.visible = !node.visible;
-                    }
+                    let solo = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
+                    visibility = Some((node.id, solo));
                 }
                 let icon = if node.visible {
                     Icon::Eye
@@ -611,36 +871,96 @@ impl NodeEditor {
                 };
                 icon.draw(&p, eye, 17. * z, color);
             }
-            let count = node.inputs.len();
-            let output = (!node.kind.sink()).then_some(None);
-            for input in (0..count).map(Some).chain(output) {
+            let count = node.input_socket_count();
+            let output = (!node.kind.sink()).then_some(Port::Output);
+            let attributes = node.kind.transfers_attributes().then_some(Port::Attributes);
+            let members = node.outputs.iter().map(|p| Port::Member(p.id));
+            for kind in (0..count)
+                .map(Port::Input)
+                .chain(output)
+                .chain(attributes)
+                .chain(members)
+            {
                 let socket = Socket {
                     node: node.id,
-                    input,
+                    port: kind,
                 };
-                let pos = socket.position(area, count);
-                let region =
-                    Rect::from_center_size(pos, Vec2::splat(20. * z.max(0.5))).intersect(body);
+                let input = if let Port::Input(i) = kind {
+                    Some(i)
+                } else {
+                    None
+                };
+                let pos = socket.position(area, node);
+                let attribute_group = input.is_some_and(|i| node.attribute_group(i));
+                let group = attribute_group || input.is_some() && node.group_input();
+                let wide = group || kind == Port::Attributes;
+                let extra_width = if wide { 9. * z.max(0.7) } else { 0. };
+                let hit_size = Vec2::splat(20. * z.max(0.5)) + vec2(extra_width, 0.);
+                let region = Rect::from_center_size(pos, hit_size).intersect(body);
                 let port = ui
                     .interact(region, Id::unique(socket), Sense::click_and_drag())
                     .on_hover_cursor(CursorIcon::Crosshair);
                 if port.drag_started_by(PointerButton::Primary) {
                     self.drag = Some(socket);
                 }
-                if let Some(slot) = input
-                    && port.secondary_clicked()
-                {
-                    disconnect = Some((node.id, slot));
-                }
+                let clicked = if cutting {
+                    None
+                } else if group {
+                    group_socket_menu(&port, graph, node, attribute_group)
+                        .map(LinkAction::Disconnect)
+                } else if let Some(slot) = input {
+                    if port.secondary_clicked() {
+                        node.links()
+                            .find(|l| !l.group && l.index == slot)
+                            .map(LinkAction::Disconnect)
+                    } else {
+                        None
+                    }
+                } else {
+                    output_menu(&port, graph, node, kind)
+                };
+                action = clicked.or(action);
                 let over = pointer.is_some_and(|point| region.contains(point));
                 if over {
                     target = Some(socket);
                 }
-                let mask = input.map_or_else(|| node.attribute(), |slot| node.mask_input(slot));
+                let mask = attribute_group
+                    || matches!(kind, Port::Attributes | Port::Member(_))
+                    || input.map_or_else(|| node.attribute(), |slot| node.mask_input(slot));
                 let tint = if mask { MASK } else { MINT };
-                if mask {
+                if let Port::Member(id) = kind {
+                    if port.clicked() {
+                        *selected = vec![node.id];
+                        objects.preview_output = (objects.preview_output != Some(id)).then_some(id);
+                        ui.ctx().request_repaint();
+                    }
+                    port.on_hover_ui(|ui| {
+                        ui.strong(graph.field_label(id));
+                        ui.label("Click to preview weights. Drag to connect. Right-click to disconnect or remove the socket.");
+                    });
+                } else if attribute_group || kind == Port::Attributes {
+                    port.on_hover_ui(|ui| {
+                        let members = graph.attribute_members(node.id);
+                        ui.strong(format!("{} · {}", if attribute_group {"Attributes input"} else {"Attributes output"}, members.len()));
+                        ui.label(if attribute_group {"Connect attributes from the input mesh. Right-click to disconnect."} else {"Right-click to expose a single attribute or disconnect a wire. Drag to pass the group."});
+                        for &id in members.iter().take(8) {
+                            ui.label(graph.field_label(id));
+                        }
+                    });
+                } else if group {
+                    port.on_hover_ui(|ui| {
+                        ui.strong(format!(
+                            "Mesh inputs · {} connected",
+                            node.inputs.iter().flatten().count()
+                        ));
+                        ui.label(
+                            "Drag a mesh output here to add it. Right-click to disconnect a mesh.",
+                        );
+                    });
+                } else if mask {
                     port.on_hover_text(match (&node.kind, input) {
                         (_, None) => "Attribute output",
+                        (Kind::GetAttribute(_), _) => "Connect a modifier’s attributes output",
                         (Kind::AttributeMath(_), Some(0)) => "Attribute A",
                         (Kind::AttributeMath(_), Some(_)) => "Attribute B",
                         (Kind::SaveAttribute(_), _) => "Attribute to save",
@@ -648,28 +968,70 @@ impl NodeEditor {
                         (Kind::ConvertAttribute(_), _) => "Attribute to convert",
                         (Kind::InvertAttribute, _) => "Attribute to invert",
                         (Kind::RemapAttribute(_), _) => "Attribute to remap",
+                        (Kind::Subset | Kind::ApplySubset(_), _) => {
+                            "Face Attribute defining the subset"
+                        }
                         _ => "Selection mask",
+                    });
+                } else if matches!(node.kind, Kind::SurfaceDeform(_)) {
+                    port.on_hover_text(match input {
+                        Some(0) => "Source · Rest surface",
+                        Some(1) => "Target · Edited surface with the same topology as Source",
+                        Some(_) => "Deform · Mesh that follows the surface",
+                        None => "Deformed mesh",
+                    });
+                } else if matches!(node.kind, Kind::Subset | Kind::ApplySubset(_)) {
+                    port.on_hover_text(match input {
+                        Some(0) => "Original mesh",
+                        Some(_) => "Edited subset mesh",
+                        None if matches!(node.kind, Kind::Subset) => "Subset mesh",
+                        None => "Full mesh with subset edits",
                     });
                 } else if node.attribute() || matches!(node.kind, Kind::SaveObj(_)) {
                     port.on_hover_text("Mesh input");
                 }
-                let empty = input.is_some_and(|i| node.inputs[i].is_none());
+                let empty = if attribute_group {
+                    node.attributes.is_empty()
+                } else if group {
+                    node.inputs.iter().all(Option::is_none)
+                } else {
+                    input.is_some_and(|i| node.inputs[i].is_none())
+                };
                 let (fill, stroke) = if empty {
                     (CANVAS, tint)
                 } else {
                     (tint, CANVAS)
                 };
-                p.circle(
-                    pos,
-                    (if over { 5.8 } else { 4.5 }) * z.max(0.7),
-                    if over { TEXT } else { fill },
-                    Stroke::new(1.5 * z, stroke),
-                );
+                let radius = (if over { 5.8 } else { 4.5 }) * z.max(0.7);
+                let fill = if over { TEXT } else { fill };
+                let stroke = Stroke::new(1.5 * z, stroke);
+                if wide {
+                    let size = vec2(2. * radius + extra_width, 2. * radius);
+                    p.rect(
+                        Rect::from_center_size(pos, size),
+                        radius,
+                        fill,
+                        stroke,
+                        StrokeKind::Middle,
+                    );
+                } else {
+                    p.circle(pos, radius, fill, stroke);
+                    if let Port::Member(id) = kind
+                        && objects.preview_output == Some(id)
+                    {
+                        p.circle_stroke(pos, radius + 2.5 * z, Stroke::new(1.5 * z, TEXT));
+                    }
+                }
             }
         }
-        if let Some(id) = solo {
-            for node in &mut graph.nodes {
-                node.visible = node.id == id;
+        if let Some((id, solo)) = visibility {
+            objects.preview_output = None;
+            if solo {
+                for node in &mut graph.nodes {
+                    node.visible = node.id == id;
+                }
+            } else if let Some(node) = graph.get_mut(id) {
+                node.visible = !node.visible;
             }
             ui.ctx().request_repaint();
         }
@@ -690,50 +1052,48 @@ impl NodeEditor {
                 StrokeKind::Inside,
             );
         }
-        if let Some((id, slot)) = disconnect {
-            graph.disconnect(id, slot);
+        match action {
+            Some(LinkAction::Expose(node, member)) => {
+                graph.expose(node, member);
+            }
+            Some(LinkAction::RemoveOutput(id)) => graph.remove_output(id),
+            Some(LinkAction::Disconnect(link)) => graph.disconnect_link(link),
+            None => {}
         }
         if let Some(start) = self.drag {
             if let Some(pos) = pointer
                 && let Some(node) = graph.get(start.node)
             {
-                let anchor = start.position(node_rect(node), node.inputs.len());
-                let (from, to) = if start.input.is_some() {
+                let anchor = start.position(node_rect(node), node);
+                let (from, to) = if matches!(start.port, Port::Input(_)) {
                     (pos, anchor)
                 } else {
                     (anchor, pos)
                 };
-                wire(&p, from, to, z, TEXT);
+                p.add(wire(from, to, z, TEXT));
             }
             if ui.input(|i| i.pointer.button_released(PointerButton::Primary))
                 && let Some(end) = target
             {
-                match (start.input, end.input) {
-                    (None, Some(slot)) => {
-                        graph.connect(start.node, end.node, slot);
-                    }
-                    (Some(slot), None) => {
-                        graph.connect(end.node, start.node, slot);
-                    }
-                    _ => {}
-                }
+                start.connect(end, graph);
             }
             if ui.input(|i| !i.pointer.primary_down() || i.key_pressed(Key::Escape)) {
                 self.drag = None;
             }
         }
-        visibility_changed
+        self.cut.finish_frame(&p, graph);
+        visibility.is_some()
     }
 }
 
-fn wire(p: &Painter, from: Pos2, to: Pos2, z: f32, color: Color32) {
+fn wire(from: Pos2, to: Pos2, z: f32, color: Color32) -> CubicBezierShape {
     let delta = vec2(0., ((to.y - from.y).abs() * 0.55).max(20. * z));
-    p.add(CubicBezierShape::from_points_stroke(
+    CubicBezierShape::from_points_stroke(
         [from, from + delta, to - delta, to],
         false,
         Color32::TRANSPARENT,
         Stroke::new(2.1 * z, color),
-    ));
+    )
 }
 
 fn draw_node(

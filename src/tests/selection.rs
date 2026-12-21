@@ -155,7 +155,9 @@ fn tweak_drags_create_transform_nodes_and_keep_undo_and_edit_masks() {
     let a = graph.attribute(m).unwrap();
     assert_eq!(a.domain, Element::Edge);
     assert_eq!(a.count(), 1);
-    // Dragging a different edge on the result is still a mesh operation.
+    // Re-enter Edit Mode to drag a different edge on the result.
+    assert!(!h.studio.objects.editing(h.studio.selected[0]));
+    h.key(Key::Tab, Modifiers::NONE);
     let first = h.studio.selected[0];
     let original = transforms::result(&h);
     gesture(&mut h, &[pos2(437., 701.), pos2(450., 707.)]);
