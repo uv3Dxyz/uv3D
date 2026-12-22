@@ -8,8 +8,14 @@ use eframe::App;
 
 mod attribute_files;
 mod attributes;
+mod bake;
+mod bone_deform;
+mod bones;
+mod conversion;
+mod curve_primitives;
 mod filters;
 mod join_attributes;
+mod join_curve;
 mod modal_tools;
 mod modeling_nodes;
 mod obj_files;
@@ -19,7 +25,10 @@ mod project;
 mod remap;
 mod selection;
 mod snapping;
+mod splines;
+mod transform_reuse;
 mod transforms;
+mod typed_attributes;
 mod wire_cut;
 
 struct Harness {
@@ -734,7 +743,9 @@ fn modal_transforms_preview_then_create_an_attribute_and_transform_together() {
         assert!(!h.studio.objects.busy());
         let graph = &h.studio.graph;
         assert_eq!(graph.nodes.len(), 3);
-        let output = h.studio.selected[0];
+        assert_eq!(h.studio.selected, [cube]);
+        assert!(h.studio.objects.editing(cube));
+        let output = graph.transform_output(cube);
         let node = graph.get(output).unwrap();
         let Kind::Transform(t) = node.kind else {
             panic!()
@@ -766,10 +777,10 @@ fn modal_transforms_preview_then_create_an_attribute_and_transform_together() {
         assert_eq!(h.studio.graph, original);
         assert_eq!(h.studio.selected, [cube]);
         h.key(Key::Y, Modifiers::COMMAND);
-        assert_eq!(h.studio.selected, [output]);
-        assert!(!h.studio.objects.editing(output));
-        h.key(Key::Tab, Modifiers::NONE);
-        assert_eq!(h.studio.objects.domain(output), Element::Face);
+        assert_eq!(h.studio.selected, [cube]);
+        assert!(h.studio.objects.editing(cube));
+        assert_eq!(h.studio.objects.domain(cube), Element::Face);
+        assert_eq!(h.studio.objects.count(), 1);
         assert_eq!(h.studio.graph.evaluate().parts, scene.parts);
     }
 }
@@ -789,7 +800,9 @@ fn object_shortcuts_reuse_the_unmasked_transform_and_right_click_cancels() {
         h.key(key, Modifiers::NONE);
         h.frame(vec![Event::PointerMoved(pos2(465., 500.))]);
         h.key(Key::Enter, Modifiers::NONE);
-        let output = h.studio.selected[0];
+        assert_eq!(h.studio.selected, [cube]);
+        assert!(!h.studio.objects.editing(cube));
+        let output = h.studio.graph.transform_output(cube);
         assert_eq!(*transform.get_or_insert(output), output);
         assert_eq!(
             h.studio.graph.get(output).unwrap().inputs,

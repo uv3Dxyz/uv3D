@@ -9,7 +9,7 @@ fn named(g: &mut Graph, mesh: NodeId, domain: Element, weight: f32) -> NodeId {
     a
 }
 
-fn values(g: &Graph, id: NodeId) -> Vec<f32> {
+pub(super) fn values(g: &Graph, id: NodeId) -> Vec<f32> {
     let data = g.evaluated_attribute(id).unwrap();
     g.attribute_preview(id)
         .parts

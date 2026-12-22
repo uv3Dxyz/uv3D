@@ -69,6 +69,46 @@ pub const BLUE: Color32 = Color32::from_rgb(115, 184, 255);
 pub const PINK: Color32 = Color32::from_rgb(242, 151, 196);
 pub const HEADER_H: f32 = 40.0;
 
+pub fn axis_buttons(
+    ui: &Ui,
+    field: Rect,
+    id: &str,
+    axes: &mut [bool; 3],
+    defaults: [bool; 3],
+    tooltip: impl Fn(&str) -> String,
+) {
+    let width = (field.width() - 6.) / 3.;
+    for (i, name) in ["X", "Y", "Z"].into_iter().enumerate() {
+        let rect = Rect::from_min_size(
+            field.min + vec2(i as f32 * (width + 3.), 0.),
+            vec2(width, field.height()),
+        );
+        let response = hit(ui, rect, (id, name)).on_hover_text(tooltip(name));
+        toggle_shortcuts(ui, rect, &mut axes[i], defaults[i]);
+        if response.clicked() {
+            axes[i] ^= true;
+            ui.ctx().request_repaint();
+        }
+        let col = [PINK, MINT, BLUE][i];
+        let active = axes[i];
+        let bg = if active {
+            col
+        } else if response.hovered() {
+            HOVER
+        } else {
+            FIELD
+        };
+        ui.painter().rect_filled(rect, 4, bg);
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            name,
+            FontId::proportional(14.),
+            if active { BAR } else { col },
+        );
+    }
+}
+
 pub fn window_icon() -> IconData {
     let mut rgba = Vec::with_capacity(32 * 32 * 4);
     for y in 0..32 {
@@ -214,6 +254,10 @@ pub enum Icon {
     Math,
     Invert,
     Curve,
+    Spline,
+    CurveCircle,
+    CurveLine,
+    Bone,
     Knot,
     Move,
     Rotate,
@@ -236,6 +280,11 @@ pub enum Icon {
     Subset,
     ApplySubset,
     SurfaceDeform,
+    MeshDeform,
+    Shrinkwrap,
+    SmoothMesh,
+    LaplacianSmooth,
+    CorrectiveSmooth,
     Bridge,
     Merge,
     Eye,
@@ -367,6 +416,48 @@ impl Icon {
                     })
                     .collect();
                 p.add(Shape::convex_polygon(arc, color, Stroke::NONE));
+            }
+            Self::Bone => {
+                circle(-7., 7., 2.);
+                circle(7., -7., 1.8);
+                path(&[
+                    (-7., 5.),
+                    (-7., 1.),
+                    (5., -7.),
+                    (7., -5.),
+                    (-1., 7.),
+                    (-5., 7.),
+                ]);
+                path(&[(-7., 1.), (-1., 7.)]);
+            }
+            Self::CurveCircle => {
+                circle(0., 0., 8.);
+                for (x, y) in [(-8., 0.), (0., -8.), (8., 0.), (0., 8.)] {
+                    p.circle_filled(pos(x, y), 2. * scale, color);
+                }
+            }
+            Self::CurveLine => {
+                let ends = [(-7., 7.), (7., -7.)];
+                path(&ends);
+                for (x, y) in ends {
+                    p.circle_filled(pos(x, y), 2.5 * scale, color);
+                }
+            }
+            Self::Spline => {
+                path(&[
+                    (-9., 5.),
+                    (-7., 0.),
+                    (-5., -3.),
+                    (-3., -4.),
+                    (-1., -3.),
+                    (2., 2.),
+                    (4., 3.),
+                    (6., 2.),
+                    (9., -5.),
+                ]);
+                for (x, y) in [(-9., 5.), (-3., -4.), (4., 3.), (9., -5.)] {
+                    p.circle_filled(pos(x, y), 2.2 * scale, color);
+                }
             }
             Self::Curve => {
                 path(&[(-8., -9.), (-8., 8.), (9., 8.)]);
@@ -510,6 +601,71 @@ impl Icon {
                 }
                 for (x, dy) in [(-8., 0.), (0., 2.), (8., 0.)] {
                     path(&[(x, -6. + dy), (x, 6. + dy)]);
+                }
+            }
+            Self::CorrectiveSmooth => {
+                path(&[(-9., 7.), (-5., 1.), (0., -1.), (5., 1.), (9., 7.)]);
+                path(&[(-9., -2.), (-5., -4.), (0., -9.), (5., -4.), (9., -2.)]);
+                path(&[(0., 8.), (0., 2.)]);
+                path(&[(-3., 5.), (0., 2.), (3., 5.)]);
+            }
+            Self::LaplacianSmooth => {
+                let ring = [
+                    (-9., 0.),
+                    (-4.5, -8.),
+                    (4.5, -8.),
+                    (9., 0.),
+                    (4.5, 8.),
+                    (-4.5, 8.),
+                    (-9., 0.),
+                ];
+                path(&ring);
+                for &(x, y) in &ring[..6] {
+                    path(&[(x, y), (0., 0.)]);
+                }
+                p.circle_filled(pos(0., 0.), 2.5 * scale, color);
+            }
+            Self::SmoothMesh => {
+                path(&[(-9., 0.), (-6., -7.), (0., -2.), (6., -7.), (9., 0.)]);
+                path(&[
+                    (-9., 7.),
+                    (-6., 4.),
+                    (-3., 2.5),
+                    (0., 2.),
+                    (3., 2.5),
+                    (6., 4.),
+                    (9., 7.),
+                ]);
+                for (x, y) in [(-9., 7.), (0., 2.), (9., 7.)] {
+                    p.circle_filled(pos(x, y), 1.5 * scale, color);
+                }
+            }
+            Self::Shrinkwrap => {
+                path(&[(-9., 7.), (-5., 3.), (0., 2.), (5., 3.), (9., 7.)]);
+                path(&[(-9., -7.), (9., -7.)]);
+                for x in [-6., 0., 6.] {
+                    let y = if x == 0. { -1. } else { 1. };
+                    path(&[(x, -7.), (x, y)]);
+                    path(&[(x - 2., y - 2.), (x, y), (x + 2., y - 2.)]);
+                }
+            }
+            Self::MeshDeform => {
+                let corners = [
+                    (0., -9.),
+                    (8., -5.),
+                    (8., 5.),
+                    (0., 9.),
+                    (-8., 5.),
+                    (-8., -5.),
+                ];
+                path(&[
+                    corners[0], corners[1], corners[2], corners[3], corners[4], corners[5],
+                    corners[0],
+                ]);
+                path(&[corners[5], (0., -1.), corners[1]]);
+                path(&[(0., -1.), corners[3]]);
+                for (x, y) in corners {
+                    p.circle_filled(pos(x, y), 1.45 * scale, color);
                 }
             }
             Self::SurfaceDeform => {

@@ -2,14 +2,17 @@
 //! attributes also retain their source IDs and inactive mesh resolutions.
 use crate::{
     geometry::Primitive,
-    graph::{Attribute, AttributeType, Element, Graph, Kind, LoadedAttribute, NodeId, Part, Scene},
-    viewport::{MeshCache, Values, ranges},
+    graph::{
+        Attribute, AttributeSettings, AttributeType, Element, Graph, Kind, LoadedAttribute, NodeId,
+        Part, Scene, Value,
+    },
+    viewport::{FieldChanges, MeshCache, ranges},
 };
 use serde::{Deserialize, Serialize};
 use std::{fs::File, io::BufReader, path::Path, sync::Arc};
 
 const FORMAT: &str = "uv3d.attribute";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct AttributeFile {
@@ -17,6 +20,8 @@ pub(crate) struct AttributeFile {
     version: u32,
     domain: Element,
     data_type: AttributeType,
+    #[serde(default)]
+    settings: AttributeSettings,
     #[serde(skip_serializing_if = "Option::is_none")]
     individual_pivot: Option<[f32; 3]>,
     parts: Vec<FilePart>,
@@ -28,7 +33,7 @@ struct FilePart {
     source: Option<NodeId>,
     slots: Vec<usize>,
     topology: Topology,
-    values: Vec<(u32, f32)>,
+    values: Vec<(u32, Value)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     island_offsets: Vec<[f32; 3]>,
 }
@@ -73,7 +78,7 @@ impl From<Attribute> for AttributeFile {
                         (segments, sides) => Topology::Tube { segments, sides },
                     }
                 },
-                values: part.entries().collect(),
+                values: part.typed_entries().collect(),
                 island_offsets: part.islands.iter().map(|g| g.offset.to_array()).collect(),
             })
             .collect();
@@ -82,6 +87,7 @@ impl From<Attribute> for AttributeFile {
             version: VERSION,
             domain: data.domain,
             data_type: data.data_type,
+            settings: data.settings.clone(),
             individual_pivot: data.individual_pivot.map(|p| p.to_array()),
             parts,
         }
@@ -133,7 +139,7 @@ impl AttributeFile {
                 island_offsets: Vec::new(),
             };
             if let Some(values) = data.parts.get(&part.key) {
-                file_part.values.extend(values.entries());
+                file_part.values.extend(values.typed_entries());
                 file_part
                     .island_offsets
                     .extend(values.islands.iter().map(|g| g.offset.to_array()));
@@ -150,19 +156,37 @@ impl AttributeFile {
             version: VERSION,
             domain: data.domain,
             data_type: data.data_type,
+            settings: data.settings.clone(),
             individual_pivot: data.individual_pivot.map(|p| p.to_array()),
             parts,
         })
     }
 
     fn rebuild(self, scene: &Scene, id: NodeId) -> Result<Attribute, String> {
-        if self.format != FORMAT || self.version != VERSION {
+        if self.format != FORMAT
+            || !(1..=VERSION).contains(&self.version)
+            || (self.version == 1
+                && (!matches!(
+                    self.data_type,
+                    AttributeType::Boolean | AttributeType::Float
+                ) || self.settings != AttributeSettings::default()))
+        {
             return Err("Unsupported attribute file format or version.".into());
         }
         if self.parts.len() != scene.parts.len() {
             return Err("Mesh part count differs from the saved attribute.".into());
         }
-        let mut changes = Values::new();
+        let mut data = Attribute {
+            domain: self.domain,
+            data_type: self.data_type,
+            settings: self.settings,
+            individual_pivot: self.individual_pivot.map(Into::into),
+            ..Default::default()
+        };
+        if !data.valid_settings() || !data.valid_value(&data.settings.default_value) {
+            return Err("Invalid attribute settings or default value.".into());
+        }
+        let mut changes = FieldChanges::new();
         for (r, saved) in ranges(scene).zip(&self.parts) {
             if saved.slots != r.part.key.slots || saved.topology != (&r.part.shape).into() {
                 return Err(
@@ -176,29 +200,22 @@ impl AttributeFile {
                 return Err("Duplicate mesh part in attribute.".into());
             };
             let values = slot.insert(Default::default());
-            for &(index, value) in &saved.values {
+            for (index, value) in &saved.values {
+                let index = *index;
                 if index as usize >= r.len(self.domain) {
                     return Err(format!(
                         "{} index {index} is outside the input mesh.",
                         self.domain.name()
                     ));
                 }
-                if !(0.0..=1.).contains(&value)
-                    || (self.data_type == AttributeType::Boolean && value != 0. && value != 1.)
-                {
+                if !data.valid_value(value) {
                     return Err(format!("Invalid attribute value at index {index}."));
                 }
-                if values.insert(index, value).is_some() {
+                if values.insert(index, value.clone()).is_some() {
                     return Err(format!("Duplicate element index {index}."));
                 }
             }
         }
-        let mut data = Attribute {
-            domain: self.domain,
-            data_type: self.data_type,
-            individual_pivot: self.individual_pivot.map(Into::into),
-            ..Default::default()
-        };
         if data.individual_pivot.is_some_and(|p| !p.is_finite()) {
             return Err("Invalid individual pivot.".into());
         }
@@ -209,7 +226,7 @@ impl AttributeFile {
         } else {
             MeshCache::default().update(scene, None)
         };
-        data.write(scene, &mesh, id, changes);
+        data.write_values(scene, &mesh, id, changes);
         for (part, saved) in scene.parts.iter().zip(self.parts) {
             let groups = data
                 .parts
@@ -227,6 +244,89 @@ impl AttributeFile {
             }
         }
         Ok(data)
+    }
+}
+
+impl Attribute {
+    fn valid_value(&self, value: &Value) -> bool {
+        if !value.finite() || !value.matches(self.data_type) {
+            return false;
+        }
+        let s = &self.settings;
+        let in_range = |n: f64| {
+            !s.clamp
+                || !self.data_type.ranged()
+                || ((s.min as f32)..=(s.max as f32)).contains(&(n as f32))
+        };
+        match value {
+            Value::Number(n) => {
+                in_range(*n)
+                    && match self.data_type {
+                        AttributeType::Boolean => *n == 0. || *n == 1.,
+                        AttributeType::Integer => {
+                            *n == (*n as i32) as f64 && (!s.clamp || (s.min..=s.max).contains(n))
+                        }
+                        _ => true,
+                    }
+            }
+            Value::Channels(c) if self.data_type == AttributeType::Quaternion => {
+                glam::Quat::from_slice(c).is_normalized()
+            }
+            Value::Channels(c) => c.iter().all(|v| in_range((*v).into())),
+            Value::Text(_) => true,
+        }
+    }
+
+    // Repack on type and range changes, including parts at inactive resolutions.
+    // Reconstruct connectivity from the saved mesh key, just as on project load.
+    pub fn configure(&mut self, ty: AttributeType, settings: AttributeSettings) {
+        let mut next = Self {
+            data_type: ty,
+            settings,
+            domain: self.domain,
+            individual_pivot: self.individual_pivot,
+            ..Default::default()
+        };
+        if !next.valid_settings() {
+            return;
+        }
+        next.settings.default_value = next.sanitize(next.settings.default_value.clone());
+        if self.data_type == ty
+            && self.settings.default_value == next.settings.default_value
+            && (!next.settings.clamp
+                || (self.settings.clamp
+                    && next.settings.min <= self.settings.min
+                    && next.settings.max >= self.settings.max))
+        {
+            self.settings = next.settings;
+            return;
+        }
+        if self.parts.is_empty() {
+            *self = next;
+            return;
+        }
+        let mut stored = AttributeFile::from(self.clone());
+        stored.settings = next.settings.clone();
+        stored.data_type = ty;
+        let mut membership_changed = false;
+        for part in &mut stored.parts {
+            let count = part.values.len();
+            part.values.retain_mut(|(_, v)| {
+                *v = next.sanitize(v.convert(ty));
+                *v != next.settings.default_value
+            });
+            membership_changed |= part.values.len() != count;
+        }
+        // Removing the last element of an island can invalidate saved offsets.
+        if membership_changed && stored.individual_pivot.is_some() {
+            stored.individual_pivot = None;
+            for part in &mut stored.parts {
+                part.island_offsets.clear();
+            }
+        }
+        if let Ok(updated) = Self::try_from(stored) {
+            *self = updated;
+        }
     }
 }
 

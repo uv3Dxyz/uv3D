@@ -18,7 +18,7 @@ pub(super) fn properties(
     let node = graph.get(id).unwrap();
     let input = node
         .primary_input()
-        .filter(|_| !matches!(node.kind, Kind::SurfaceDeform(_)))
+        .filter(|_| !node.kind.weighted_deform())
         .map(|i| graph.evaluate_node(i))
         .unwrap_or_default();
     let masked = node.inputs.get(1).is_some_and(Option::is_some);
@@ -34,6 +34,211 @@ pub(super) fn properties(
     let node = graph.get_mut(id).unwrap();
     let before = node.kind.tracks_face_selection().then(|| node.kind.clone());
     match &mut node.kind {
+        Kind::CorrectiveSmooth(s) => section(ui, "Corrective Smooth", |ui| {
+            use crate::modeling::{CorrectiveSmooth, SmoothType};
+            let defaults = CorrectiveSmooth::default();
+            fields.property_number(
+                ui,
+                "Factor",
+                &mut s.factor,
+                defaults.factor,
+                f32::MIN..=f32::MAX,
+                (0.01, 3, ""),
+            );
+            fields.integer(
+                ui,
+                "Iterations",
+                &mut s.iterations,
+                defaults.iterations,
+                0..=CorrectiveSmooth::MAX_ITERATIONS,
+            );
+            ui.add_enabled_ui(!s.only_smooth, |ui| {
+                fields.property_number(
+                    ui,
+                    "Scale",
+                    &mut s.scale,
+                    defaults.scale,
+                    f32::MIN..=f32::MAX,
+                    (0.01, 3, ""),
+                );
+            });
+            filter_choice(
+                ui,
+                "Smooth Type",
+                &mut s.smooth_type,
+                &SmoothType::ALL,
+                SmoothType::name,
+            );
+            property_toggle(ui, "Only Smooth", &mut s.only_smooth, defaults.only_smooth);
+            property_toggle(
+                ui,
+                "Pin Boundaries",
+                &mut s.pin_boundaries,
+                defaults.pin_boundaries,
+            );
+            Frame::NONE
+                .inner_margin(Margin::symmetric(19, 3))
+                .show(ui, |ui| {
+                    ui.weak(if s.only_smooth {
+                        "Only Smooth previews the surface before detail is restored."
+                    } else {
+                        "Scale 1 preserves the rest shape. Enable Only Smooth to preview smoothing."
+                    });
+                });
+        }),
+        Kind::LaplacianSmooth(s) => section(ui, "Laplacian Smooth", |ui| {
+            use crate::modeling::LaplacianSmooth;
+            let defaults = LaplacianSmooth::default();
+            for (name, value, default) in [
+                ("Factor", &mut s.factor, defaults.factor),
+                ("Border", &mut s.border, defaults.border),
+            ] {
+                fields.property_number(
+                    ui,
+                    name,
+                    value,
+                    default,
+                    f32::MIN..=f32::MAX,
+                    (0.01, 3, ""),
+                );
+            }
+            fields.integer(
+                ui,
+                "Iterations",
+                &mut s.iterations,
+                defaults.iterations,
+                0..=LaplacianSmooth::MAX_ITERATIONS,
+            );
+            let field = property(ui, "Axis");
+            axis_buttons(
+                ui,
+                field,
+                "Laplacian Smooth",
+                &mut s.axes,
+                defaults.axes,
+                |axis| format!("Smooth along the local {axis} axis"),
+            );
+            property_toggle(
+                ui,
+                "Preserve Volume",
+                &mut s.preserve_volume,
+                defaults.preserve_volume,
+            );
+            property_toggle(ui, "Normalized", &mut s.normalized, defaults.normalized);
+            Frame::NONE
+                .inner_margin(Margin::symmetric(19, 3))
+                .show(ui, |ui| {
+                    ui.weak("Factor controls the interior. Set Border to zero to pin open edges.");
+                });
+        }),
+        Kind::SmoothMesh(s) => section(ui, "Smooth Mesh", |ui| {
+            use crate::modeling::SmoothMesh;
+            let defaults = SmoothMesh::default();
+            fields.property_number(
+                ui,
+                "Factor",
+                &mut s.factor,
+                defaults.factor,
+                f32::MIN..=f32::MAX,
+                (0.01, 3, ""),
+            );
+            fields.integer(
+                ui,
+                "Iterations",
+                &mut s.iterations,
+                defaults.iterations,
+                1..=SmoothMesh::MAX_ITERATIONS,
+            );
+            let field = property(ui, "Axis");
+            axis_buttons(
+                ui,
+                field,
+                "Smooth Mesh",
+                &mut s.axes,
+                defaults.axes,
+                |axis| format!("Smooth along the local {axis} axis"),
+            );
+            Frame::NONE
+                .inner_margin(Margin::symmetric(19, 3))
+                .show(ui, |ui| {
+                    ui.weak(if masked {
+                        "Weights multiply Factor on every pass. A weight of zero pins the vertex."
+                    } else {
+                        "Connect a Vertex Attribute to vary Factor across the mesh."
+                    });
+                });
+        }),
+        Kind::Shrinkwrap(settings) => section(ui, "Shrinkwrap", |ui| {
+            use crate::modeling::{ProjectAxis, ProjectDirection, WrapMethod, WrapSnap};
+            filter_choice(
+                ui,
+                "Wrap Method",
+                &mut settings.method,
+                &WrapMethod::ALL,
+                WrapMethod::name,
+            );
+            if settings.method != WrapMethod::NearestVertex {
+                filter_choice(
+                    ui,
+                    "Snap Mode",
+                    &mut settings.snap,
+                    &WrapSnap::ALL,
+                    WrapSnap::name,
+                );
+            }
+            fields.property_number(
+                ui,
+                "Offset",
+                &mut settings.offset,
+                0.,
+                -1000.0..=1000.,
+                (0.01, 4, " m"),
+            );
+            if settings.method == WrapMethod::Project {
+                filter_choice(
+                    ui,
+                    "Project Axis",
+                    &mut settings.axis,
+                    &ProjectAxis::ALL,
+                    ProjectAxis::name,
+                );
+                filter_choice(
+                    ui,
+                    "Direction",
+                    &mut settings.direction,
+                    &ProjectDirection::ALL,
+                    ProjectDirection::name,
+                );
+                fields.property_number(
+                    ui,
+                    "Limit",
+                    &mut settings.limit,
+                    0.,
+                    0.0..=10000.,
+                    (0.01, 4, " m"),
+                );
+            }
+            Frame::NONE.inner_margin(Margin::symmetric(19,3)).show(ui,|ui|{
+                ui.weak(if settings.method==WrapMethod::Project {
+                    "Project uses Source’s local axes or vertex normals. A limit of 0 allows any distance."
+                } else {
+                    "Source wraps onto Target. Connect a Vertex Attribute from Source to control influence."
+                });
+            });
+        }),
+        Kind::MeshDeform(settings) => section(ui, "Mesh Deform", |ui| {
+            fields.property_number(
+                ui,
+                "Strength",
+                &mut settings.strength,
+                crate::modeling::MeshDeform::default().strength,
+                -10.0..=10.,
+                (0.01, 3, ""),
+            );
+            Frame::NONE.inner_margin(Margin::symmetric(19, 3)).show(ui, |ui| {
+                ui.weak("Enclose Deform in a closed Source cage. Edit the same cage for Target. The optional Vertex Attribute on Deform controls influence.");
+            });
+        }),
         Kind::SurfaceDeform(settings) => section(ui, "Surface Deform", |ui| {
             let defaults = crate::modeling::SurfaceDeform::default();
             fields.property_number(
@@ -53,7 +258,7 @@ pub(super) fn properties(
                 (0.05, 2, ""),
             );
             Frame::NONE.inner_margin(Margin::symmetric(19, 3)).show(ui, |ui| {
-                ui.weak("Deform follows the change from Source to Target. Lower falloff softens bends.");
+                ui.weak("Paint a Float Vertex Attribute on Deform to vary Strength. Unpainted vertices stay fixed when connected.");
             });
         }),
         Kind::Subset => section(ui, "Subset", |ui| {
@@ -345,26 +550,84 @@ pub(super) fn properties(
     }
     section(ui, "Result", |ui| {
         let node = graph.get(id).unwrap();
-        if matches!(node.kind, Kind::SurfaceDeform(_)) {
+        if node.kind.weighted_deform() {
+            let wrap = matches!(node.kind, Kind::Shrinkwrap(_));
+            let smooth = node.kind.smoothing();
             let result = graph.evaluate_node(id);
-            if let Some(message) = graph.models.error(id, 0) {
+            let mask = graph.modifier_mask(node);
+            if let Some(message) = mask
+                .as_ref()
+                .err()
+                .copied()
+                .or_else(|| graph.models.error(id, 0))
+            {
                 Frame::NONE
                     .inner_margin(Margin::symmetric(19, 3))
                     .show(ui, |ui| {
                         ui.colored_label(PINK, message);
                         if !result.parts.is_empty() {
-                            ui.weak("The Deform mesh is unchanged.");
+                            ui.weak(if wrap {
+                                "The Source mesh is unchanged."
+                            } else if smooth {
+                                "The input mesh is unchanged."
+                            } else {
+                                "The Deform mesh is unchanged."
+                            });
                         }
                     });
             } else {
-                let field = property(ui, "Bound vertices");
+                let total = result.counts().0 as usize;
+                let (title, bound) = match node.kind {
+                    _ if smooth => ("Smoothed vertices", graph.models.smoothed_count(id)),
+                    Kind::Shrinkwrap(_) => ("Wrapped vertices", graph.models.shrinkwrap_count(id)),
+                    _ => (
+                        "Bound vertices",
+                        graph.models.cage_bound_count(id).unwrap_or(total),
+                    ),
+                };
+                let field = property(ui, title);
                 right(
                     ui.painter(),
                     field.right_center(),
-                    result.counts().0.to_string(),
+                    bound.to_string(),
                     14.,
                     TEXT,
                 );
+                if matches!(node.kind, Kind::MeshDeform(_)) && bound < total {
+                    let field = property(ui, "Outside cage");
+                    right(
+                        ui.painter(),
+                        field.right_center(),
+                        format!("{} fixed", total - bound),
+                        14.,
+                        if bound == 0 { PINK } else { MUTED },
+                    );
+                }
+                if smooth {
+                    let field = property(ui, "Fixed vertices");
+                    right(
+                        ui.painter(),
+                        field.right_center(),
+                        (total - bound).to_string(),
+                        14.,
+                        TEXT,
+                    );
+                } else if let Ok(Some(mask)) = mask {
+                    let weighted: usize = result
+                        .parts
+                        .iter()
+                        .filter_map(|p| mask.parts.get(&p.key))
+                        .map(|part| part.elements.len())
+                        .sum();
+                    let field = property(ui, "Weighted vertices");
+                    right(
+                        ui.painter(),
+                        field.right_center(),
+                        weighted.to_string(),
+                        14.,
+                        TEXT,
+                    );
+                }
             }
             return;
         }

@@ -50,7 +50,7 @@ impl ModelCache {
             return false;
         }
         let first = indices[0];
-        let tracking = !node.attributes.is_empty();
+        let tracking = self.tracking(node);
         let matches = cache.get(&node.id).is_some_and(|c| {
             c.tracking == tracking
                 && c.settings == node.kind
@@ -105,9 +105,110 @@ impl ModelCache {
     }
 }
 
+// Bake and cross-part modeling use the same world-space geometry. Reverse
+// mirrored boundaries and their UVs together, retaining n-gons and loose edges.
+fn world_mesh(scene: &Scene, mesh: &Mesh) -> Result<ObjMesh, &'static str> {
+    let mut out = OutputMesh::new(mesh.vertices.len(), mesh.faces.len(), None)?;
+    let textured = scene
+        .parts
+        .iter()
+        .any(|p| matches!(&p.shape,Primitive::Obj(Some(data)) if !data.uv_faces.is_empty()));
+    for range in crate::viewport::ranges(scene) {
+        let part = range.part;
+        let base = out.positions.len() as u32;
+        let len = range.len(Element::Vertex);
+        if let Some(spline) = &part.spline {
+            let controls = mesh.vertices[range.first..range.first + len]
+                .iter()
+                .map(|v| Vec3::from(v.position))
+                .collect::<Vec<_>>();
+            let mut path = spline.sample(&controls);
+            // A cyclic path repeats its start for drawing. Use one shared
+            // vertex at the seam in the actual mesh.
+            if spline.cyclic {
+                path.pop();
+            }
+            check_size(out.positions.len() + path.len(), mesh.faces.len())?;
+            for p in path {
+                let v = out.vertex(part.model.transform_point3(p));
+                if v > base {
+                    out.loose.push([v - 1, v]);
+                }
+            }
+            let end = out.positions.len() as u32 - 1;
+            if spline.cyclic && end > base + 1 {
+                out.loose.push([end, base]);
+            }
+            continue;
+        }
+        let src = match &part.shape {
+            Primitive::Obj(Some(m)) => Some(m.as_ref()),
+            _ => None,
+        };
+        let uv_base = out.uv.len() as u32;
+        let mirror = part.model.determinant() < 0.;
+        check_size(out.positions.len() + len, mesh.faces.len())?;
+        for v in &mesh.vertices[range.first..range.first + len] {
+            out.vertex(part.model.transform_point3(v.position.into()));
+        }
+        if let Some(m) = src {
+            out.uv.extend_from_slice(&m.uv);
+            out.loose
+                .extend(m.topology.loose.iter().map(|edge| edge.map(|v| base + v)));
+        }
+        for i in 0..range.len(Element::Face) {
+            let mut face = Polygon::from_slice(mesh.faces.get(range.face + i));
+            if base != range.first as u32 {
+                for vertex in &mut face {
+                    *vertex = *vertex - range.first as u32 + base;
+                }
+            }
+            if mirror {
+                face[1..].reverse();
+            }
+            out.faces.push(face);
+            if textured {
+                let mut uv = OutputMesh::tex_face(src, i);
+                for t in uv.iter_mut().flatten() {
+                    *t += uv_base;
+                }
+                if mirror {
+                    uv[1..].reverse();
+                }
+                out.tex_faces.push(uv);
+            }
+        }
+    }
+    out.finish()
+}
+
+pub(crate) fn bake_mesh(scene: &Scene) -> Result<Arc<ObjMesh>, &'static str> {
+    // The positions of an already evaluated mesh are immutable. A standalone
+    // snapshot can share those buffers without retaining any graph links.
+    if let [part] = scene.parts.as_slice()
+        && let Primitive::Obj(Some(data)) = &part.shape
+        && data.path.as_os_str().is_empty()
+        && !data.positions.is_empty()
+        && part.spline.is_none()
+        && part.model == glam::Mat4::IDENTITY
+        && part.deformations.is_empty()
+    {
+        return Ok(data.clone());
+    }
+    let count = scene
+        .parts
+        .iter()
+        .map(|p| p.shape.counts().0 as usize)
+        .sum();
+    check_size(count, 0)?;
+    if count == 0 {
+        return Err("The selected outputs have no geometry to bake.");
+    }
+    let mesh = MeshCache::default().update(scene, None);
+    world_mesh(scene, &mesh).map(Arc::new)
+}
+
 // Assemble one shared vertex space before connecting or welding vertices.
-// Apply pending element deformations before each part's model
-// matrix, and reverse mirrored boundaries and their UVs together.
 fn combine(parts: &[(usize, Part)], kind: &Kind, mask: Option<&Attribute>) -> Output {
     let count: usize = parts.iter().map(|(_, p)| p.shape.counts().0 as usize).sum();
     check_size(count, 0)?;
@@ -115,25 +216,12 @@ fn combine(parts: &[(usize, Part)], kind: &Kind, mask: Option<&Attribute>) -> Ou
         parts: parts.iter().map(|(_, p)| p.clone()).collect(),
     };
     let mesh = MeshCache::default().update(&scene, None);
-    let mut out = OutputMesh::new(count, mesh.faces.len(), None)?;
-    let textured = parts
-        .iter()
-        .any(|(_, p)| matches!(&p.shape,Primitive::Obj(Some(data)) if !data.uv_faces.is_empty()));
     let mut targets = Vec::new();
     let mut selected_edges = ahash::HashSet::default();
     let mut endpoints = [None; 2];
     for ((part_index, part), range) in parts.iter().zip(crate::viewport::ranges(&scene)) {
         let base = range.first as u32;
-        let src = match &part.shape {
-            Primitive::Obj(Some(m)) => Some(m.as_ref()),
-            _ => None,
-        };
-        let uv_base = out.uv.len() as u32;
-        let mirror = part.model.determinant() < 0.;
         let len = range.len(Element::Vertex);
-        for v in &mesh.vertices[range.first..range.first + len] {
-            out.vertex(part.model.transform_point3(v.position.into()));
-        }
         if let Some(attribute) = mask {
             let selection = &attribute.parts[&part.key];
             if matches!(kind, Kind::Fill(_) | Kind::BridgeEdgeLoops(_))
@@ -162,30 +250,8 @@ fn combine(parts: &[(usize, Part)], kind: &Kind, mask: Option<&Attribute>) -> Ou
                 }
             }
         }
-        if let Some(m) = src {
-            out.uv.extend_from_slice(&m.uv);
-            out.loose
-                .extend(m.topology.loose.iter().map(|edge| edge.map(|v| base + v)));
-        }
-        for i in 0..range.len(Element::Face) {
-            let mut face = Polygon::from_slice(mesh.faces.get(range.face + i));
-            if mirror {
-                face[1..].reverse();
-            }
-            out.faces.push(face);
-            if textured {
-                let mut uv = OutputMesh::tex_face(src, i);
-                for t in uv.iter_mut().flatten() {
-                    *t += uv_base;
-                }
-                if mirror {
-                    uv[1..].reverse();
-                }
-                out.tex_faces.push(uv);
-            }
-        }
     }
-    let combined = Arc::new(out.finish()?);
+    let combined = Arc::new(world_mesh(&scene, &mesh)?);
     let mesh = Mesh::join(&[Primitive::Obj(Some(combined.clone()))]);
     let domain = if selected_edges.is_empty() {
         Element::Vertex

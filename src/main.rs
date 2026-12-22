@@ -120,7 +120,11 @@ impl Studio {
                     .filter(|node| self.graph.get(node.id).is_none())
                     .map(|node| node.id)
                     .collect();
-                if !restored.is_empty() {
+                let keep_selection = redo
+                    && restored
+                        .iter()
+                        .any(|&id| graph.get(id).is_some_and(|n| n.viewport_transform));
+                if !restored.is_empty() && !keep_selection {
                     self.selected = restored;
                     if let Some(&id) = self.selected.last()
                         && let Some(n) = graph.get(id)
@@ -128,7 +132,7 @@ impl Studio {
                         && let [Some(parent), Some(mask)] = n.inputs.as_slice()
                         && self.selected.contains(mask)
                     {
-                        if matches!(n.kind, graph::Kind::Transform(_)) {
+                        if matches!(n.kind, graph::Kind::Transform(_) | graph::Kind::MeshToCurve) {
                             self.objects.set_mode(graph, id, viewport::Mode::Object);
                         } else if self.objects.editing(*parent) {
                             self.objects.select_model_result(graph, id);
@@ -279,6 +283,23 @@ impl Studio {
             {
                 self.editor.duplicate(&mut self.graph, &mut self.selected);
             }
+            for (curve, title) in [(false, "Bake to Mesh"), (true, "Bake to Curve")] {
+                if ui
+                    .add_enabled(
+                        self.workspace != Workspace::Viewport && !self.selected.is_empty(),
+                        Button::new(title),
+                    )
+                    .clicked()
+                {
+                    self.editor.bake(
+                        ui.ctx(),
+                        &mut self.graph,
+                        &mut self.selected,
+                        &mut self.objects,
+                        curve,
+                    );
+                }
+            }
             if ui
                 .add_enabled(
                     !self.selected.is_empty(),
@@ -397,7 +418,7 @@ impl Studio {
             && self
                 .graph
                 .get(id)
-                .is_some_and(|n| matches!(n.kind, graph::Kind::Transform(_)))
+                .is_some_and(|n| matches!(n.kind, graph::Kind::Transform(_) | graph::Kind::Bone(_)))
         {
             "G  Move pivot     •     R  Rotate pivot     •     X Y Z  Lock axis     •     Tab  Object Mode"
         } else if self
@@ -425,9 +446,15 @@ impl Studio {
                     "B  Box    •    C  Circle    •    Shift + L  Lasso    •    L  Linked    •    H  Hide    •    Enter  Assign    •    Delete  Remove"
                 }
                 viewport::Mode::Object => {
-                    "Choose Edit Mode to assign values or Paint Mode to brush them onto the input mesh."
+                    "Choose Edit Mode to assign values or Paint Mode to brush them onto the input geometry."
                 }
             }
+        } else if self
+            .selected
+            .last()
+            .is_some_and(|&id| self.graph.is_curve(id) && self.objects.editing(id))
+        {
+            "Click  Select point     •     Shift + Click  Extend     •     G  Move     •     R  Rotate     •     S  Scale     •     Tab  Object Mode"
         } else if self
             .selected
             .last()
@@ -437,7 +464,11 @@ impl Studio {
         } else {
             "Click  Select     •     G  Move     •     R  Rotate     •     S  Scale     •     Tab  Edit Mode"
         };
-        let (hints, tint) = self.project.feedback(ui).unwrap_or((hints, MUTED));
+        let (hints, tint) = self
+            .editor
+            .bake_feedback(ui)
+            .or_else(|| self.project.feedback(ui))
+            .unwrap_or((hints, MUTED));
         label(p, start + vec2(16., 0.), hints, 12.5, tint);
         let name = right(
             p,
@@ -552,7 +583,7 @@ impl Studio {
         }
         if ui.rect_contains_pointer(nodes) {
             Some(
-                "Drag  Box select     •     Shift + Click  Toggle     •     Ctrl + Right drag  Cut wires     •     Middle drag  Pan     •     Tab or right click  Add",
+                "Drag  Box select     •     Shift + Click  Toggle     •     Ctrl + Right drag  Cut wires     •     Middle drag  Pan     •     Tab or right click  Add     •     Ctrl+B  Bake",
             )
         } else if ui.rect_contains_pointer(props) && !self.selected.is_empty() {
             if ui.ctx().text_edit_focused() {
@@ -688,6 +719,9 @@ impl eframe::App for Studio {
                 ui.spacing_mut().item_spacing.y = 3.;
                 ui.label("Ctrl+N starts a blank project. Ctrl+O opens a project. File lists recent projects.");
                 ui.label("Ctrl+S saves the project. Ctrl+Shift+S saves to a new .uv file.");
+                ui.strong("Node Editor");
+                ui.label("Ctrl+B bakes selected curves into a Curve, or mixed geometry into a Mesh.");
+                ui.label("Include an empty Mesh or Curve to fill it. The Bake arrow lets you choose the output.");
                 ui.strong("Node Properties");
                 ui.label("Hover over a parameter to copy with Ctrl+C, paste with Ctrl+V or reset with Backspace.");
                 ui.label("Click a numeric field and enter an expression such as (2 + 3) / 4 or sin(pi / 2).");
@@ -718,8 +752,11 @@ impl eframe::App for Studio {
                 ui.label("T selects Tweak, B selects Box and C selects Circle. Lasso uses Shift+L in Edit Mode and L in Object Mode.");
                 ui.label("Shift-drag adds and Ctrl-drag subtracts. Use [ and ] to resize the circle. Esc cancels a drag.");
                 ui.label("G moves, R rotates and S scales. X, Y or Z locks an axis. Shift excludes it.");
-                ui.label("On a Transform node, Object Mode changes its existing transform.");
-                ui.label("New Transform nodes start in Object Mode. In Edit Mode, G moves the pivot and R rotates it. S is disabled.");
+                ui.label("G, R and S keep the active node and mode. Repeating a selection reuses its Transform.");
+                ui.label("On a Transform or Bone, Object Mode changes its transform. In Edit Mode, G and R edit the pivot.");
+                ui.label("Bone Parent inherits a bone’s transform. Mesh Display supplies an optional custom shape.");
+                ui.label("Select a mesh and bones, add Automatic Weights, then add Bone Deform and click Pair by Name.");
+                ui.label("Preserve Volume reduces pinching at twisting joints. Use Edit Mode to adjust bone rest positions.");
                 ui.label("Repeat the axis to switch Global / Local. A third press clears the constraint.");
                 ui.label("Type a number or expression like 360/8. Tab advances to the next axis.");
                 ui.label("Shift+Tab toggles snapping. Hold Ctrl during a transform to invert it.");
@@ -745,6 +782,12 @@ impl eframe::App for Studio {
                 ui.label("Connect an Edge Attribute to Loop Cut to choose one or more rings.");
                 ui.label("Ctrl+F → Subset extracts selected faces. Add Apply Subset after editing to merge positions and choose which mesh controls the shared vertices.");
                 ui.label("Surface Deform transfers changes from Source to Target onto a third mesh. Select Source, Target and Deform in that order. Keep the first two meshes’ vertex indices and connectivity the same.");
+                ui.label("Mesh Deform uses a closed Source cage around Deform. Shape a matching Target cage to move vertices inside it. Exterior vertices stay fixed.");
+                ui.label("Connect a Vertex Attribute from Deform to the orange Influence input. A weight of 0 pins the vertex and 1 applies full Strength.");
+                ui.label("Shrinkwrap moves Source onto Target. Use a Vertex Attribute from Source to control influence. Project leaves vertices in place when they miss Target.");
+                ui.label("Smooth Mesh relaxes vertices along the enabled local axes. Connect a Vertex Attribute to control how far each vertex moves per iteration.");
+                ui.label("Laplacian Smooth uses Factor for the interior and Border for open edges. Set Border to zero to hold the outline. Preserve Volume compensates for shrinkage on closed shells.");
+                ui.label("Place Corrective Smooth after a deformation. Only Smooth previews the relaxed surface. Scale controls how much detail is restored from the rest shape.");
                 ui.label("Subdivision smooths with Catmull-Clark. Choose Simple to keep the original shape.");
                 ui.label("Right-click a wide orange output to expose an attribute. Click the new socket to preview its weights.");
                 ui.label("Convert Attribute averages connected elements on a new domain.");
@@ -764,7 +807,7 @@ impl eframe::App for Studio {
                     "Click an eye to preview a node. Ctrl-click to show only that node.",
                 );
                 ui.label(
-                    "Join Mesh combines meshes on green and attributes on orange. Matching names and domains merge. Missing values are zero.",
+                    "Join Mesh and Join Curve combine geometry on green and attributes on orange. Matching names and domains merge. Missing values are zero.",
                 );
                 ui.label(
                     "Drag from an output to an input. Right-click a socket or use × in Connections to disconnect a wire.",

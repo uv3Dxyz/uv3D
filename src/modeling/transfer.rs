@@ -3,9 +3,28 @@
 //! because rebuilding a polygon mesh can reorder even untouched edges.
 use super::*;
 use crate::{
-    graph::{AttributeType, SelectionPart},
+    graph::{AttributeType, Material, MaterialRange, SelectionPart},
     viewport::ranges,
 };
+
+mod stencil;
+use stencil::Stencil;
+
+// Reuse the same construction history for fast scalar masks and for lists
+// of weighted source indices (discrete, multidimensional and custom fields).
+pub(super) trait Sample:
+    Clone
+    + Default
+    + std::ops::Add<Output = Self>
+    + std::ops::AddAssign
+    + std::ops::Mul<f32, Output = Self>
+    + std::ops::Div<f32, Output = Self>
+    + std::iter::Sum
+{
+}
+impl Sample for f32 {}
+impl Sample for Vec3 {}
+impl Sample for Stencil {}
 
 #[derive(Default, Debug)]
 pub(super) struct Transfer {
@@ -44,59 +63,68 @@ impl OutputMesh {
 }
 
 impl Transfer {
-    fn vertex_values(&self, input: &[f32], count: usize) -> Vec<f32> {
+    fn vertex_values<T: Sample>(&self, input: &[T], count: usize) -> Vec<T> {
         if !self.reindex.is_empty() {
-            let mut values = vec![0.; count];
+            let mut values = vec![T::default(); count];
             let mut counts = vec![0u32; count];
-            for (&index, &value) in self.reindex.iter().zip(input) {
+            for (&index, value) in self.reindex.iter().zip(input) {
                 if index != u32::MAX {
-                    values[index as usize] += value;
+                    values[index as usize] += value.clone();
                     counts[index as usize] += 1;
                 }
             }
             for (value, n) in values.iter_mut().zip(counts) {
-                *value /= n.max(1) as f32;
+                *value = std::mem::take(value) / n.max(1) as f32;
             }
             return values;
         }
         let mut values = input.to_vec();
-        values.resize(count, 0.);
+        values.resize(count, T::default());
         for group in self.vertices.chunk_by(|a, b| a.0 == b.0) {
-            values[group[0].0 as usize] =
-                group.iter().map(|&(_, i, w)| input[i as usize] * w).sum();
+            values[group[0].0 as usize] = group
+                .iter()
+                .map(|&(_, i, w)| input[i as usize].clone() * w)
+                .sum();
         }
         for &(v, a, b, t) in &self.blends {
-            values[v as usize] = values[a as usize] * (1. - t) + values[b as usize] * t;
+            values[v as usize] =
+                values[a as usize].clone() * (1. - t) + values[b as usize].clone() * t;
         }
         values
     }
 
-    fn face_values(&self, input: &[f32], count: usize) -> Vec<f32> {
+    fn face_values<T: Sample>(&self, input: &[T], count: usize) -> Vec<T> {
         let mut values = input.to_vec();
-        values.resize(count, 0.);
+        values.resize(count, T::default());
         for (i, &(start, src)) in self.faces.iter().enumerate() {
             let end = self.faces.get(i + 1).map_or(count, |p| p.0 as usize);
-            values[start as usize..end].fill(input.get(src as usize).copied().unwrap_or(0.));
+            values[start as usize..end].fill(input.get(src as usize).cloned().unwrap_or_default());
         }
         for group in self.extra_faces.chunk_by(|a, b| a.0 == b.0) {
             let v = &mut values[group[0].0 as usize];
-            *v = (*v
+            *v = (std::mem::take(v)
                 + group
                     .iter()
-                    .map(|&(_, src)| input[src as usize])
-                    .sum::<f32>())
+                    .map(|&(_, src)| input[src as usize].clone())
+                    .sum::<T>())
                 / (1 + group.len()) as f32;
         }
         values
     }
 
-    fn edge_values(&self, mesh: &Mesh, input: &[f32], out: &ObjMesh, kind: &Kind) -> Vec<f32> {
-        let mut edges = ahash::HashMap::<_, (f32, u32)>::default();
-        for (&edge, &value) in mesh.edges.as_chunks::<2>().0.iter().zip(input) {
+    fn edge_values<T: Sample>(
+        &self,
+        mesh: &Mesh,
+        input: &[T],
+        out: &ObjMesh,
+        kind: &Kind,
+    ) -> Vec<T> {
+        let mut edges = ahash::HashMap::<_, (T, u32)>::default();
+        for (&edge, value) in mesh.edges.as_chunks::<2>().0.iter().zip(input) {
             let [a, b] = edge.map(|v| self.reindex.get(v as usize).copied().unwrap_or(v));
             if a != b && a != u32::MAX && b != u32::MAX {
                 let (total, count) = edges.entry(pair(a, b)).or_default();
-                *total += value;
+                *total += value.clone();
                 *count += 1;
             }
         }
@@ -117,10 +145,10 @@ impl Transfer {
             for group in self.vertices.chunks_exact(2 * cut.cuts as usize) {
                 let (start, a, _) = group[0];
                 let b = group[1].1;
-                let weight = edges.get(&pair(a, b)).copied().unwrap_or_default();
+                let weight = edges.get(&pair(a, b)).cloned().unwrap_or_default();
                 let mut last = a;
                 for v in start..start + cut.cuts {
-                    edges.insert(pair(last, v), weight);
+                    edges.insert(pair(last, v), weight.clone());
                     last = v;
                 }
                 edges.insert(pair(last, b), weight);
@@ -133,20 +161,20 @@ impl Transfer {
                 let key = pair(origin[a as usize], origin[b as usize]);
                 edges
                     .get(&key)
-                    .map_or(0., |&(sum, n)| sum / n.max(1) as f32)
+                    .map_or_else(T::default, |(sum, n)| sum.clone() / (*n).max(1) as f32)
             })
             .collect()
     }
 }
 
 impl Generated {
-    fn interpolate(
+    fn interpolate<T: Sample>(
         &self,
         kind: &Kind,
         mut mesh: Arc<Mesh>,
         domain: Element,
-        mut input: Vec<f32>,
-    ) -> Vec<f32> {
+        mut input: Vec<T>,
+    ) -> Vec<T> {
         if let Kind::Subdivision(settings) = kind {
             for step in self.transfer.levels.iter().chain([&self.mesh]) {
                 input = subdivision::interpolate(&mesh, step, settings.method, domain, &input);
@@ -168,6 +196,85 @@ impl Generated {
     }
 }
 
+// A material belongs to an island. Follow the source of each generated
+// vertex, never average material IDs as if they were numeric attributes.
+#[derive(Debug)]
+pub(super) struct MaterialMap {
+    original: Material,
+    ranges: Arc<[MaterialRange]>,
+    first: Material,
+    mapped: Arc<[MaterialRange]>,
+}
+
+impl MaterialMap {
+    pub(super) fn matches(&self, part: &Part) -> bool {
+        self.original == part.material && self.ranges == part.material_ranges
+    }
+
+    pub(super) fn apply(&self, part: &mut Part) {
+        part.material = self.first;
+        part.material_ranges = self.mapped.clone();
+    }
+
+    pub(super) fn new(part: &Part, kind: &Kind, generated: &Generated) -> Self {
+        let history = &generated.transfer;
+        let mut source = (0..part.shape.counts().0).collect::<Vec<_>>();
+        let count = generated.mesh.positions.len();
+        if let Kind::Subdivision(_) = kind {
+            // Each step appends one point per edge, then one per face.
+            if let Primitive::Obj(Some(input)) = &part.shape {
+                for step in std::iter::once(input).chain(&history.levels) {
+                    for &[a, _] in &step.topology.edges {
+                        source.push(source[a as usize]);
+                    }
+                    for face in &step.topology.faces {
+                        source.push(source[face[0] as usize]);
+                    }
+                }
+            }
+        } else if !history.reindex.is_empty() {
+            source = vec![0; count];
+            for (i, &v) in history.reindex.iter().enumerate().rev() {
+                if v != u32::MAX {
+                    source[v as usize] = i as u32;
+                }
+            }
+        } else {
+            source.resize(count, 0);
+            for &(v, from, _) in history.vertices.iter().rev() {
+                source[v as usize] = from;
+            }
+            for &(v, a, _, _) in &history.blends {
+                source[v as usize] = source[a as usize];
+            }
+        }
+        let ranges = &part.material_ranges;
+        let material = |v| match ranges.partition_point(|r| r.start <= v) {
+            0 => part.material,
+            i => ranges[i - 1].material,
+        };
+        let first = source.first().copied().map_or(part.material, material);
+        let mut previous = first;
+        let mut mapped = Vec::new();
+        for (i, v) in source.into_iter().enumerate().skip(1) {
+            let m = material(v);
+            if m != previous {
+                mapped.push(MaterialRange {
+                    start: i as u32,
+                    material: m,
+                });
+                previous = m;
+            }
+        }
+        Self {
+            original: part.material,
+            ranges: ranges.clone(),
+            first,
+            mapped: mapped.into(),
+        }
+    }
+}
+
 impl ModelCache {
     pub(crate) fn transfer(
         &self,
@@ -179,6 +286,7 @@ impl ModelCache {
         let mut result = Attribute {
             domain: data.domain,
             data_type: data.data_type,
+            settings: data.settings.clone(),
             individual_pivot: data.individual_pivot,
             ..Default::default()
         };
@@ -225,6 +333,27 @@ impl ModelCache {
             } else {
                 Arc::default()
             };
+            if !data.legacy_weights() {
+                let input = ranges(&source)
+                    .flat_map(|r| {
+                        (0..r.len(data.domain)).map(move |i| data.field(&r.part.key, i as u32))
+                    })
+                    .collect::<Vec<_>>();
+                let history = g.interpolate(
+                    &node.kind,
+                    mesh,
+                    data.domain,
+                    (0..input.len()).map(Stencil::source).collect(),
+                );
+                let values = history
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, s)| (i as u32, s.sample(data, &input)));
+                if let Some(part) = SelectionPart::from_field(range, &output, data, values) {
+                    result.parts.insert(key.clone(), part);
+                }
+                continue;
+            }
             let mut input = Vec::new();
             for r in ranges(&source) {
                 let start = input.len();
@@ -245,7 +374,7 @@ impl ModelCache {
                             0.
                         }
                     }
-                    AttributeType::Float => w.clamp(0., 1.),
+                    _ => w.clamp(0., 1.),
                 };
                 (i as u32, value)
             });

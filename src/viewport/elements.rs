@@ -1,6 +1,9 @@
 use crate::{
     geometry::{Hidden, Mesh, Primitive},
-    graph::{Attribute, Deformation, Element, Island, MeshKey, NodeId, Part, Scene, SelectionPart},
+    graph::{
+        Attribute, AttributeType, Deformation, Element, Island, MeshKey, NodeId, Part, Scene,
+        SelectionPart, Value,
+    },
 };
 use glam::{Mat4, Vec3};
 use std::{
@@ -10,6 +13,7 @@ use std::{
 
 pub type Selection = BTreeMap<MeshKey, BTreeSet<u32>>;
 pub type Values = BTreeMap<MeshKey, BTreeMap<u32, f32>>;
+pub type FieldChanges = BTreeMap<MeshKey, BTreeMap<u32, Value>>;
 
 #[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Edit {
@@ -238,13 +242,49 @@ impl SelectionPart {
         domain: Element,
         entries: impl Iterator<Item = (u32, f32)>,
     ) -> Option<Self> {
+        Self::pack(range, mesh, domain, entries.filter(|p| p.1 > 0.))
+    }
+
+    pub(crate) fn from_field(
+        range: Range<'_>,
+        mesh: &Mesh,
+        field: &Attribute,
+        entries: impl Iterator<Item = (u32, Value)>,
+    ) -> Option<Self> {
+        let mut payload = Vec::new();
+        let entries = entries.filter_map(|(i, value)| {
+            let v = field.sanitize(value);
+            if v == field.settings.default_value {
+                return None;
+            }
+            let weight = if field.data_type.scalar() {
+                v.scalar()
+            } else {
+                1.
+            };
+            if !matches!(
+                field.data_type,
+                AttributeType::Boolean | AttributeType::Float
+            ) {
+                payload.push(v);
+            }
+            Some((i, weight))
+        });
+        let mut result = Self::pack(range, mesh, field.domain, entries)?;
+        result.payload = crate::graph::Payload::pack(field.data_type, payload);
+        Some(result)
+    }
+
+    fn pack(
+        range: Range<'_>,
+        mesh: &Mesh,
+        domain: Element,
+        entries: impl Iterator<Item = (u32, f32)>,
+    ) -> Option<Self> {
         let mut elements = Vec::new();
         let mut values = Vec::new();
         for (index, weight) in entries {
-            if weight <= 0. {
-                continue;
-            }
-            if weight < 1. || !values.is_empty() {
+            if weight != 1. || !values.is_empty() {
                 if values.is_empty() {
                     values.resize(elements.len(), 1.);
                 }
@@ -324,16 +364,42 @@ impl Attribute {
         result
     }
 
-    pub fn write(&mut self, scene: &Scene, mesh: &Mesh, id: NodeId, mut changes: Values) {
+    pub fn write(&mut self, scene: &Scene, mesh: &Mesh, id: NodeId, changes: Values) {
+        self.write_values(
+            scene,
+            mesh,
+            id,
+            changes
+                .into_iter()
+                .map(|(key, values)| {
+                    (
+                        key,
+                        values.into_iter().map(|(i, w)| (i, w.into())).collect(),
+                    )
+                })
+                .collect(),
+        );
+    }
+
+    pub fn write_values(
+        &mut self,
+        scene: &Scene,
+        mesh: &Mesh,
+        id: NodeId,
+        mut changes: FieldChanges,
+    ) {
         for r in ranges(scene).filter(|r| r.part.owner == id) {
             let key = &r.part.key;
             let Some(values) = changes.remove(key) else {
                 continue;
             };
             // Merge a brush dab with the prior sorted mask in one pass. A
-            // zero in the new stream explicitly erases the old value.
+            // default in the new stream explicitly erases the old value.
             let old = self.parts.get(key);
-            let mut before = old.into_iter().flat_map(SelectionPart::entries).peekable();
+            let mut before = old
+                .into_iter()
+                .flat_map(SelectionPart::typed_entries)
+                .peekable();
             let mut after = values.into_iter().peekable();
             let merged = std::iter::from_fn(move || match (before.peek(), after.peek()) {
                 (Some((a, _)), Some((b, _))) if a == b => {
@@ -344,7 +410,7 @@ impl Attribute {
                 (_, Some(_)) => after.next(),
                 _ => before.next(),
             });
-            match SelectionPart::from_sorted(r, mesh, self.domain, merged) {
+            match SelectionPart::from_field(r, mesh, self, merged) {
                 Some(part) => {
                     self.parts.insert(key.clone(), part);
                 }
@@ -356,6 +422,51 @@ impl Attribute {
         if let Some(pivot) = self.individual_pivot {
             self.group_islands(scene, mesh, id, pivot);
         }
+    }
+
+    // Only the mask consumer sees a normalized projection. Keep raw values,
+    // including explicit zero overrides of a nonzero default, on the source.
+    pub fn needs_projection(&self) -> bool {
+        self.settings.default_value != Value::Number(0.)
+            || !self.data_type.scalar()
+            || self.data_type == AttributeType::Integer
+            || !self.settings.clamp
+            || self.settings.min < 0.
+            || self.settings.max > 1.
+    }
+
+    pub(crate) fn projected(&self, scene: &Scene, owner: NodeId) -> Self {
+        let mut mask = Self {
+            domain: self.domain,
+            data_type: AttributeType::Float,
+            ..Default::default()
+        };
+        let mesh = if self.domain != Element::Vertex || self.individual_pivot.is_some() {
+            MeshCache::default().update(scene, None)
+        } else {
+            Arc::default()
+        };
+        for r in ranges(scene) {
+            let mut dense =
+                vec![self.settings.default_value.scalar().clamp(0., 1.); r.len(self.domain)];
+            if let Some(part) = self.parts.get(&r.part.key) {
+                for (i, w) in part.entries() {
+                    dense[i as usize] = w.clamp(0., 1.);
+                }
+            }
+            if let Some(values) = SelectionPart::from_sorted(
+                r,
+                &mesh,
+                self.domain,
+                dense.into_iter().enumerate().map(|(i, v)| (i as u32, v)),
+            ) {
+                mask.parts.insert(r.part.key.clone(), values);
+            }
+        }
+        if let Some(pivot) = self.individual_pivot {
+            mask.group_islands(scene, &mesh, owner, pivot);
+        }
+        mask
     }
 
     // Keep offsets relative to the original transform pivot when editing a mask.
@@ -455,6 +566,7 @@ impl Edit {
 #[derive(Default)]
 pub struct MeshCache {
     shapes: Vec<Primitive>,
+    material_ranges: Vec<Arc<[crate::graph::MaterialRange]>>,
     base: Arc<Mesh>,
     layers: Vec<Vec<Deformation>>,
     marked: Vec<u32>,
@@ -520,30 +632,49 @@ impl MeshCache {
         if !overlays {
             mesh.highlights.clear();
         }
+        let default = attribute.display_sample(&attribute.settings.default_value);
         for vertex in &mut mesh.vertices {
-            vertex.weight = 0.;
+            (vertex.weight, vertex.preview) = default;
         }
         if attribute.domain == Element::Edge {
             // A wider orange strip under a painted edge keeps selection visible.
             mesh.edge_weights.resize(mesh.highlights.len() / 2, -2.);
+            mesh.edge_colors.resize(mesh.highlights.len() / 2, [0; 4]);
         }
         let mut face_indices = (attribute.domain == Element::Face && !attribute.parts.is_empty())
             .then(|| Arc::make_mut(&mut mesh.indices));
         for r in ranges(scene) {
-            let Some(part) = attribute.parts.get(&r.part.key) else {
-                continue;
-            };
-            for (index, weight) in part.entries() {
+            let part = attribute.parts.get(&r.part.key);
+            if attribute.domain == Element::Edge && default != (0., [0; 4]) {
+                for i in 0..r.len(Element::Edge) {
+                    if r.hidden(&source, Element::Edge, i)
+                        || part.is_some_and(|p| p.elements.binary_search(&(i as u32)).is_ok())
+                    {
+                        continue;
+                    }
+                    let [a, b] = r.edge_vertices(&source, i);
+                    mesh.highlights.extend([a as u32, b as u32]);
+                    mesh.edge_weights.push(default.0);
+                    mesh.edge_colors.push(default.1);
+                }
+            }
+            let Some(part) = part else { continue };
+            for (index, value) in part.typed_entries() {
+                let (weight, tint) = attribute.display_sample(&value);
                 let i = index as usize;
                 if r.hidden(&source, attribute.domain, i) {
                     continue;
                 }
                 match attribute.domain {
-                    Element::Vertex => mesh.vertices[r.first + i].weight = weight,
+                    Element::Vertex => {
+                        let v = &mut mesh.vertices[r.first + i];
+                        (v.weight, v.preview) = (weight, tint);
+                    }
                     Element::Edge => {
                         let [a, b] = r.edge_vertices(&source, i);
                         mesh.highlights.extend([a as u32, b as u32]);
                         mesh.edge_weights.push(weight);
+                        mesh.edge_colors.push(tint);
                     }
                     Element::Face => {
                         let face = r.face + i;
@@ -551,7 +682,7 @@ impl MeshCache {
                         let corners = source.faces.get(face);
                         for &v in corners {
                             let mut vertex = source.vertices[v as usize];
-                            vertex.weight = weight;
+                            (vertex.weight, vertex.preview) = (weight, tint);
                             mesh.vertices.push(vertex);
                         }
                         let layout = Arc::make_mut(&mut mesh.faces);
@@ -615,7 +746,12 @@ impl MeshCache {
     }
 
     pub fn update(&mut self, scene: &Scene, editing: Option<(NodeId, &Arc<Edit>)>) -> Arc<Mesh> {
-        let rebuild = !scene.parts.iter().map(|p| &p.shape).eq(self.shapes.iter());
+        let rebuild = !scene.parts.iter().map(|p| &p.shape).eq(self.shapes.iter())
+            || !scene
+                .parts
+                .iter()
+                .map(|p| &p.material_ranges)
+                .eq(&self.material_ranges);
         let deformed = !scene.parts.iter().map(|p| &p.deformations).eq(&self.layers);
         if !rebuild
             && !deformed
@@ -647,7 +783,27 @@ impl MeshCache {
             self.preview = None;
             self.visible = None;
             self.shapes = scene.parts.iter().map(|p| p.shape.clone()).collect();
-            self.base = Arc::new(Mesh::join(&self.shapes));
+            self.material_ranges = scene
+                .parts
+                .iter()
+                .map(|p| p.material_ranges.clone())
+                .collect();
+            let mut base = Mesh::join(&self.shapes);
+            // Extra uniforms follow all base part uniforms in renderer::paint.
+            let mut slot = scene.parts.len() as u32;
+            for r in ranges(scene) {
+                let mut end = r.len(Element::Vertex);
+                let spans = &r.part.material_ranges;
+                for (i, span) in spans.iter().enumerate().rev() {
+                    let start = (span.start as usize).min(end);
+                    for v in &mut base.vertices[r.first + start..r.first + end] {
+                        v.material_part = slot + i as u32;
+                    }
+                    end = start;
+                }
+                slot += spans.len() as u32;
+            }
+            self.base = Arc::new(base);
         }
         let mut marked = Vec::new();
         let mut domain = Element::Vertex;
@@ -687,22 +843,7 @@ impl MeshCache {
                 let mesh = Arc::make_mut(&mut self.mesh);
                 for r in ranges(scene) {
                     for op in &r.part.deformations {
-                        if !op.positions.is_empty() {
-                            for (&v, &p) in op.vertices.iter().zip(op.positions.iter()) {
-                                mesh.vertices[r.first + v as usize].position = p;
-                            }
-                            continue;
-                        }
-                        for (i, &v) in op.vertices.iter().enumerate() {
-                            let vertex = &mut mesh.vertices[r.first + v as usize];
-                            let start = Vec3::from(vertex.position);
-                            let end = op.matrix.transform_point3(start);
-                            vertex.position = match op.weights.get(i) {
-                                Some(&w) => start.lerp(end, w),
-                                None => end,
-                            }
-                            .into();
-                        }
+                        op.apply(&mut mesh.vertices[r.first..], |v| &mut v.position);
                     }
                 }
                 mesh.recompute_normals(|part| !self.layers[part].is_empty());

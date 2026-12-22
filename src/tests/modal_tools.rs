@@ -261,7 +261,7 @@ fn ctrl_tab_flick_picks_paint_on_connected_attributes_only() {
 }
 
 #[test]
-fn all_new_transforms_enter_object_mode_including_after_redo() {
+fn shortcuts_keep_the_active_edit_selection_and_reuse_its_transform_after_redo() {
     for key in [Key::G, Key::R, Key::S] {
         let mut h = selected_face();
         let cube = h.studio.selected[0];
@@ -269,7 +269,9 @@ fn all_new_transforms_enter_object_mode_including_after_redo() {
         h.key(Key::X, Modifiers::NONE);
         h.frame(vec![Event::Text("2".into())]);
         h.key(Key::Enter, Modifiers::NONE);
-        let id = h.studio.selected[0];
+        assert_eq!(h.studio.selected, [cube]);
+        assert_eq!(h.studio.objects.mode(cube), Mode::Edit);
+        let id = h.studio.graph.transform_output(cube);
         let node = h.studio.graph.get(id).unwrap();
         assert!(matches!(node.kind, Kind::Transform(_)));
         assert!(node.inputs[1].is_some());
@@ -278,13 +280,17 @@ fn all_new_transforms_enter_object_mode_including_after_redo() {
         assert_eq!(h.studio.selected, [cube]);
         assert_eq!(h.studio.objects.mode(cube), Mode::Edit);
         h.key(Key::Y, Modifiers::COMMAND);
-        assert_eq!(h.studio.selected, [id]);
-        assert_eq!(h.studio.objects.mode(id), Mode::Object);
+        assert_eq!(h.studio.selected, [cube]);
+        assert_eq!(h.studio.objects.mode(cube), Mode::Edit);
+        assert_eq!(h.studio.objects.count(), 1);
         let t = transforms::result(&h);
         transforms::begin(&mut h, Key::G, Key::Y, false);
         h.frame(vec![Event::Text("1".into())]);
         h.key(Key::Enter, Modifiers::NONE);
         let next = transforms::result(&h);
+        assert_eq!(h.studio.graph.transform_output(cube), id);
+        assert_eq!(h.studio.graph.nodes.len(), 3);
+        assert_eq!(h.studio.selected, [cube]);
         assert_eq!(t.pivot, next.pivot);
         assert_ne!(t.translation, next.translation);
     }

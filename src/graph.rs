@@ -1,10 +1,25 @@
+mod attributes;
+pub use attributes::{
+    AttributeSettings, AttributeType, Interpolation, Payload, Preset, Value, Visualization,
+};
+mod bake;
+mod bone;
+mod bone_deform;
+pub use bone::BoneSpace;
+pub use bone_deform::{BoneDeform, WeightField};
 mod cache;
+mod transforms;
+pub use bake::{BakedAttribute, MaterialRange, MeshData};
+mod splines;
 mod subset;
 mod transfer;
 
 use glam::{EulerRot, Mat4, Quat, Vec3};
 
-use crate::geometry::{Primitive, Tube};
+use crate::geometry::{
+    Primitive, Tube,
+    splines::{Curve, CurveDomain, CurvePrimitive, Spline, SplineType},
+};
 use crate::modeling::{
     Bevel, BridgeEdgeLoops, Delete, Dissolve, Extrude, Fill, GridFill, Inset, LoopCut, MAX_CUTS,
     MAX_LEVELS, MAX_SEGMENTS, Merge, ModelCache, PokeFaces, Solidify, Subdivision,
@@ -112,6 +127,12 @@ pub struct Material {
     pub smooth: bool,
 }
 
+impl Material {
+    pub fn valid(self) -> bool {
+        (0.0..=1.).contains(&self.roughness) && (0.0..=1.).contains(&self.metallic)
+    }
+}
+
 impl Default for Material {
     fn default() -> Self {
         Self {
@@ -163,16 +184,7 @@ impl Element {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum AttributeType {
-    #[default]
-    Boolean,
-    Float,
-}
-
-// Missing elements have value zero. Keep the original domain indices even
-// though Transform consumes the corresponding vertex weights.
+// The sparse, typed entries are independent of their derived transform mask.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(
     into = "crate::attribute_file::AttributeFile",
@@ -181,6 +193,7 @@ pub enum AttributeType {
 pub struct Attribute {
     pub domain: Element,
     pub data_type: AttributeType,
+    pub settings: AttributeSettings,
     pub individual_pivot: Option<Vec3>,
     pub parts: BTreeMap<MeshKey, SelectionPart>,
 }
@@ -189,22 +202,12 @@ impl Attribute {
     pub fn count(&self) -> usize {
         self.parts.values().map(|p| p.elements.len()).sum()
     }
-
-    pub fn set_type(&mut self, data_type: AttributeType) {
-        self.data_type = data_type;
-        if data_type == AttributeType::Boolean {
-            // Every nonzero value becomes true, preserving membership and islands.
-            for part in self.parts.values_mut() {
-                part.values = Arc::default();
-                part.weights = Arc::default();
-            }
-        }
-    }
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct SelectionPart {
     pub elements: Arc<[u32]>,
+    pub payload: attributes::Payload,
     pub vertices: Arc<[u32]>,
     // Parallel to elements and vertices respectively. Empty means all ones,
     // so Boolean masks need no additional per-element storage.
@@ -220,6 +223,7 @@ fn same_buffer<T: PartialEq>(a: &Arc<[T]>, b: &Arc<[T]>) -> bool {
 impl PartialEq for SelectionPart {
     fn eq(&self, other: &Self) -> bool {
         same_buffer(&self.elements, &other.elements)
+            && self.payload == other.payload
             && same_buffer(&self.vertices, &other.vertices)
             && same_buffer(&self.values, &other.values)
             && same_buffer(&self.weights, &other.weights)
@@ -228,6 +232,7 @@ impl PartialEq for SelectionPart {
 }
 
 impl SelectionPart {
+    #[cfg(test)]
     pub fn value(&self, element: u32) -> f32 {
         self.elements
             .binary_search(&element)
@@ -253,7 +258,7 @@ pub struct Deformation {
     pub vertices: Arc<[u32]>,
     pub weights: Arc<[f32]>,
     pub matrix: Mat4,
-    // Apply Subset writes absolute part-local coordinates. Keeping these
+    // Apply Subset and the deform nodes write part-local coordinates. Keeping these
     // in the edit stack preserves the original primitive and element IDs.
     pub positions: Arc<[[f32; 3]]>,
     radius: f32,
@@ -261,7 +266,27 @@ pub struct Deformation {
 }
 
 impl Deformation {
-    pub(crate) fn replace(vertices: Vec<u32>, positions: Vec<[f32; 3]>) -> Self {
+    // Replay the same local edits for viewport vertices and geometry modifiers.
+    pub(crate) fn apply<T>(&self, vertices: &mut [T], position: impl Fn(&mut T) -> &mut [f32; 3]) {
+        if !self.positions.is_empty() {
+            for (&id, &p) in self.vertices.iter().zip(self.positions.iter()) {
+                *position(&mut vertices[id as usize]) = p;
+            }
+            return;
+        }
+        for (i, &id) in self.vertices.iter().enumerate() {
+            let p = position(&mut vertices[id as usize]);
+            let start = Vec3::from(*p);
+            let end = self.matrix.transform_point3(start);
+            *p = match self.weights.get(i) {
+                Some(&w) => start.lerp(end, w),
+                None => end,
+            }
+            .into();
+        }
+    }
+
+    pub(crate) fn replace(vertices: impl Into<Arc<[u32]>>, positions: Vec<[f32; 3]>) -> Self {
         let radius = positions
             .iter()
             .map(|&p| Vec3::from(p).length_squared())
@@ -294,10 +319,12 @@ pub struct Part {
     pub key: MeshKey,
     pub deformations: Vec<Deformation>,
     pub shape: Primitive,
+    pub spline: Option<Arc<Spline>>,
     pub model: Mat4,
     // Accumulated object rotation stays orthonormal even after a zero scale.
     pub orientation: Quat,
     pub material: Material,
+    pub material_ranges: Arc<[MaterialRange]>,
 }
 
 #[derive(Default)]
@@ -311,6 +338,7 @@ enum Layer<'a> {
     Model(&'a Node, usize, Option<Cow<'a, Attribute>>),
 }
 
+#[derive(Clone, Copy)]
 enum Evaluation<'a> {
     Topology,
     Full(&'a [(NodeId, Transform)]),
@@ -353,15 +381,18 @@ impl Part {
             },
             deformations: Vec::new(),
             shape,
+            spline: None,
             model: Mat4::IDENTITY,
             orientation: Quat::IDENTITY,
             material,
+            material_ranges: Arc::default(),
         }
     }
 
     // Convert each masked transform into primitive space at its position in
     // the stack. Unmasked transforms can stay on the GPU as a single matrix.
     pub fn transform(&mut self, t: Transform, mask: Option<&Attribute>, depth: usize) {
+        let start = self.deformations.len();
         let basis = t.orientation.basis(self.orientation);
         let pivot = Vec3::from(t.pivot);
         if let Some(attribute) = mask {
@@ -401,21 +432,40 @@ impl Part {
         } else {
             let model = t.matrix(basis, pivot) * self.model;
             self.orientation = (t.world_rotation(basis) * self.orientation).normalize();
-            // Keep the remaining model invertible for subsequent masked edits.
-            // A flattened axis is baked into the vertices, preserving the origin.
-            if t.scale.contains(&0.) || model.determinant().abs() < 1e-12 {
-                self.model = Mat4::from_translation(model.w_axis.truncate());
-                self.deformations.push(Deformation {
-                    vertices: (0..self.shape.counts().0).collect(),
-                    weights: Arc::default(),
-                    matrix: self.model.inverse() * model,
-                    positions: Arc::default(),
-                    radius: 0.,
-                    same_layer: false,
-                });
-            } else {
-                self.model = model;
+            self.set_model(model, t.scale.contains(&0.));
+        }
+        // A baked transform also moves the Bézier handles in the anchor's basis.
+        if let Some(spline) = &mut self.spline
+            && spline.kind == SplineType::Bezier
+        {
+            for d in &self.deformations[start..] {
+                let points = &mut Arc::make_mut(spline).points;
+                for (i, &v) in d.vertices.iter().enumerate() {
+                    let p = &mut points[v as usize];
+                    let w = d.weights.get(i).copied().unwrap_or(1.);
+                    for offset in [&mut p.left, &mut p.right] {
+                        let dir = Vec3::from(*offset);
+                        *offset = dir.lerp(d.matrix.transform_vector3(dir), w).into();
+                    }
+                }
             }
+        }
+    }
+    // Keep the model invertible for normal transforms and masked edits.
+    // Bake a flattened axis into the vertices while preserving the origin.
+    fn set_model(&mut self, model: Mat4, flattened: bool) {
+        if flattened || model.determinant().abs() < 1e-12 {
+            self.model = Mat4::from_translation(model.w_axis.truncate());
+            self.deformations.push(Deformation {
+                vertices: (0..self.shape.counts().0).collect(),
+                weights: Arc::default(),
+                matrix: self.model.inverse() * model,
+                positions: Arc::default(),
+                radius: 0.,
+                same_layer: false,
+            });
+        } else {
+            self.model = model;
         }
     }
 }
@@ -574,6 +624,10 @@ impl MathOperation {
     }
 
     pub fn apply(self, a: f32, b: f32) -> f32 {
+        self.unbounded(a.into(), b.into()).clamp(0., 1.) as f32
+    }
+
+    pub fn unbounded(self, a: f64, b: f64) -> f64 {
         match self {
             Self::Add => a + b,
             Self::Subtract => a - b,
@@ -583,7 +637,6 @@ impl MathOperation {
             Self::Minimum => a.min(b),
             Self::Maximum => a.max(b),
         }
-        .clamp(0., 1.)
     }
 }
 
@@ -630,12 +683,28 @@ pub enum FilterOutput<'a> {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Kind {
     Source(Primitive),
+    Mesh(Option<MeshData>),
+    Spline(Arc<Spline>),
+    CurvePrimitive(CurvePrimitive),
+    Curve(Curve),
+    CurveAttribute(CurveDomain, Attribute),
     Transform(Transform),
+    Bone(Transform),
+    BoneDeform(BoneDeform),
+    AutomaticWeights,
     Material(Material),
     JoinMesh,
+    JoinCurve,
+    CurveToMesh { fill_caps: bool },
+    MeshToCurve,
     Subset,
     ApplySubset(crate::modeling::SharedVertices),
     SurfaceDeform(crate::modeling::SurfaceDeform),
+    MeshDeform(crate::modeling::MeshDeform),
+    Shrinkwrap(crate::modeling::Shrinkwrap),
+    SmoothMesh(crate::modeling::SmoothMesh),
+    LaplacianSmooth(crate::modeling::LaplacianSmooth),
+    CorrectiveSmooth(crate::modeling::CorrectiveSmooth),
     Subdivision(Subdivision),
     LoopCut(LoopCut),
     Extrude(Extrude),
@@ -664,18 +733,57 @@ pub enum Kind {
 }
 
 impl Kind {
+    pub fn deform(&self) -> bool {
+        matches!(self, Self::SurfaceDeform(_) | Self::MeshDeform(_))
+    }
+
+    pub fn smoothing(&self) -> bool {
+        matches!(
+            self,
+            Self::SmoothMesh(_) | Self::LaplacianSmooth(_) | Self::CorrectiveSmooth(_)
+        )
+    }
+
+    pub fn weighted_deform(&self) -> bool {
+        self.deform() || matches!(self, Self::Shrinkwrap(_)) || self.smoothing()
+    }
+
     fn allows_repeated_inputs(&self) -> bool {
-        matches!(self, Self::AttributeMath(_) | Self::SurfaceDeform(_))
+        matches!(self, Self::AttributeMath(_) | Self::CurveToMesh { .. }) || self.weighted_deform()
+    }
+
+    pub fn converts_geometry(&self) -> bool {
+        matches!(self, Self::CurveToMesh { .. } | Self::MeshToCurve)
+    }
+
+    fn input_curve_type(&self) -> Option<bool> {
+        match self {
+            Self::CurveToMesh { .. } => Some(true),
+            Self::MeshToCurve => Some(false),
+            _ => self.fixed_curve_type(),
+        }
     }
 
     pub fn transfers_attributes(&self) -> bool {
-        matches!(self, Self::Subdivision(_) | Self::JoinMesh)
-            || (self.masked_modifier() && !matches!(self, Self::Transform(_)))
+        matches!(
+            self,
+            Self::Subdivision(_) | Self::JoinMesh | Self::JoinCurve
+        ) || (self.masked_modifier()
+            && !matches!(self, Self::Transform(_) | Self::MeshToCurve)
+            && !self.smoothing())
     }
 
     pub fn mask_domain(&self) -> Option<Element> {
         match self {
-            Self::LoopCut(_) | Self::BridgeEdgeLoops(_) | Self::GridFill(_) => Some(Element::Edge),
+            Self::SurfaceDeform(_)
+            | Self::MeshDeform(_)
+            | Self::Shrinkwrap(_)
+            | Self::SmoothMesh(_)
+            | Self::LaplacianSmooth(_)
+            | Self::CorrectiveSmooth(_) => Some(Element::Vertex),
+            Self::LoopCut(_) | Self::BridgeEdgeLoops(_) | Self::GridFill(_) | Self::MeshToCurve => {
+                Some(Element::Edge)
+            }
             Self::TriangulateFaces(_)
             | Self::TrisToQuads(_)
             | Self::PokeFaces(_)
@@ -701,6 +809,10 @@ impl Kind {
         matches!(
             self,
             Self::Transform(_)
+                | Self::MeshToCurve
+                | Self::SmoothMesh(_)
+                | Self::LaplacianSmooth(_)
+                | Self::CorrectiveSmooth(_)
                 | Self::Subset
                 | Self::Extrude(_)
                 | Self::Inset(_)
@@ -735,6 +847,45 @@ impl Kind {
         )
     }
 
+    pub fn spline(kind: SplineType) -> Self {
+        Self::Spline(Arc::new(Spline::new(kind)))
+    }
+
+    pub fn curve_attribute(domain: CurveDomain) -> Self {
+        Self::CurveAttribute(
+            domain,
+            Attribute {
+                domain: Element::Vertex,
+                ..Default::default()
+            },
+        )
+    }
+
+    fn fixed_curve_type(&self) -> Option<bool> {
+        match self {
+            Self::Transform(_) | Self::Material(_) => None,
+            Self::Curve(_)
+            | Self::Spline(_)
+            | Self::CurvePrimitive(_)
+            | Self::JoinCurve
+            | Self::MeshToCurve
+            | Self::CurveAttribute(..) => Some(true),
+            _ => Some(false),
+        }
+    }
+
+    pub fn curve_domain(&self) -> Option<CurveDomain> {
+        if let Self::CurveAttribute(domain, _) = self {
+            Some(*domain)
+        } else {
+            None
+        }
+    }
+
+    pub fn spline_field(&self) -> bool {
+        matches!(self, Self::CurveAttribute(CurveDomain::Spline, _))
+    }
+
     pub fn attribute(domain: Element) -> Self {
         Self::Attribute(Attribute {
             domain,
@@ -759,7 +910,14 @@ impl Kind {
     pub fn name(&self) -> &'static str {
         match self {
             Self::Source(Primitive::Obj(_)) => "Load OBJ",
+            Self::Mesh(_) => "Mesh",
             Self::SaveObj(_) => "Save OBJ",
+            Self::Curve(_) => "Curve",
+            Self::Spline(s) => s.kind.name(),
+            Self::CurvePrimitive(CurvePrimitive::Circle { .. }) => "Curve Circle",
+            Self::CurvePrimitive(CurvePrimitive::Line { .. }) => "Curve Line",
+            Self::CurveAttribute(CurveDomain::Point, _) => "Point Attribute",
+            Self::CurveAttribute(CurveDomain::Spline, _) => "Spline Attribute",
             Self::Attribute(a) => a.domain.attribute_name(),
             Self::GetAttribute(_) => "Get Attribute",
             Self::SaveAttribute(n) => match n.domain.unwrap_or_default() {
@@ -781,11 +939,22 @@ impl Kind {
             Self::Source(Primitive::Tube(_)) => "Torus Knot",
             Self::Source(Primitive::Cube { .. }) => "Cube",
             Self::Transform(_) => "Transform",
+            Self::Bone(_) => "Bone",
+            Self::BoneDeform(_) => "Bone Deform",
+            Self::AutomaticWeights => "Automatic Weights",
             Self::Material(_) => "Material",
             Self::JoinMesh => "Join Mesh",
+            Self::JoinCurve => "Join Curve",
+            Self::CurveToMesh { .. } => "Curve to Mesh",
+            Self::MeshToCurve => "Mesh to Curve",
             Self::Subset => "Subset",
             Self::ApplySubset(_) => "Apply Subset",
             Self::SurfaceDeform(_) => "Surface Deform",
+            Self::MeshDeform(_) => "Mesh Deform",
+            Self::Shrinkwrap(_) => "Shrinkwrap",
+            Self::SmoothMesh(_) => "Smooth Mesh",
+            Self::LaplacianSmooth(_) => "Laplacian Smooth",
+            Self::CorrectiveSmooth(_) => "Corrective Smooth",
             Self::Subdivision(_) => "Subdivision",
             Self::LoopCut(_) => "Loop Cut",
             Self::Extrude(_) => "Extrude",
@@ -809,6 +978,8 @@ impl Kind {
             Self::Source(Primitive::Tube(tube)) => Self::Source(Primitive::Tube(tube.defaults())),
             Self::Source(Primitive::Cube { .. }) => Self::Source(Primitive::CUBE),
             Self::Transform(_) => Self::Transform(Transform::default()),
+            Self::Bone(_) => Self::Bone(Transform::default()),
+            Self::BoneDeform(_) => Self::BoneDeform(Default::default()),
             Self::Subdivision(_) => Self::Subdivision(Default::default()),
             Self::LoopCut(_) => Self::LoopCut(Default::default()),
             Self::Extrude(_) => Self::Extrude(Default::default()),
@@ -825,6 +996,11 @@ impl Kind {
             Self::Solidify(_) => Self::Solidify(Default::default()),
             Self::ApplySubset(_) => Self::ApplySubset(Default::default()),
             Self::SurfaceDeform(_) => Self::SurfaceDeform(Default::default()),
+            Self::MeshDeform(_) => Self::MeshDeform(Default::default()),
+            Self::Shrinkwrap(_) => Self::Shrinkwrap(Default::default()),
+            Self::SmoothMesh(_) => Self::SmoothMesh(Default::default()),
+            Self::LaplacianSmooth(_) => Self::LaplacianSmooth(Default::default()),
+            Self::CorrectiveSmooth(_) => Self::CorrectiveSmooth(Default::default()),
             Self::BridgeEdgeLoops(_) => Self::BridgeEdgeLoops(Default::default()),
             Self::Material(_) => Self::Material(Material::default()),
             Self::SmoothAttribute(_) => Self::SmoothAttribute(Smooth::default()),
@@ -833,9 +1009,22 @@ impl Kind {
             Self::AttributeMath(_) => Self::AttributeMath(Default::default()),
             Self::RemapAttribute(_) => Self::RemapAttribute(Default::default()),
             Self::InvertAttribute => Self::InvertAttribute,
+            Self::Spline(s) => Self::spline(s.kind),
+            Self::CurvePrimitive(CurvePrimitive::Circle { .. }) => {
+                Self::CurvePrimitive(CurvePrimitive::CIRCLE)
+            }
+            Self::CurvePrimitive(CurvePrimitive::Line { .. }) => {
+                Self::CurvePrimitive(CurvePrimitive::LINE)
+            }
+            Self::Curve(_) | Self::CurveAttribute(..) => self.clone(),
+            Self::CurveToMesh { .. } => Self::CurveToMesh { fill_caps: false },
             Self::JoinMesh
+            | Self::JoinCurve
+            | Self::MeshToCurve
+            | Self::AutomaticWeights
             | Self::Subset
             | Self::SaveObj(_)
+            | Self::Mesh(_)
             | Self::Source(Primitive::Obj(_))
             | Self::Attribute(_)
             | Self::SaveAttribute(_)
@@ -845,7 +1034,7 @@ impl Kind {
 
     pub fn attribute_data(&self) -> Option<&Attribute> {
         match self {
-            Self::Attribute(a) => Some(a),
+            Self::Attribute(a) | Self::CurveAttribute(_, a) => Some(a),
             Self::LoadAttribute(n) => n.file.as_ref().map(|loaded| &loaded.data),
             _ => None,
         }
@@ -853,7 +1042,7 @@ impl Kind {
 
     fn attribute_data_mut(&mut self) -> Option<&mut Attribute> {
         match self {
-            Self::Attribute(a) => Some(a),
+            Self::Attribute(a) | Self::CurveAttribute(_, a) => Some(a),
             Self::LoadAttribute(n) => n.file.as_mut().map(|loaded| &mut loaded.data),
             _ => None,
         }
@@ -873,6 +1062,10 @@ pub struct AttributeOutput {
     pub member: NodeId,
     pub name: String,
     pub domain: Element,
+    // Both curve domains use vertex weights internally. Keep the public
+    // domain on the pin even while its original contributor is unplugged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub curve_domain: Option<CurveDomain>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -898,6 +1091,11 @@ pub struct Node {
     pub attribute_name: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outputs: Vec<AttributeOutput>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub baked: Vec<BakedAttribute>,
+    // Viewport-created transforms can be redone without selecting the output.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub viewport_transform: bool,
     pub visible: bool,
 }
 
@@ -918,6 +1116,8 @@ impl Node {
             attributes: Vec::new(),
             attribute_name: String::new(),
             outputs: Vec::new(),
+            baked: Vec::new(),
+            viewport_transform: false,
             visible,
         };
         node.update_sockets();
@@ -927,10 +1127,24 @@ impl Node {
     // A group exposes one socket for all its links. Keep the underlying slots
     // stable: saved attributes identify joined mesh parts by their slot paths.
     pub fn group_input(&self) -> bool {
-        matches!(self.kind, Kind::JoinMesh)
+        matches!(self.kind, Kind::JoinMesh | Kind::JoinCurve)
+            || (matches!(self.kind, Kind::Curve(_)) && !self.inputs.is_empty())
+    }
+
+    fn accepts_attributes(&self, source: &Node) -> bool {
+        (self.kind.transfers_attributes() || self.bone_deform())
+            && (source.attribute() || source.attribute_output())
+            && self.kind.fixed_curve_type() == source.kind.fixed_curve_type()
+    }
+
+    pub fn attribute_output(&self) -> bool {
+        self.kind.transfers_attributes() || self.automatic_weights() || !self.baked.is_empty()
     }
 
     pub fn input_socket_count(&self) -> usize {
+        if self.bone_group() {
+            return 2 + usize::from(self.bone_deform());
+        }
         let base = if self.group_input() {
             1
         } else {
@@ -942,6 +1156,8 @@ impl Node {
     fn input_slot(&self, socket: usize) -> Option<usize> {
         if socket >= self.input_socket_count() || self.attribute_group(socket) {
             None
+        } else if self.bone_group() && socket == 1 {
+            Some(self.inputs.len() - 1)
         } else if self.group_input() {
             self.inputs.iter().position(Option::is_none)
         } else {
@@ -950,7 +1166,8 @@ impl Node {
     }
 
     pub fn attribute_group(&self, socket: usize) -> bool {
-        self.kind.transfers_attributes() && socket == self.input_socket_count() - 1
+        (self.kind.transfers_attributes() || self.bone_deform())
+            && socket == self.input_socket_count() - 1
     }
 
     pub fn links(&self) -> impl Iterator<Item = Connection> + '_ {
@@ -981,6 +1198,8 @@ impl Node {
     pub fn link_socket(&self, link: Connection) -> usize {
         if link.group {
             self.input_socket_count() - 1
+        } else if self.bone_group() && link.index > 0 {
+            1
         } else if self.group_input() {
             0
         } else {
@@ -998,8 +1217,22 @@ impl Node {
     }
 
     fn update_sockets(&mut self) {
+        if self.bone_group() {
+            // Slot zero is always the mesh. Keep one free bone slot at the end.
+            let mut first = true;
+            self.inputs
+                .retain(|v| std::mem::take(&mut first) || v.is_some());
+            self.inputs.push(None);
+            self.prune_pairs();
+        }
+        if self.kind.deform() {
+            self.inputs.resize(4, None);
+        }
         if self.kind.masked_modifier() || matches!(self.kind, Kind::AttributeMath(_)) {
             self.inputs.resize(2, None);
+        }
+        if matches!(self.kind, Kind::Curve(_)) && self.inputs.iter().all(Option::is_none) {
+            self.inputs.clear();
         }
         if self.group_input() {
             // Preserve the project format and leave a free slot for the next link.
@@ -1017,26 +1250,38 @@ impl Node {
 
     pub fn attribute(&self) -> bool {
         self.kind.attribute_filter()
-            || matches!(self.kind, Kind::Attribute(_) | Kind::LoadAttribute(_))
+            || matches!(
+                self.kind,
+                Kind::Attribute(_) | Kind::CurveAttribute(..) | Kind::LoadAttribute(_)
+            )
+    }
+
+    pub fn displayable(&self) -> bool {
+        !self.attribute() && !self.automatic_weights() && !self.kind.sink()
     }
 
     pub fn mesh(&self) -> bool {
-        !self.attribute() && !self.kind.sink()
+        self.displayable() && !self.bone()
+    }
+
+    pub fn bone(&self) -> bool {
+        matches!(self.kind, Kind::Bone(_))
+    }
+
+    pub fn bone_input(&self, slot: usize) -> bool {
+        (self.bone() && slot == 0) || (self.bone_group() && slot > 0)
     }
 
     // The deformation preserves the third mesh's topology and local axes.
     pub fn primary_input(&self) -> Option<NodeId> {
-        let index = if matches!(self.kind, Kind::SurfaceDeform(_)) {
-            2
-        } else {
-            0
-        };
+        let index = if self.kind.deform() { 2 } else { 0 };
         self.inputs.get(index).copied().flatten()
     }
 
     pub fn mask_input(&self, slot: usize) -> bool {
         self.kind.attribute_filter()
-            || (matches!(self.kind, Kind::ApplySubset(_)) && slot == 2)
+            || (self.kind.deform() && slot == 3)
+            || (matches!(self.kind, Kind::ApplySubset(_) | Kind::Shrinkwrap(_)) && slot == 2)
             || (self.kind.masked_modifier() && slot == 1)
             || (matches!(self.kind, Kind::SaveAttribute(_)) && slot == 0)
     }
@@ -1047,7 +1292,9 @@ impl Node {
         self.inputs
             .iter()
             .enumerate()
-            .filter(|(slot, _)| self.mesh() && !self.mask_input(*slot))
+            .filter(|(slot, _)| {
+                self.displayable() && !self.mask_input(*slot) && !self.bone_input(*slot)
+            })
             .filter_map(|(_, id)| *id)
     }
 }
@@ -1058,6 +1305,8 @@ pub struct Graph {
     next_id: NodeId,
     #[serde(skip)]
     filters: cache::FilterCache,
+    #[serde(skip)]
+    splines: cache::SplineCache,
     #[serde(skip)]
     pub(crate) models: ModelCache,
 }
@@ -1090,6 +1339,7 @@ impl Default for Graph {
             ],
             next_id: 4,
             filters: Default::default(),
+            splines: Default::default(),
             models: Default::default(),
         }
     }
@@ -1101,8 +1351,66 @@ impl Graph {
             nodes: Vec::new(),
             next_id: 1,
             filters: Default::default(),
+            splines: Default::default(),
             models: Default::default(),
         }
+    }
+
+    // A disconnected Transform or Material can be wired to either type.
+    fn curve_type(&self, mut id: NodeId) -> Option<bool> {
+        loop {
+            let node = self.source_node(id)?;
+            if let Some(curve) = node.kind.fixed_curve_type() {
+                return Some(curve);
+            }
+            id = node
+                .primary_input()
+                .or_else(|| node.inputs.get(1).copied().flatten())?;
+        }
+    }
+
+    pub fn is_curve(&self, id: NodeId) -> bool {
+        self.curve_type(id) == Some(true)
+    }
+
+    // Propagate types through pass-through nodes, including existing consumers
+    // when replacing the input of a Transform or Material.
+    fn accepts_type(&self, to: NodeId, slot: usize, curve: bool) -> bool {
+        let mut pending = vec![(to, slot)];
+        let mut seen = HashSet::new();
+        while let Some((id, input)) = pending.pop() {
+            if !seen.insert((id, input)) {
+                continue;
+            }
+            let Some(n) = self.get(id) else {
+                return false;
+            };
+            match n.kind {
+                Kind::Transform(_) | Kind::Material(_) => {
+                    if n.inputs
+                        .get(if input == 0 { 1 } else { 0 })
+                        .copied()
+                        .flatten()
+                        .and_then(|other| self.curve_type(other))
+                        .is_some_and(|c| c != curve)
+                    {
+                        return false;
+                    }
+                    if input == 0 || n.primary_input().is_none() {
+                        for child in &self.nodes {
+                            if let Some(i) = child.inputs.iter().position(|v| *v == Some(id)) {
+                                pending.push((child.id, i));
+                            }
+                        }
+                    }
+                }
+                _ if n.kind.input_curve_type() != Some(curve) => {
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        true
     }
 
     pub fn validate(&self) -> Result<(), &'static str> {
@@ -1122,7 +1430,12 @@ impl Graph {
                 return Err("Invalid attribute name.");
             }
             for output in &node.outputs {
-                if !node.kind.transfers_attributes()
+                if !node.attribute_output()
+                    || (node.automatic_weights() && output.domain != Element::Vertex)
+                    || (output.curve_domain.is_some()
+                        && (node.kind.fixed_curve_type() != Some(true)
+                            || output.domain != Element::Vertex))
+                    || (matches!(node.kind, Kind::JoinCurve) && output.curve_domain.is_none())
                     || !(1..self.next_id).contains(&output.member)
                     || output.member == output.id
                     || output.name.trim().is_empty()
@@ -1130,6 +1443,25 @@ impl Graph {
                     || by_id.insert(output.id, index).is_some()
                 {
                     return Err("Invalid named output.");
+                }
+            }
+        }
+        let mut stored = HashSet::new();
+        for n in self.nodes.iter().filter(|n| !n.baked.is_empty()) {
+            if !matches!(n.kind, Kind::Mesh(Some(_)) | Kind::Curve(_)) {
+                return Err("Only Mesh and Curve can store baked attributes.");
+            }
+            for f in &n.baked {
+                if !(1..self.next_id).contains(&f.id)
+                    || by_id.contains_key(&f.id)
+                    || !stored.insert(f.id)
+                    || f.name.trim().is_empty()
+                    || f.name.contains(['\n', '\r'])
+                    || f.curve_domain.is_some() != matches!(n.kind, Kind::Curve(_))
+                    || (f.curve_domain.is_some() && f.data.domain != Element::Vertex)
+                    || f.data.parts.keys().any(|k| k.source != n.id)
+                {
+                    return Err("Invalid baked attribute.");
                 }
             }
         }
@@ -1145,11 +1477,28 @@ impl Graph {
             let slots = node.inputs.len();
             let valid = match node.kind {
                 Kind::SaveObj(_) => slots == 1 && !node.visible,
+                Kind::Spline(ref s) => slots == 0 && s.valid(),
+                Kind::CurvePrimitive(p) => slots == 0 && p.valid(),
+                Kind::Curve(ref c) => {
+                    (slots == 0 || slots >= 2 && node.inputs.contains(&None)) && c.valid()
+                }
+                Kind::CurveAttribute(_, ref a) => {
+                    slots == 1 && !node.visible && a.domain == Element::Vertex
+                }
+                Kind::Mesh(ref data) => {
+                    if let Some(data) = data {
+                        data.geometry.validate()?;
+                        if !data.valid_materials() {
+                            return Err("Invalid mesh material.");
+                        }
+                    }
+                    slots == 0
+                }
                 Kind::Source(ref shape) => {
                     shape.validate()?;
                     slots == 0
                 }
-                Kind::Transform(t) => {
+                Kind::Transform(t) | Kind::Bone(t) => {
                     slots == 2
                         && t.translation
                             .iter()
@@ -1160,11 +1509,11 @@ impl Graph {
                             .all(|v| v.is_finite())
                         && !matches!(t.orientation, Orientation::Active(q) if !q.is_normalized())
                 }
-                Kind::Material(m) => {
-                    slots == 1
-                        && (0.0..=1.).contains(&m.roughness)
-                        && (0.0..=1.).contains(&m.metallic)
+                Kind::Material(m) => slots == 1 && m.valid(),
+                Kind::BoneDeform(ref settings) => {
+                    node.valid_bone_inputs() && settings.valid(node, self.next_id)
                 }
+                Kind::AutomaticWeights => node.valid_bone_inputs() && !node.visible,
                 Kind::Subdivision(s) => slots == 1 && s.levels <= MAX_LEVELS,
                 // Version 1 projects originally stored only the mesh socket.
                 Kind::LoopCut(c) => (1..=2).contains(&slots) && c.valid(),
@@ -1201,10 +1550,17 @@ impl Graph {
                         && m.distance >= 0.
                         && m.cursor.iter().all(|v| v.is_finite())
                 }
-                Kind::JoinMesh => slots >= 2 && node.inputs.contains(&None),
+                Kind::JoinMesh | Kind::JoinCurve => slots >= 2 && node.inputs.contains(&None),
+                Kind::CurveToMesh { .. } | Kind::MeshToCurve => slots == 2,
                 Kind::Subset => slots == 2,
                 Kind::ApplySubset(_) => slots == 3,
-                Kind::SurfaceDeform(s) => slots == 3 && s.valid(),
+                // Older projects have only the three mesh inputs.
+                Kind::SurfaceDeform(s) => (3..=4).contains(&slots) && s.valid(),
+                Kind::MeshDeform(s) => slots == 4 && s.valid(),
+                Kind::Shrinkwrap(s) => slots == 3 && s.valid(),
+                Kind::SmoothMesh(s) => slots == 2 && s.valid(),
+                Kind::LaplacianSmooth(s) => slots == 2 && s.valid(),
+                Kind::CorrectiveSmooth(s) => slots == 2 && s.valid(),
                 Kind::SmoothAttribute(s) => {
                     slots == 1
                         && !node.visible
@@ -1244,12 +1600,14 @@ impl Graph {
                 let source = &self.nodes[from];
                 let named = source.id != *id;
                 let compatible = if matches!(node.kind, Kind::GetAttribute(_)) {
-                    !named && source.kind.transfers_attributes()
+                    !named && source.attribute_output()
                 } else {
-                    node.mask_input(slot) == (named || source.attribute())
+                    (named || !source.automatic_weights())
+                        && node.mask_input(slot) == (named || source.attribute())
                 };
                 if (!seen.insert(id) && !node.kind.allows_repeated_inputs())
                     || source.kind.sink()
+                    || node.bone_input(slot) != source.bone()
                     || !compatible
                 {
                     return Err("Invalid node connection.");
@@ -1261,9 +1619,17 @@ impl Graph {
             for id in &node.attributes {
                 let &from = by_id.get(id).ok_or("Missing attribute group source.")?;
                 let source = &self.nodes[from];
-                if !node.kind.transfers_attributes()
+                if !node.accepts_attributes(source)
+                    || (node.bone_deform()
+                        && (source
+                            .kind
+                            .attribute_data()
+                            .is_some_and(|a| a.domain != Element::Vertex)
+                            || source
+                                .outputs
+                                .iter()
+                                .any(|o| o.id == *id && o.domain != Element::Vertex)))
                     || !seen.insert(id)
-                    || !(source.attribute() || source.kind.transfers_attributes())
                 {
                     return Err("Invalid attribute group connection.");
                 }
@@ -1276,8 +1642,22 @@ impl Graph {
             .filter(|&i| incoming[i] == 0)
             .collect();
         let mut visited = 0;
+        let mut types = vec![None; self.nodes.len()];
         while let Some(i) = ready.pop() {
             visited += 1;
+            // Each edge of a Transform or Material carries the same geometry
+            // type. Resolve it once in dependency order, including mask inputs.
+            let node = &self.nodes[i];
+            let mut ty = node.kind.input_curve_type();
+            for id in node.inputs.iter().flatten() {
+                if let Some(input) = types[by_id[id]] {
+                    if ty.is_some_and(|expected| expected != input) {
+                        return Err("Incompatible curve connection.");
+                    }
+                    ty = Some(input);
+                }
+            }
+            types[i] = node.kind.fixed_curve_type().or(ty);
             for &next in &consumers[i] {
                 incoming[next] -= 1;
                 if incoming[next] == 0 {
@@ -1295,7 +1675,16 @@ impl Graph {
         // A legacy save node inherits the domain of its old source. An
         // unloaded legacy file node has no domain information and uses Vertex.
         for node in &mut self.nodes {
-            if matches!(node.kind, Kind::LoopCut(_)) {
+            if matches!(node.kind, Kind::Curve(_)) {
+                node.update_sockets();
+                // Older baked Curve outputs stored the domain only on the field.
+                for pin in &mut node.outputs {
+                    if let Some(field) = node.baked.iter().find(|f| f.id == pin.member) {
+                        pin.curve_domain = field.curve_domain;
+                    }
+                }
+            }
+            if matches!(node.kind, Kind::LoopCut(_) | Kind::SurfaceDeform(_)) {
                 node.update_sockets();
             }
             if let Kind::LoadAttribute(load) = &mut node.kind
@@ -1357,7 +1746,7 @@ impl Graph {
             let name = self.unique_name(requested, Some(id));
             if let Some(node) = self.get_mut(id) {
                 node.name = name;
-                if node.attribute() {
+                if node.attribute() || node.bone() {
                     self.sync_field_name(id);
                 }
             }
@@ -1382,17 +1771,29 @@ impl Graph {
                 continue;
             }
             let Some(node) = self.get(id) else {
+                if let Some((owner, field)) = self.baked_field(id) {
+                    return Some((mesh.or(Some(owner.id)), target.unwrap_or(field.data.domain)));
+                }
                 let (owner, output) = self.output(id)?;
-                return Some((mesh.or(Some(owner.id)), target.unwrap_or(output.domain)));
+                return Some((
+                    mesh.or_else(|| owner.field_mesh()),
+                    target.unwrap_or(output.domain),
+                ));
             };
             let target = match &node.kind {
                 Kind::GetAttribute(_) => {
                     if let Ok((modifier, source)) = self.attribute_choice(node) {
-                        pending.push((source, target, mesh.or(Some(modifier))));
+                        pending.push((
+                            source,
+                            target,
+                            mesh.or_else(|| self.get(modifier)?.field_mesh()),
+                        ));
                     }
                     continue;
                 }
-                Kind::Attribute(a) => {
+                // Automatic Weights uses each bone's stable ID as its vertex field key.
+                Kind::Bone(_) => return Some((mesh, target.unwrap_or(Element::Vertex))),
+                Kind::Attribute(a) | Kind::CurveAttribute(_, a) => {
                     return Some((mesh.or(node.inputs[0]), target.unwrap_or(a.domain)));
                 }
                 Kind::LoadAttribute(load) => {
@@ -1418,6 +1819,9 @@ impl Graph {
     }
 
     pub fn attribute_mesh(&self, id: NodeId) -> Option<NodeId> {
+        if let Some(node) = self.get(id).filter(|n| n.automatic_weights()) {
+            return node.primary_input();
+        }
         self.attribute_context(id)?.0
     }
 
@@ -1434,6 +1838,9 @@ impl Graph {
     // building any per-element buffers for the mesh-backed nodes.
     pub fn filter_output(&self, id: NodeId) -> Result<FilterOutput<'_>, &'static str> {
         let Some(root) = self.get(id) else {
+            if let Some((_, field)) = self.baked_field(id) {
+                return Ok(FilterOutput::Weights(Cow::Borrowed(&field.data)));
+            }
             let (owner, output) = self.output(id).ok_or("Missing attribute.")?;
             if let Some(data) = self.filters.get(self, id) {
                 return Ok(FilterOutput::Weights(Cow::Owned(data)));
@@ -1564,7 +1971,15 @@ impl Graph {
             Evaluation::Topology
         };
         self.append(input, &mut scene, evaluation);
-        let data = primary.filtered(&scene, input, &order, &domains, &constants);
+        let data = if order
+            .iter()
+            .filter_map(|n| n.kind.attribute_data())
+            .any(|field| !field.legacy_weights())
+        {
+            Attribute::filtered_fields(&scene, input, &order, &domains, &constants)?
+        } else {
+            primary.filtered(&scene, input, &order, &domains, &constants)
+        };
         self.filters.store(self, id, &data);
         Ok(FilterOutput::Weights(Cow::Owned(data)))
     }
@@ -1627,10 +2042,16 @@ impl Graph {
             match input.kind {
                 Kind::Transform(t) if input.inputs[1].is_none() => layers.push(t),
                 Kind::Transform(_)
+                | Kind::BoneDeform(_)
                 | Kind::Material(_)
                 | Kind::Subset
                 | Kind::ApplySubset(_)
                 | Kind::SurfaceDeform(_)
+                | Kind::Shrinkwrap(_)
+                | Kind::SmoothMesh(_)
+                | Kind::LaplacianSmooth(_)
+                | Kind::CorrectiveSmooth(_)
+                | Kind::MeshDeform(_)
                 | Kind::Subdivision(_)
                 | Kind::LoopCut(_)
                 | Kind::Extrude(_)
@@ -1665,7 +2086,15 @@ impl Graph {
             let node = self.get(id)?;
             match node.kind {
                 Kind::Source(_)
+                | Kind::Mesh(_)
+                | Kind::Bone(_)
+                | Kind::Spline(_)
+                | Kind::CurvePrimitive(_)
+                | Kind::Curve(_)
                 | Kind::JoinMesh
+                | Kind::JoinCurve
+                | Kind::CurveToMesh { .. }
+                | Kind::MeshToCurve
                 | Kind::Subset
                 | Kind::Subdivision(_)
                 | Kind::LoopCut(_)
@@ -1685,11 +2114,19 @@ impl Graph {
                     return Some(id);
                 }
                 Kind::Transform(_)
+                | Kind::BoneDeform(_)
                 | Kind::Material(_)
                 | Kind::ApplySubset(_)
-                | Kind::SurfaceDeform(_) => id = node.primary_input()?,
+                | Kind::SurfaceDeform(_)
+                | Kind::Shrinkwrap(_)
+                | Kind::SmoothMesh(_)
+                | Kind::LaplacianSmooth(_)
+                | Kind::CorrectiveSmooth(_)
+                | Kind::MeshDeform(_) => id = node.primary_input()?,
                 Kind::GetAttribute(_)
+                | Kind::AutomaticWeights
                 | Kind::Attribute(_)
+                | Kind::CurveAttribute(..)
                 | Kind::LoadAttribute(_)
                 | Kind::SaveAttribute(_)
                 | Kind::SaveObj(_)
@@ -1719,7 +2156,10 @@ impl Graph {
 
     pub fn modifier_mask(&self, node: &Node) -> Result<Option<Cow<'_, Attribute>>, &'static str> {
         let (geometry, mask_id) = match node.inputs.as_slice() {
-            [geometry, _, Some(mask)] if matches!(node.kind, Kind::ApplySubset(_)) => {
+            [_, _, deform, Some(mask)] if node.kind.deform() => (deform, mask),
+            [geometry, _, Some(mask)]
+                if matches!(node.kind, Kind::ApplySubset(_) | Kind::Shrinkwrap(_)) =>
+            {
                 (geometry, mask)
             }
             [geometry, Some(mask)] if node.kind.masked_modifier() => (geometry, mask),
@@ -1728,16 +2168,35 @@ impl Graph {
             }
             _ => return Ok(None),
         };
-        let target = geometry.ok_or("Connect a mesh to the geometry input.")?;
+        let target = geometry.ok_or(if node.kind.deform() {
+            "Connect the mesh to move to Deform."
+        } else if matches!(node.kind, Kind::Shrinkwrap(_)) {
+            "Connect the mesh to wrap to Source."
+        } else {
+            "Connect a mesh to the geometry input."
+        })?;
         let attribute = match self.filter_output(*mask_id)? {
             FilterOutput::Weights(data) => {
                 let source = self
                     .attribute_mesh(*mask_id)
                     .ok_or("Connect a mesh to the Attribute node.")?;
                 if !self.same_topology(source, target) {
+                    if node.kind.deform() {
+                        return Err("Use a Vertex Attribute from the Deform mesh.");
+                    }
+                    if matches!(node.kind, Kind::Shrinkwrap(_)) {
+                        return Err("Use a Vertex Attribute from the Source mesh.");
+                    }
                     return Err("Attribute and modifier need the same mesh.");
                 }
-                data
+                if !data.data_type.scalar() {
+                    return Err("Masks require a Boolean, Integer or Float attribute.");
+                }
+                if data.needs_projection() {
+                    Cow::Owned(data.projected(&self.evaluate_node(source), source))
+                } else {
+                    data
+                }
             }
             FilterOutput::Constant(value) => {
                 if !matches!(node.kind, Kind::Transform(_)) {
@@ -1748,6 +2207,20 @@ impl Graph {
                 Cow::Owned(Attribute::uniform(&scene, target, value))
             }
         };
+        if matches!(node.kind, Kind::MeshToCurve) {
+            if attribute.domain != Element::Edge {
+                return Err("Mesh to Curve needs an Edge Attribute.");
+            }
+            // A connected, empty selection produces an empty curve.
+            return Ok(Some(attribute));
+        }
+        if node.kind.weighted_deform() {
+            // A blank attribute is a valid starting point for painting influence.
+            if attribute.domain != Element::Vertex {
+                return Err("Connect a Vertex Attribute to Influence.");
+            }
+            return Ok(Some(attribute));
+        }
         if matches!(node.kind, Kind::LoopCut(_)) && attribute.domain != Element::Edge {
             return Err("Loop Cut needs an Edge Attribute.");
         }
@@ -1799,8 +2272,61 @@ impl Graph {
             let Some(node) = self.get(id) else {
                 continue;
             };
+            let mut emit_spline = |path, spline, controls, fallback| {
+                let mut part = Part::new(
+                    root,
+                    id,
+                    path,
+                    controls,
+                    material.or(fallback).unwrap_or_default(),
+                );
+                part.spline = Some(spline);
+                self.apply_layers(scene, part, &layers);
+            };
             match &node.kind {
-                Kind::Source(Primitive::Obj(None)) => continue,
+                Kind::Bone(_) => {
+                    self.append_bone(node, scene, evaluation);
+                    continue;
+                }
+                Kind::Spline(s) => {
+                    emit_spline(slots, s.clone(), self.splines.controls(id, None, s), None);
+                    continue;
+                }
+                Kind::CurvePrimitive(p) => {
+                    let (spline, controls) = self.splines.generated(id, *p);
+                    emit_spline(slots, spline, controls, None);
+                    continue;
+                }
+                Kind::Curve(c) => {
+                    for (slot, s) in &c.splines {
+                        let mut path = slots.clone();
+                        path.push(*slot);
+                        emit_spline(
+                            path,
+                            s.clone(),
+                            self.splines.controls(id, Some(*slot), s),
+                            c.materials.get(slot).copied(),
+                        );
+                    }
+                    if node.inputs.is_empty() {
+                        continue;
+                    }
+                }
+                Kind::Mesh(Some(data)) => {
+                    let mut part = Part::new(
+                        root,
+                        id,
+                        slots,
+                        Primitive::Obj(Some(data.geometry.clone())),
+                        material.unwrap_or(data.material),
+                    );
+                    if material.is_none() {
+                        part.material_ranges = data.ranges.clone();
+                    }
+                    self.apply_layers(scene, part, &layers);
+                    continue;
+                }
+                Kind::Mesh(None) | Kind::Source(Primitive::Obj(None)) => continue,
                 Kind::Source(shape) => {
                     let part =
                         Part::new(root, id, slots, shape.clone(), material.unwrap_or_default());
@@ -1809,13 +2335,21 @@ impl Graph {
                 }
                 Kind::Subset
                 | Kind::ApplySubset(_)
+                | Kind::CurveToMesh { .. }
+                | Kind::MeshToCurve
                 | Kind::SurfaceDeform(_)
+                | Kind::Shrinkwrap(_)
+                | Kind::BoneDeform(_)
+                | Kind::SmoothMesh(_)
+                | Kind::LaplacianSmooth(_)
+                | Kind::CorrectiveSmooth(_)
+                | Kind::MeshDeform(_)
                 | Kind::Merge(_)
                 | Kind::Fill(_)
                 | Kind::BridgeEdgeLoops(_) => {
                     let inputs = match node.kind {
-                        Kind::SurfaceDeform(_) => 3,
-                        Kind::ApplySubset(_) => 2,
+                        Kind::SurfaceDeform(_) | Kind::MeshDeform(_) => 3,
+                        Kind::ApplySubset(_) | Kind::Shrinkwrap(_) | Kind::CurveToMesh { .. } => 2,
                         _ => 1,
                     };
                     if finish.is_none() {
@@ -1846,12 +2380,60 @@ impl Graph {
                     let [first, second, third] = state.start;
                     let mut parts = scene.parts.split_off(first);
                     match node.kind {
-                        Kind::SurfaceDeform(settings) => {
+                        Kind::CurveToMesh { .. } | Kind::MeshToCurve => {
+                            let path_count = if inputs == 2 {
+                                second - first
+                            } else {
+                                parts.len()
+                            };
+                            let mask = self.modifier_mask(node);
+                            parts = self.models.convert_geometry(
+                                node,
+                                root,
+                                parts,
+                                path_count,
+                                mask.as_ref().map(|m| m.as_deref()).map_err(|&e| e),
+                            );
+                        }
+                        Kind::SurfaceDeform(_) | Kind::MeshDeform(_) => {
                             let mut deform = parts.split_off(third - first);
                             let (source, target) = parts.split_at(second - first);
-                            self.models
-                                .surface_deform(id, source, target, &mut deform, settings);
+                            if let Ok(mask) = self.modifier_mask(node) {
+                                self.models.deform(
+                                    node,
+                                    source,
+                                    target,
+                                    &mut deform,
+                                    mask.as_deref(),
+                                );
+                            }
                             parts = deform;
+                        }
+                        Kind::BoneDeform(_) => {
+                            let preview = match evaluation {
+                                Evaluation::Full(p) => p,
+                                Evaluation::Topology => &[],
+                            };
+                            self.apply_bones(node, &mut parts, preview);
+                        }
+                        Kind::SmoothMesh(_)
+                        | Kind::LaplacianSmooth(_)
+                        | Kind::CorrectiveSmooth(_) => {
+                            if let Ok(mask) = self.modifier_mask(node) {
+                                self.models.smooth_mesh(node, &mut parts, mask.as_deref());
+                            }
+                        }
+                        Kind::Shrinkwrap(settings) => {
+                            let target = parts.split_off(second - first);
+                            if let Ok(mask) = self.modifier_mask(node) {
+                                self.models.shrinkwrap(
+                                    id,
+                                    &mut parts,
+                                    &target,
+                                    settings,
+                                    mask.as_deref(),
+                                );
+                            }
                         }
                         Kind::ApplySubset(shared) => {
                             let subset = parts.split_off(second - first);
@@ -1876,7 +2458,7 @@ impl Graph {
                             }
                         }
                     }
-                    if inputs > 1 {
+                    if inputs > 1 && !node.kind.converts_geometry() {
                         applied.insert(id, parts.clone());
                     }
                     self.append_parts(scene, parts, &slots, material, &layers);
@@ -1902,7 +2484,7 @@ impl Graph {
                 Kind::Material(m) => {
                     material.get_or_insert(*m);
                 }
-                Kind::JoinMesh => {}
+                Kind::JoinMesh | Kind::JoinCurve => {}
                 Kind::Subdivision(_)
                 | Kind::LoopCut(_)
                 | Kind::Extrude(_)
@@ -1920,7 +2502,9 @@ impl Graph {
                     }
                 }
                 Kind::GetAttribute(_)
+                | Kind::AutomaticWeights
                 | Kind::Attribute(_)
+                | Kind::CurveAttribute(..)
                 | Kind::LoadAttribute(_)
                 | Kind::SaveAttribute(_)
                 | Kind::SaveObj(_)
@@ -1932,7 +2516,7 @@ impl Graph {
             }
             // Move the transform stack down a linear chain. Only joins
             // branch, so only those need copies for the other inputs.
-            if matches!(node.kind, Kind::JoinMesh) {
+            if node.group_input() {
                 for (slot, input) in node.inputs.iter().enumerate().rev() {
                     if let Some(input) = *input {
                         let mut path = slots.clone();
@@ -1958,6 +2542,7 @@ impl Graph {
             part.key.slots.splice(..0, slots.iter().copied());
             if let Some(m) = material {
                 part.material = m;
+                part.material_ranges = Arc::default();
             }
             self.apply_layers(scene, part, layers);
         }
@@ -1979,7 +2564,7 @@ impl Graph {
                     let subset = matches!(modifier.kind, Kind::Subset);
                     if let Ok(Some(data)) = self.models.evaluate(
                         modifier,
-                        &part,
+                        &mut part,
                         scene.parts.len() - first,
                         mask.as_deref().map(|m| (m, *depth)),
                     ) {
@@ -2055,7 +2640,8 @@ impl Graph {
             return false;
         };
         if target.attribute_group(socket) {
-            if !(source.attribute() || source.kind.transfers_attributes())
+            if !target.accepts_attributes(source)
+                || (target.bone_deform() && !self.weight_input(from))
                 || target.attributes.contains(&from)
                 || self.downstream(to).contains(&from)
             {
@@ -2068,7 +2654,8 @@ impl Graph {
         if matches!(target.kind, Kind::GetAttribute(_)) {
             if socket != 0
                 || source.id != from
-                || !source.kind.transfers_attributes()
+                || self.is_curve(from)
+                || !source.attribute_output()
                 || target.inputs[0] == Some(from)
                 || self.downstream(to).contains(&from)
             {
@@ -2084,6 +2671,11 @@ impl Graph {
             return false;
         };
         if source.kind.sink()
+            || (source.automatic_weights() && source.id == from)
+            || target.bone_input(slot) != source.bone()
+            || self
+                .curve_type(from)
+                .is_some_and(|curve| !self.accepts_type(to, slot, curve))
             || (source.id != from || source.attribute()) != target.mask_input(socket)
             || target.inputs[slot] == Some(from)
             || (target.inputs.contains(&Some(from)) && !target.kind.allows_repeated_inputs())
@@ -2108,10 +2700,15 @@ impl Graph {
         let Some(node) = self.get_mut(to) else {
             return false;
         };
-        node.inputs[slot] = Some(from);
+        let previous = node.inputs[slot].replace(from);
         node.update_sockets();
         if slot == 1 && matches!(node.kind, Kind::ApplySubset(_)) {
             self.complete_subset_inputs(to, from);
+        } else if node.automatic_weights() && slot > 0 {
+            self.rebind_outputs();
+        } else if (slot == 1 && node.bone()) || (slot == 0 && node.bone_deform()) {
+            self.get_mut(from).unwrap().visible = false;
+            self.restore_display(previous);
         }
         true
     }
@@ -2121,8 +2718,11 @@ impl Graph {
         if let Some(node) = self.get_mut(id)
             && let Some(input) = node.inputs.get_mut(slot)
         {
-            *input = None;
+            let previous = input.take();
             node.update_sockets();
+            if (slot == 1 && node.bone()) || (slot == 0 && node.bone_deform()) {
+                self.restore_display(previous);
+            }
         }
     }
 
@@ -2142,6 +2742,7 @@ impl Graph {
             if link.group {
                 if node.attributes.get(link.index) == Some(&link.from) {
                     node.attributes.remove(link.index);
+                    node.prune_pairs();
                     rebind = true;
                 }
             } else if node.inputs.get(link.index) == Some(&Some(link.from)) {
@@ -2160,6 +2761,18 @@ impl Graph {
             remap.insert(node.id, self.next_id);
             node.id = self.next_id;
             self.next_id += 1;
+            for field in &mut node.baked {
+                remap.insert(field.id, self.next_id);
+                field.id = self.next_id;
+                self.next_id += 1;
+                field.data.parts = std::mem::take(&mut field.data.parts)
+                    .into_iter()
+                    .map(|(mut key, value)| {
+                        key.source = node.id;
+                        (key, value)
+                    })
+                    .collect();
+            }
             for output in &mut node.outputs {
                 remap.insert(output.id, self.next_id);
                 output.id = self.next_id;
@@ -2170,6 +2783,7 @@ impl Graph {
         // should point to the new nodes, regardless of selection order.
         let mut selection = Vec::with_capacity(copies.len());
         for mut node in copies {
+            node.viewport_transform = false;
             if node.attribute() && node.attribute_name.is_empty() {
                 node.attribute_name = node.name.clone();
             }
@@ -2208,6 +2822,10 @@ impl Graph {
                 }
             }
             let Some(reader) = self.get(id) else { continue };
+            if reader.bone_deform() {
+                self.remap_pairs(id, &remap);
+                continue;
+            }
             if let Kind::GetAttribute(Some(source)) = reader.kind
                 && let Some(&copy) = remap.get(&source)
                 && let Some(op) = reader.inputs[0]
@@ -2216,16 +2834,27 @@ impl Graph {
                 self.get_mut(id).unwrap().kind = Kind::GetAttribute(Some(copy));
             }
         }
+        // Generated field names follow the copied bone's unique name. Wait
+        // until all named outputs have been remapped, including downstream pins.
+        for &id in &selection {
+            if self.get(id).is_some_and(Node::bone) {
+                self.sync_field_name(id);
+            }
+        }
         selection
     }
 
     pub fn clear(&mut self) {
         self.nodes.clear();
+        self.splines = Default::default();
         self.filters.clear();
         self.models.clear();
     }
 
     pub fn remove(&mut self, ids: &[NodeId]) {
+        for &id in ids {
+            self.splines.remove(id);
+        }
         self.filters.clear();
         self.models.clear();
         let mut ids: HashSet<_> = ids.iter().copied().collect();
@@ -2246,8 +2875,17 @@ impl Graph {
             for i in 0..node.inputs.len() {
                 let mut input = node.inputs[i];
                 while let Some(old) = input.and_then(|id| removed.get(&id)) {
+                    if old.bone() {
+                        input = if node.bone_group() {
+                            None
+                        } else {
+                            old.inputs[0]
+                        };
+                        continue;
+                    }
                     if matches!(node.kind, Kind::GetAttribute(_))
                         || matches!(old.kind, Kind::GetAttribute(_))
+                        || old.kind.converts_geometry()
                     {
                         input = None;
                         break;
@@ -2256,7 +2894,7 @@ impl Graph {
                         input = old.inputs[0];
                         continue;
                     }
-                    if matches!(old.kind, Kind::ApplySubset(_) | Kind::SurfaceDeform(_)) {
+                    if matches!(old.kind, Kind::ApplySubset(_)) || old.kind.weighted_deform() {
                         input = old.primary_input();
                         continue;
                     }
@@ -2302,28 +2940,109 @@ impl Graph {
         transform: Transform,
         attribute: Option<Attribute>,
     ) -> NodeId {
-        let input = attribute.map_or(source, |a| self.add(Kind::Attribute(a), Some(source)));
+        let input = attribute.map_or(source, |a| {
+            let kind = if self.is_curve(source) {
+                Kind::CurveAttribute(CurveDomain::Point, a)
+            } else {
+                Kind::Attribute(a)
+            };
+            self.add(kind, Some(source))
+        });
         self.add(Kind::Transform(transform), Some(input))
     }
 
-    fn add_surface_deform(&mut self, kind: Kind, selected: &[NodeId]) -> NodeId {
+    fn add_deform(&mut self, kind: Kind, selected: &[NodeId]) -> NodeId {
+        let wrap = matches!(kind, Kind::Shrinkwrap(_));
+        let geometry_count = match kind {
+            _ if kind.smoothing() => 1,
+            Kind::Shrinkwrap(_) => 2,
+            _ => 3,
+        };
+        let primary = if kind.deform() { 2 } else { 0 };
         let meshes: Vec<_> = selected
             .iter()
             .copied()
             .filter(|&id| self.get(id).is_some_and(Node::mesh))
-            .take(3)
+            .take(geometry_count)
             .collect();
-        let inputs = match meshes.as_slice() {
-            [deform] => vec![None, None, Some(*deform)],
-            _ => (0..3).map(|i| meshes.get(i).copied()).collect(),
+        let mut inputs = vec![None; geometry_count + 1];
+        if let [only] = meshes.as_slice() {
+            inputs[primary] = Some(*only);
+        } else {
+            for (slot, &id) in meshes.iter().enumerate() {
+                inputs[slot] = Some(id);
+            }
+        }
+        // A selected field can supply the moving mesh and its influence.
+        for &id in selected {
+            let Some((Some(mesh), Element::Vertex)) = self.attribute_context(id) else {
+                continue;
+            };
+            if wrap && meshes.len() == 1 && !self.same_topology(mesh, meshes[0]) {
+                // A source attribute and a separate target are sufficient.
+                inputs[1] = inputs[0].take();
+            }
+            if inputs[primary].is_none_or(|d| self.same_topology(d, mesh)) {
+                inputs[primary].get_or_insert(mesh);
+                inputs[geometry_count] = Some(id);
+                break;
+            }
+        }
+        // Single-mesh smoothing inserts into the current branch like a Transform.
+        if kind.smoothing() {
+            return self.add_node(kind, inputs[0], inputs[1]);
+        }
+        self.add_branch(kind, inputs, geometry_count, primary)
+    }
+
+    fn add_conversion(&mut self, kind: Kind, selected: &[NodeId]) -> NodeId {
+        let paths = matches!(kind, Kind::CurveToMesh { .. });
+        let mut sources = selected
+            .iter()
+            .copied()
+            .filter(|&id| self.get(id).is_some_and(Node::mesh) && self.is_curve(id) == paths);
+        let mut first = sources.next();
+        let second = if paths {
+            sources.find(|&id| Some(id) != first)
+        } else {
+            selected.iter().copied().find(|&id| {
+                if self.is_curve(id) {
+                    return false;
+                }
+                let Some((Some(mesh), Element::Edge)) = self.attribute_context(id) else {
+                    return false;
+                };
+                if first.is_some_and(|src| !self.same_topology(src, mesh)) {
+                    return false;
+                }
+                first.get_or_insert(mesh);
+                true
+            })
         };
+        self.add_branch(kind, vec![first, second], if paths { 2 } else { 1 }, 0)
+    }
+
+    // Multi-input and type-changing nodes start a new branch. Existing
+    // consumers must keep their original, type-compatible connections.
+    fn add_branch(
+        &mut self,
+        kind: Kind,
+        inputs: Vec<Option<NodeId>>,
+        geometry_count: usize,
+        primary: usize,
+    ) -> NodeId {
         let mut position = [0.; 2];
         if let Some(bottom) = self
             .nodes
             .iter()
-            .filter(|n| meshes.is_empty() || meshes.contains(&n.id))
+            .filter(|n| inputs.iter().all(Option::is_none) || inputs.contains(&Some(n.id)))
             .max_by(|a, b| a.position[1].total_cmp(&b.position[1]))
         {
+            let meshes = inputs[..geometry_count]
+                .iter()
+                .flatten()
+                .copied()
+                .collect::<Vec<_>>();
             let x = match meshes.as_slice() {
                 [first, .., last] => {
                     (self.get(*first).unwrap().position[0] + self.get(*last).unwrap().position[0])
@@ -2339,14 +3058,17 @@ impl Graph {
                 .fold(bottom.position[1], f32::max);
             position = [x, y + ROW_STEP];
         }
-        if inputs[2].is_some() {
-            for id in meshes {
+        if inputs[primary].is_some() {
+            // A parent bone stays visible alongside its child.
+            let first = usize::from(matches!(kind, Kind::Bone(_)));
+            for &id in inputs[first..geometry_count].iter().flatten() {
                 self.get_mut(id).unwrap().visible = false;
             }
         }
         let id = self.next_id;
         self.next_id += 1;
-        let mut node = Node::new(id, kind, position, inputs, true);
+        let visible = !matches!(kind, Kind::AutomaticWeights);
+        let mut node = Node::new(id, kind, position, inputs, visible);
         node.name = self.unique_name(&node.name, None);
         self.nodes.push(node);
         id
@@ -2354,8 +3076,55 @@ impl Graph {
 
     // Selection order defines A and B, including for subtraction and division.
     pub fn add_from_selection(&mut self, kind: Kind, selected: &[NodeId]) -> NodeId {
-        if matches!(kind, Kind::SurfaceDeform(_)) {
-            return self.add_surface_deform(kind, selected);
+        if matches!(kind, Kind::BoneDeform(_) | Kind::AutomaticWeights) {
+            return self.add_rig_node(kind, selected);
+        }
+        if matches!(kind, Kind::Bone(_)) {
+            return self.add_bone(kind, selected);
+        }
+        if kind.converts_geometry() {
+            return self.add_conversion(kind, selected);
+        }
+        if matches!(kind, Kind::Curve(_)) {
+            let id = self.add_node(kind, None, None);
+            let mut bottom = None::<[f32; 2]>;
+            for &input in selected {
+                if !self.is_curve(input) || !self.get(input).is_some_and(Node::mesh) {
+                    continue;
+                }
+                let target = self.get_mut(id).unwrap();
+                if target.inputs.is_empty() {
+                    target.inputs = vec![None, None];
+                }
+                if self.connect(input, id, 0) {
+                    let n = self.get_mut(input).unwrap();
+                    n.visible = false;
+                    if bottom.is_none_or(|p| p[1] <= n.position[1]) {
+                        bottom = Some(n.position);
+                    }
+                }
+            }
+            if let Some([x, y]) = bottom {
+                self.get_mut(id).unwrap().position = [x, y + ROW_STEP];
+            }
+            return id;
+        }
+        let meshes;
+        let selected = if matches!(
+            kind,
+            Kind::Transform(_) | Kind::Material(_) | Kind::CurveAttribute(..)
+        ) {
+            selected
+        } else {
+            meshes = selected
+                .iter()
+                .copied()
+                .filter(|&id| !self.is_curve(id))
+                .collect::<Vec<_>>();
+            &meshes
+        };
+        if kind.weighted_deform() {
+            return self.add_deform(kind, selected);
         }
         if matches!(kind, Kind::ApplySubset(_)) {
             return self.add_apply_subset(kind, selected);
@@ -2372,8 +3141,19 @@ impl Graph {
     }
 
     pub fn add(&mut self, kind: Kind, selected: Option<NodeId>) -> NodeId {
-        if matches!(kind, Kind::SurfaceDeform(_)) {
-            return self.add_surface_deform(kind, selected.as_slice());
+        if matches!(
+            kind,
+            Kind::Curve(_) | Kind::Bone(_) | Kind::BoneDeform(_) | Kind::AutomaticWeights
+        ) || kind.converts_geometry()
+        {
+            return self.add_from_selection(kind, selected.as_slice());
+        }
+        let selected = selected.filter(|&id| {
+            matches!(kind, Kind::Transform(_) | Kind::Material(_))
+                || self.is_curve(id) == matches!(kind, Kind::CurveAttribute(..))
+        });
+        if kind.weighted_deform() {
+            return self.add_deform(kind, selected.as_slice());
         }
         if matches!(kind, Kind::ApplySubset(_)) {
             return self.add_apply_subset(kind, selected.as_slice());
@@ -2404,18 +3184,22 @@ impl Graph {
                 {
                     *choice = self.attribute_members(n.id).first().copied();
                 }
-                (n.kind.transfers_attributes().then_some(n.id), None)
+                (n.attribute_output().then_some(n.id), None)
             }
             Some(n) if kind.attribute_filter() || matches!(kind, Kind::SaveAttribute(_)) => {
                 let compatible = !matches!(&kind, Kind::SaveAttribute(save) if self.attribute_domain(n.id).is_some_and(|d| save.domain != Some(d)));
                 ((n.attribute() && compatible).then_some(n.id), None)
             }
-            Some(n) if n.mesh() => (Some(n.id), None),
+            Some(n) if n.mesh() => (Some(n.id), second),
             Some(n) if n.attribute() && kind.masked_modifier() => {
                 (self.attribute_mesh(n.id), Some(n.id))
             }
             Some(n)
-                if n.attribute() && matches!(kind, Kind::LoadAttribute(_) | Kind::Attribute(_)) =>
+                if n.attribute()
+                    && matches!(
+                        kind,
+                        Kind::LoadAttribute(_) | Kind::Attribute(_) | Kind::CurveAttribute(..)
+                    ) =>
             {
                 (self.attribute_mesh(n.id), None)
             }
@@ -2427,8 +3211,13 @@ impl Graph {
         let mut visible = true;
         let mut inputs = vec![];
         match &kind {
+            Kind::Bone(_) => unreachable!("bones use add_bone"),
+            Kind::BoneDeform(_) | Kind::AutomaticWeights => {
+                unreachable!("rigging uses add_rig_node")
+            }
             Kind::GetAttribute(_)
             | Kind::Attribute(_)
+            | Kind::CurveAttribute(..)
             | Kind::LoadAttribute(_)
             | Kind::SaveObj(_)
             | Kind::SaveAttribute(_)
@@ -2464,7 +3253,11 @@ impl Graph {
                     position[0] += COLUMN_STEP;
                 }
             }
-            Kind::Source(_) => {
+            Kind::Source(_)
+            | Kind::Mesh(_)
+            | Kind::Spline(_)
+            | Kind::CurvePrimitive(_)
+            | Kind::Curve(_) => {
                 if !self.nodes.is_empty() {
                     let right = self
                         .nodes
@@ -2479,7 +3272,7 @@ impl Graph {
                     position = [right + COLUMN_STEP, top];
                 }
             }
-            Kind::JoinMesh => {
+            Kind::JoinMesh | Kind::JoinCurve => {
                 if let Some(bottom) = self
                     .nodes
                     .iter()
@@ -2487,17 +3280,30 @@ impl Graph {
                 {
                     position = [bottom.position[0], bottom.position[1] + ROW_STEP];
                 }
-                let mut roots: Vec<_> = self.nodes.iter_mut().filter(|n| n.visible).collect();
-                roots.sort_by(|a, b| a.position[0].total_cmp(&b.position[0]));
-                if let (Some(left), Some(right)) = (roots.first(), roots.last()) {
-                    position[0] = (left.position[0] + right.position[0]) * 0.5;
+                let join_curves = matches!(kind, Kind::JoinCurve);
+                let mut roots: Vec<_> = self
+                    .nodes
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, n)| n.visible && n.mesh() && self.is_curve(n.id) == join_curves)
+                    .map(|(i, n)| (i, n.position[0]))
+                    .collect();
+                roots.sort_by(|a, b| a.1.total_cmp(&b.1));
+                if let (Some((_, left)), Some((_, right))) = (roots.first(), roots.last()) {
+                    position[0] = (left + right) * 0.5;
                 }
-                for root in roots {
+                for (i, _) in roots {
+                    let root = &mut self.nodes[i];
                     root.visible = false;
                     inputs.push(Some(root.id));
                 }
             }
-            Kind::ApplySubset(_) | Kind::SurfaceDeform(_) => unreachable!(
+            Kind::ApplySubset(_)
+            | Kind::CurveToMesh { .. }
+            | Kind::MeshToCurve
+            | Kind::SurfaceDeform(_)
+            | Kind::MeshDeform(_)
+            | Kind::Shrinkwrap(_) => unreachable!(
                 "Multiple geometry inputs are handled before adding a single-input modifier"
             ),
             Kind::Subset => {
@@ -2516,6 +3322,9 @@ impl Graph {
             }
             Kind::Transform(_)
             | Kind::Material(_)
+            | Kind::SmoothMesh(_)
+            | Kind::LaplacianSmooth(_)
+            | Kind::CorrectiveSmooth(_)
             | Kind::Subdivision(_)
             | Kind::LoopCut(_)
             | Kind::Extrude(_)
@@ -2548,14 +3357,14 @@ impl Graph {
                     let dependencies = self.dependencies(mask);
                     visible = parent.visible
                         || !self.nodes.iter().any(|n| {
-                            n.mesh()
+                            n.displayable()
                                 && !dependencies.contains(&n.id)
                                 && n.inputs.contains(&selected)
                         });
                     for node in &mut self.nodes {
                         if Some(node.id) == selected {
                             node.visible = false;
-                        } else if !node.mesh() || dependencies.contains(&node.id) {
+                        } else if !node.displayable() || dependencies.contains(&node.id) {
                             // Side branches stay bound to the mesh they captured.
                             continue;
                         } else if downstream.contains(&node.id) {

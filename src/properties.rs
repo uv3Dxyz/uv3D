@@ -1,5 +1,9 @@
+mod attributes;
+mod bone_deform;
+pub(crate) use attributes::value_popup;
 mod curve;
 mod modeling;
+mod splines;
 use eframe::egui::*;
 use std::ops::RangeInclusive;
 
@@ -83,10 +87,16 @@ pub fn show(
             PURPLE,
         );
     }
-    if (node.mesh() || node.kind.attribute_filter())
+    if (node.displayable() || node.kind.attribute_filter())
         && !matches!(
             node.kind,
-            Kind::JoinMesh | Kind::InvertAttribute | Kind::Source(Primitive::Obj(_))
+            Kind::JoinMesh
+                | Kind::JoinCurve
+                | Kind::MeshToCurve
+                | Kind::Mesh(_)
+                | Kind::Curve(_)
+                | Kind::InvertAttribute
+                | Kind::Source(Primitive::Obj(_))
         )
         && tool(
             ui,
@@ -179,14 +189,41 @@ pub fn show(
             if current_node.attribute() {
                 let field = property(ui, "Attribute name");
                 let node = graph.get_mut(current).unwrap();
+                let hint = if node.kind.curve_domain().is_some() {
+                    "Use the same name and domain to combine values in Join Curve. Leave blank to use the node name."
+                } else {
+                    "Use the same name and domain to combine values in Join Mesh. Leave blank to use the node name."
+                };
                 let response=ui.place(field,TextEdit::singleline(&mut node.attribute_name)
                     .id(Id::unique(("attribute name",current)))
                     .hint_text(&node.name)
                     .desired_width(field.width()))
-                    .on_hover_text("Use the same name and domain to combine values in Join Mesh. Leave blank to use the node name.");
+                    .on_hover_text(hint);
                 if response.changed() { graph.sync_field_name(current); }
             }
-            match &mut graph.get_mut(current).unwrap().kind {
+            let node=graph.get_mut(current).unwrap();
+            match &mut node.kind {
+                Kind::Mesh(data) => section(ui,"Mesh data",|ui| {
+                    let Some(data)=data else {
+                        ui.label("Empty mesh");
+                        ui.weak("Select this Mesh and the nodes to bake, then click Bake in the node editor or press Ctrl+B there.");
+                        return;
+                    };
+                    let mesh=&data.geometry;
+                    for (title,count) in [
+                        ("Vertices",mesh.positions.len()),
+                        ("Edges",mesh.topology.edges.len()),
+                        ("Faces",mesh.topology.faces.len()),
+                        ("Triangles",mesh.topology.triangles as usize),
+                        ("UV coordinates",mesh.uv.len()),
+                    ] {
+                        let field=property(ui,title);
+                        right(ui.painter(),field.right_center(),count,14.,TEXT);
+                    }
+                    ui.weak("Baked mesh stored in this project. Changes to the original nodes leave it unchanged.");
+                }),
+                Kind::Curve(_) | Kind::Spline(_) => splines::show(ui,&mut fields,graph,objects,current),
+                Kind::CurvePrimitive(p) => splines::primitive(ui, &mut fields, p),
                 Kind::Source(Primitive::Obj(_)) | Kind::SaveObj(_) => {
                     obj_properties(ui, graph, current, objects)
                 }
@@ -245,7 +282,9 @@ pub fn show(
                         );
                     });
                 }
-                Kind::Transform(t) => {
+                Kind::BoneDeform(_) => bone_deform::show(ui,graph,current),
+                Kind::AutomaticWeights => bone_deform::automatic(ui,graph,objects,current),
+                Kind::Transform(t) | Kind::Bone(t) => {
                     let mut preview = objects.preview_transform(current);
                     let t = preview.as_mut().unwrap_or(t);
                     if let Some(message) = mask_warning {
@@ -390,7 +429,7 @@ pub fn show(
                         graph.get_mut(current).unwrap().inputs.swap(0, 1);
                     }
                 }
-                Kind::Attribute(_) => selection_properties(ui, graph, current, selected, objects),
+                Kind::Attribute(_) | Kind::CurveAttribute(..) => selection_properties(ui, graph, current, selected, objects),
                 Kind::SaveAttribute(_) | Kind::LoadAttribute(_) => {
                     file_properties(ui, graph, current, objects);
                     if graph.attribute(current).is_some() {
@@ -451,18 +490,26 @@ pub fn show(
                 | Kind::Subset
                 | Kind::ApplySubset(_)
                 | Kind::SurfaceDeform(_)
+                | Kind::MeshDeform(_)
+                | Kind::Shrinkwrap(_)
+                | Kind::SmoothMesh(_)
+                | Kind::LaplacianSmooth(_)
+                | Kind::CorrectiveSmooth(_)
                 | Kind::BridgeEdgeLoops(_)
                 | Kind::Merge(_) => modeling::properties(ui, graph, current, objects, &mut fields),
-                Kind::JoinMesh => {
-                    section(ui, "Joined mesh", |ui| {
+                Kind::CurveToMesh { .. } | Kind::MeshToCurve => conversion_properties(ui, graph, current),
+                Kind::JoinMesh | Kind::JoinCurve => {
+                    let curves = matches!(node.kind, Kind::JoinCurve);
+                    let inputs = node.inputs.iter().flatten().count();
+                    section(ui, if curves { "Joined curves" } else { "Joined mesh" }, |ui| {
                         let scene = graph.evaluate_node(current);
-                        if !scene.parts.is_empty() {
+                        if !scene.parts.is_empty() || (curves && inputs > 0) {
                             let (v, t) = scene.counts();
                             for (name, value) in [
-                                ("Meshes", scene.parts.len().to_string()),
+                                if curves { ("Curve inputs", inputs.to_string()) } else { ("Meshes", scene.parts.len().to_string()) },
                                 ("Attributes", graph.attribute_members(current).len().to_string()),
-                                ("Vertices", v.to_string()),
-                                ("Triangles", t.to_string()),
+                                (if curves { "Control points" } else { "Vertices" }, v.to_string()),
+                                if curves { ("Splines", scene.parts.len().to_string()) } else { ("Triangles", t.to_string()) },
                             ] {
                                 let field = property(ui, name);
                                 right(ui.painter(), field.right_center(), value, 14., TEXT);
@@ -472,7 +519,7 @@ pub fn show(
                             label(
                                 ui.painter(),
                                 row.left_center() + vec2(18., 0.),
-                                "No mesh connected",
+                                if curves { "No curve connected" } else { "No mesh connected" },
                                 14.,
                                 MUTED,
                             );
@@ -481,6 +528,7 @@ pub fn show(
                 }
             }
             fields.finish(ui);
+            baked_properties(ui,graph,objects,current);
             if filter {
                 section(ui, "Result", |ui| match graph.filter_output(current) {
                     Ok(crate::graph::FilterOutput::Constant(value)) => {
@@ -499,10 +547,7 @@ pub fn show(
                             ("Domain", data.domain.name().to_owned()),
                             (
                                 "Data type",
-                                match data.data_type {
-                                    AttributeType::Boolean => "Boolean",
-                                    AttributeType::Float => "Float",
-                                }
+                                data.data_type.name()
                                 .to_owned(),
                             ),
                             ("Assigned", data.count().to_string()),
@@ -577,6 +622,71 @@ pub fn show(
                 }
             });
         });
+}
+
+fn conversion_properties(ui: &mut Ui, graph: &mut Graph, id: NodeId) {
+    let node = graph.get_mut(id).unwrap();
+    let connected = node.inputs[1].is_some();
+    let to_curve = matches!(node.kind, Kind::MeshToCurve);
+    section(ui, node.kind.name(), |ui| {
+        let hint = if let Kind::CurveToMesh { fill_caps } = &mut node.kind {
+            property_toggle(ui, "Fill Caps", fill_caps, false);
+            if connected {
+                "A cyclic profile can cap both ends of an open path."
+            } else {
+                "Connect a Profile Curve to sweep a surface. Without one, the result is loose edges."
+            }
+        } else if connected {
+            "Edges with nonzero selection weights form polylines."
+        } else {
+            "All edges are included. Connect an Edge Attribute to limit the selection."
+        };
+        Frame::NONE
+            .inner_margin(Margin::symmetric(19, 3))
+            .show(ui, |ui| {
+                ui.weak(hint);
+            });
+    });
+    section(ui, "Result", |ui| {
+        let scene = graph.evaluate_node(id);
+        if let Some(message) = graph.models.error(id, 0) {
+            Frame::NONE
+                .inner_margin(Margin::symmetric(19, 3))
+                .show(ui, |ui| {
+                    ui.colored_label(PINK, message);
+                });
+            return;
+        }
+        let counts = if to_curve {
+            vec![
+                ("Splines", scene.parts.len()),
+                ("Control points", scene.counts().0 as usize),
+            ]
+        } else {
+            [
+                ("Vertices", Element::Vertex),
+                ("Edges", Element::Edge),
+                ("Faces", Element::Face),
+            ]
+            .map(|(name, d)| {
+                (
+                    name,
+                    crate::viewport::ranges(&scene).map(|r| r.len(d)).sum(),
+                )
+            })
+            .into()
+        };
+        for (name, count) in counts {
+            let rect = property(ui, name);
+            right(
+                ui.painter(),
+                rect.right_center(),
+                count.to_string(),
+                14.,
+                TEXT,
+            );
+        }
+    });
 }
 
 fn property_toggle(ui: &mut Ui, label: &str, value: &mut bool, default: bool) {
@@ -851,6 +961,63 @@ fn file_properties(ui: &mut Ui, graph: &mut Graph, id: NodeId, objects: &mut Obj
     });
 }
 
+fn baked_properties(ui: &mut Ui, graph: &mut Graph, objects: &mut Objects, id: NodeId) {
+    let node = graph.get(id).unwrap();
+    let mut materials = Vec::new();
+    match &node.kind {
+        Kind::Mesh(Some(m)) => {
+            materials.push(m.material);
+            for r in m.ranges.iter() {
+                if !materials.contains(&r.material) {
+                    materials.push(r.material);
+                }
+            }
+        }
+        Kind::Curve(c) => materials.extend(c.materials.values().copied()),
+        _ => return,
+    }
+    if !materials.is_empty() {
+        section(ui, "Baked materials", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.add_space(12.);
+                for (i, m) in materials.iter().enumerate() {
+                    let [r, g, b] = m.color;
+                    let (rect, response) = ui.allocate_exact_size(vec2(32., 20.), Sense::hover());
+                    ui.painter()
+                        .rect_filled(rect, 4, Color32::from_rgb(r, g, b));
+                    response.on_hover_text(format!(
+                        "{}   ·   RGB {r}, {g}, {b}\nMetallic {:.2}   ·   Roughness {:.2}",
+                        i + 1,
+                        m.metallic,
+                        m.roughness
+                    ));
+                }
+            });
+        });
+    }
+    if node.baked.is_empty() {
+        return;
+    }
+    let mut expose = None;
+    section(ui, "Baked attributes", |ui| {
+        for field in &node.baked {
+            let rect = property(ui, &graph.field_label(field.id));
+            let ty = field.data.data_type.name();
+            if ui
+                .place(rect, Button::new(format!("{ty}   ·   Preview")))
+                .on_hover_text("Expose this field as an output and toggle its preview")
+                .clicked()
+            {
+                expose = Some(field.id);
+            }
+        }
+    });
+    if let Some(pin) = expose.and_then(|member| graph.expose(id, member)) {
+        objects.preview_output = (objects.preview_output != Some(pin)).then_some(pin);
+        ui.ctx().request_repaint();
+    }
+}
+
 fn selection_properties(
     ui: &mut Ui,
     graph: &mut Graph,
@@ -859,16 +1026,23 @@ fn selection_properties(
     objects: &mut Objects,
 ) {
     let input = graph.get(current).unwrap().inputs[0];
+    let curve = graph.is_curve(current);
+    let spline = graph.get(current).unwrap().kind.spline_field();
+    let hint = if curve {
+        "Connect a curve to the input."
+    } else {
+        "Connect a mesh to the green input."
+    };
     let mut scene = graph.attribute_preview(current);
     let available = !scene.parts.is_empty();
-    section(ui, "Selection attribute", |ui| {
+    section(ui, "Attribute", |ui| {
         let mut mode = objects.mode(current);
         ui.horizontal(|ui| {
             ui.add_space(12.);
             for option in [Mode::Edit, Mode::Paint] {
                 if ui
                     .add_enabled(available, Button::selectable(mode == option, option.name()))
-                    .on_disabled_hover_text("Connect a mesh to the green input.")
+                    .on_disabled_hover_text(hint)
                     .clicked()
                 {
                     mode = option;
@@ -881,53 +1055,36 @@ fn selection_properties(
             }
         });
         if input.is_none() {
-            ui.colored_label(MUTED, "Connect a mesh to the green input.");
+            ui.colored_label(MUTED, hint);
         } else if !available {
-            ui.colored_label(MUTED, "The input has no mesh elements.");
+            ui.colored_label(
+                MUTED,
+                if curve {
+                    "The curve has no splines."
+                } else {
+                    "The input has no mesh elements."
+                },
+            );
         }
         let attribute = graph.attribute(current).unwrap();
         let field = property(ui, "Domain");
         right(
             ui.painter(),
             field.right_center(),
-            attribute.domain.name(),
+            graph
+                .get(current)
+                .unwrap()
+                .kind
+                .curve_domain()
+                .map_or(attribute.domain.name(), |d| d.name()),
             14.,
             TEXT,
         );
         let attribute = graph.attribute_mut(current).unwrap();
-        let field = property(ui, "Data type");
-        let response = ui.place(
-            field,
-            Button::new(match attribute.data_type {
-                AttributeType::Boolean => "Boolean",
-                AttributeType::Float => "Float",
-            }),
-        );
-        let mut data_type = attribute.data_type;
-        choice_shortcuts(
-            ui,
-            row_rect(ui, field),
-            &mut data_type,
-            &[AttributeType::Boolean, AttributeType::Float],
-            |kind| match kind {
-                AttributeType::Boolean => "Boolean",
-                AttributeType::Float => "Float",
-            },
-        );
-        Icon::Down.draw(
-            ui.painter(),
-            field.right_center() - vec2(13., 0.),
-            14.,
-            MUTED,
-        );
-        Popup::menu(&response).show(|ui| {
-            ui.selectable_value(&mut data_type, AttributeType::Boolean, "Boolean")
-                .on_hover_text("All nonzero values become true");
-            ui.selectable_value(&mut data_type, AttributeType::Float, "Float")
-                .on_hover_text("Weights from 0 to 1");
-        });
-        if data_type != attribute.data_type {
-            attribute.set_type(data_type);
+        attributes::schema(ui, attribute);
+        let data_type = attribute.data_type;
+        if data_type == AttributeType::Boolean {
+            attributes::bool_default(ui, attribute);
         }
         if mode != Mode::Object && available {
             let brush = objects.brushes.entry(current).or_default();
@@ -935,7 +1092,7 @@ fn selection_properties(
             let mut fields = Parameters::begin(ui);
             let value_label = if mode == Mode::Paint {
                 let field = property(ui, "Brush");
-                brush.kind.shortcuts(ui, row_rect(ui, field));
+                brush.kind.shortcuts(ui, row_rect(ui, field), data_type);
                 let response = ui.place(field, Button::new(brush.kind.name()));
                 Icon::Down.draw(
                     ui.painter(),
@@ -943,7 +1100,7 @@ fn selection_properties(
                     14.,
                     MUTED,
                 );
-                Popup::menu(&response).show(|ui| brush.kind.choose(ui));
+                Popup::menu(&response).show(|ui| brush.kind.choose(ui, data_type));
                 brush.kind.value_label(data_type)
             } else {
                 Some("Value")
@@ -980,9 +1137,20 @@ fn selection_properties(
                     title,
                     &mut brush.weight,
                     defaults.weight,
-                    0.0..=1.,
+                    attribute.settings.limits(data_type),
                     (0.005, 3, ""),
                 ),
+                (_, Some(title)) => {
+                    let value = Objects::typed_value(&mut objects.typed_values, current, data_type);
+                    attributes::editor(
+                        ui,
+                        &mut fields,
+                        title,
+                        value,
+                        data_type,
+                        &attribute.settings,
+                    );
+                }
                 (_, None) => {}
             }
             if mode == Mode::Paint {
@@ -1017,7 +1185,8 @@ fn selection_properties(
                 brush.falloff.shortcuts(ui, row_rect(ui, field), data_type);
                 brush.falloff.button(ui, field, data_type);
             } else {
-                let value = brush.value(data_type);
+                let value = objects.assignment(current, attribute);
+                let default_value = attribute.settings.default_value.clone();
                 let enabled = objects.can_capture(&scene, current);
                 ui.horizontal(|ui| {
                     ui.add_space(12.);
@@ -1026,14 +1195,14 @@ fn selection_properties(
                         .on_hover_text("Assign the value to selected elements  (Enter)")
                         .clicked()
                     {
-                        objects.assign(graph, &scene, current, value);
+                        objects.assign_field(graph, &scene, current, value);
                     }
                     if ui
                         .add_enabled(enabled, Button::new("Remove"))
                         .on_hover_text("Reset selected elements to the default  (Delete)")
                         .clicked()
                     {
-                        objects.assign(graph, &scene, current, 0.);
+                        objects.assign_field(graph, &scene, current, default_value);
                     }
                 });
             }
@@ -1046,7 +1215,11 @@ fn selection_properties(
         right(
             ui.painter(),
             clear.left_center() - vec2(12., 0.),
-            attribute.count(),
+            if spline {
+                attribute.parts.len()
+            } else {
+                attribute.count()
+            },
             14.,
             TEXT,
         );
@@ -1055,7 +1228,7 @@ fn selection_properties(
                 ui.place(clear, Button::new("Clear all"))
             })
             .inner
-            .on_hover_text("Reset all saved values, including other mesh resolutions")
+            .on_hover_text("Reset all saved values, including other resolutions")
             .clicked()
         {
             graph.attribute_mut(current).unwrap().parts.clear();
@@ -1074,21 +1247,21 @@ fn selection_properties(
             .values()
             .map(|p| p.islands.len())
             .sum::<usize>();
-        for (title, value) in [
-            (
-                "Default",
-                if attribute.data_type == AttributeType::Boolean {
-                    "False"
-                } else {
-                    "0.0"
-                }
-                .to_owned(),
-            ),
-            ("Masked vertices", vertices.to_string()),
-        ] {
-            let field = property(ui, title);
-            right(ui.painter(), field.right_center(), value, 14., TEXT);
-        }
+        let field = property(
+            ui,
+            if curve {
+                "Assigned points"
+            } else {
+                "Affected vertices"
+            },
+        );
+        right(
+            ui.painter(),
+            field.right_center(),
+            vertices.to_string(),
+            14.,
+            TEXT,
+        );
         if islands > 0 {
             let field = property(ui, "Individual origins");
             right(ui.painter(), field.right_center(), islands, 14., TEXT);
@@ -1103,13 +1276,15 @@ fn selection_properties(
             .iter()
             .any(|part| attribute.parts.contains_key(&part.key));
         if !matches && !empty {
-            ui.colored_label(PINK, "Saved selection does not match the input mesh.");
+            ui.colored_label(PINK, "Saved values do not match the input geometry.");
         }
         ui.horizontal(|ui| {
             ui.add_space(12.);
             if ui
                 .button(if matches {
                     "Show selection"
+                } else if curve {
+                    "Edit curve"
                 } else {
                     "Edit mesh"
                 })
@@ -1128,16 +1303,27 @@ fn selection_properties(
                     objects.domain(input) == attribute.domain && objects.can_capture(&scene, input),
                     Button::new("Capture selection"),
                 )
-                .on_hover_text("Replace the saved mask with the input mesh's Edit Mode selection")
+                .on_hover_text(if spline {
+                    "Capture every spline with selected control points"
+                } else {
+                    "Replace the saved mask with the input geometry’s Edit Mode selection"
+                })
                 .on_disabled_hover_text(format!(
-                    "Select {} elements on the input mesh in Edit Mode first",
-                    attribute.domain.name().to_lowercase()
+                    "Select {} elements on the input geometry in Edit Mode first",
+                    if curve {
+                        "point".to_owned()
+                    } else {
+                        attribute.domain.name().to_lowercase()
+                    }
                 ))
                 .clicked()
             {
                 let mut replacement =
                     objects.capture(&scene, input, attribute.individual_pivot.is_some());
-                replacement.data_type = attribute.data_type;
+                if spline {
+                    replacement.select_splines(&scene);
+                }
+                replacement.configure(attribute.data_type, attribute.settings.clone());
                 captured = Some(replacement);
             }
         });
@@ -1146,6 +1332,7 @@ fn selection_properties(
         *graph.attribute_mut(current).unwrap() = attribute;
         objects.retain(graph);
     }
+    attributes::settings(ui, graph.attribute_mut(current).unwrap());
 }
 
 fn line(ui: &mut Ui, height: f32) -> Rect {
@@ -1251,9 +1438,19 @@ impl Parameters {
     }
 
     fn location(&mut self, ui: &mut Ui, title: &str, values: &mut [f32; 3]) {
+        self.location_with_default(ui, title, values, [0.; 3]);
+    }
+
+    fn location_with_default(
+        &mut self,
+        ui: &mut Ui,
+        title: &str,
+        values: &mut [f32; 3],
+        defaults: [f32; 3],
+    ) {
         section(ui, title, |ui| {
-            for (axis, value) in ["X", "Y", "Z"].into_iter().zip(values) {
-                self.distance(ui, axis, value, 0., -10000.0..=10000.);
+            for ((axis, value), default) in ["X", "Y", "Z"].into_iter().zip(values).zip(defaults) {
+                self.distance(ui, axis, value, default, -10000.0..=10000.);
             }
         });
     }

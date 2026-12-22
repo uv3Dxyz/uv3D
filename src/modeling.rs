@@ -1,27 +1,42 @@
 //! Topology modifiers work in part-local coordinates. Outputs use the same
 //! indexed polygons and per-corner UVs as imported meshes.
+mod automatic_weights;
 mod bevel;
+mod bone_deform;
+pub(crate) use bone_deform::BonePose;
 mod bridge;
+mod cage;
+mod conversion;
 mod cut;
+mod deform;
 mod dissolve;
 mod fill;
 mod grid_fill;
 mod joined;
+mod laplacian;
 mod merge;
 mod paths;
 mod poke;
 mod remove;
+mod shrinkwrap;
+mod smooth_mesh;
 mod solidify;
+mod spatial;
 mod subset;
 mod surface;
 mod triangles;
 pub use bridge::BridgeEdgeLoops;
+pub use cage::MeshDeform;
 pub use dissolve::{Dissolve, DissolveMode};
 pub use fill::Fill;
 pub use grid_fill::GridFill;
+pub(crate) use joined::bake_mesh;
+pub use laplacian::LaplacianSmooth;
 pub use merge::{Merge, MergeMode};
 pub use poke::{PokeCenter, PokeFaces};
 pub use remove::Delete;
+pub use shrinkwrap::{ProjectAxis, ProjectDirection, Shrinkwrap, WrapMethod, WrapSnap};
+pub use smooth_mesh::{CorrectiveSmooth, SmoothMesh, SmoothType};
 pub use solidify::Solidify;
 pub use subset::SharedVertices;
 pub use surface::SurfaceDeform;
@@ -40,7 +55,11 @@ use crate::{
 pub(crate) use cut::{Connectivity, Ring};
 use glam::{Vec2, Vec3};
 use serde::{Deserialize, Serialize};
-use std::{cell::RefCell, collections::HashMap, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    sync::Arc,
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Method {
@@ -238,7 +257,7 @@ struct Generated {
 
 type Output = Result<Generated, &'static str>;
 
-// Keep construction history only while the attributes input is wired.
+// Only retain construction history when a field needs interpolation.
 fn cached_output(mut output: Output, tracking: bool) -> Output {
     if !tracking && let Ok(generated) = &mut output {
         generated.transfer = Transfer::default();
@@ -249,6 +268,7 @@ fn cached_output(mut output: Output, tracking: bool) -> Output {
 #[derive(Debug)]
 struct Entry {
     tracking: bool,
+    materials: Option<transfer::MaterialMap>,
     input: Primitive,
     model: glam::Mat4,
     layers: Vec<Deformation>,
@@ -338,15 +358,39 @@ fn same_geometry(a: &[Part], b: &[Part]) -> bool {
 // Keep its generated geometry out of undo snapshots and project files.
 #[derive(Debug, Default)]
 pub struct ModelCache {
-    surfaces: RefCell<HashMap<NodeId, surface::Cache>>,
+    bake_history: Cell<Option<NodeId>>,
+    conversions: RefCell<HashMap<NodeId, conversion::Cache>>,
+    smoothing: RefCell<HashMap<NodeId, smooth_mesh::Cache>>,
+    skinning: RefCell<HashMap<NodeId, bone_deform::Cache>>,
+    weights: RefCell<HashMap<NodeId, automatic_weights::Cache>>,
+    wraps: RefCell<HashMap<NodeId, shrinkwrap::Cache>>,
+    deformers: RefCell<HashMap<NodeId, deform::Cache>>,
     applied: RefCell<HashMap<NodeId, subset::Applied>>,
     entries: RefCell<HashMap<(NodeId, usize), Entry>>,
     joined: RefCell<HashMap<NodeId, joined::Joined>>,
 }
 
 impl ModelCache {
+    // Baking also transfers fields on the geometry branch when the modifier's
+    // optional attributes input is disconnected. Track only this operation.
+    pub fn with_history<T>(&self, id: NodeId, evaluate: impl FnOnce() -> T) -> T {
+        let previous = self.bake_history.replace(Some(id));
+        let result = evaluate();
+        self.bake_history.set(previous);
+        result
+    }
+
+    fn tracking(&self, node: &Node) -> bool {
+        !node.attributes.is_empty() || self.bake_history.get() == Some(node.id)
+    }
+
     pub fn clear(&mut self) {
-        self.surfaces.get_mut().clear();
+        self.skinning.get_mut().clear();
+        self.weights.get_mut().clear();
+        self.conversions.get_mut().clear();
+        self.deformers.get_mut().clear();
+        self.wraps.get_mut().clear();
+        self.smoothing.get_mut().clear();
         self.applied.get_mut().clear();
         self.entries.get_mut().clear();
         self.joined.get_mut().clear();
@@ -354,7 +398,27 @@ impl ModelCache {
 
     pub fn error(&self, id: NodeId, index: usize) -> Option<&'static str> {
         if index == 0
-            && let Some(cache) = self.surfaces.borrow().get(&id)
+            && let Some(cache) = self.skinning.borrow().get(&id)
+        {
+            return cache.error;
+        }
+        if index == 0
+            && let Some(cache) = self.conversions.borrow().get(&id)
+        {
+            return cache.error();
+        }
+        if index == 0
+            && let Some(cache) = self.smoothing.borrow().get(&id)
+        {
+            return cache.output.as_ref().err().copied();
+        }
+        if index == 0
+            && let Some(cache) = self.wraps.borrow().get(&id)
+        {
+            return cache.output.as_ref().err().copied();
+        }
+        if index == 0
+            && let Some(cache) = self.deformers.borrow().get(&id)
         {
             return cache.output.as_ref().err().copied();
         }
@@ -406,7 +470,7 @@ impl ModelCache {
     pub fn evaluate(
         &self,
         node: &Node,
-        part: &Part,
+        part: &mut Part,
         index: usize,
         attribute: Option<(&Attribute, usize)>,
     ) -> Result<Option<Arc<ObjMesh>>, &'static str> {
@@ -450,30 +514,48 @@ impl ModelCache {
         } else {
             None
         };
-        let tracking = !node.attributes.is_empty();
+        let tracking = self.tracking(node);
         let mut cache = self.entries.borrow_mut();
         if !cache.get_mut(&key).is_some_and(|last| {
-            last.mask == mask && last.tracking == tracking && last.reuse(part, &node.kind)
+            last.mask == mask
+                && last.tracking == tracking
+                && last
+                    .materials
+                    .as_ref()
+                    .map_or_else(|| part.material_ranges.is_empty(), |m| m.matches(part))
+                && last.reuse(part, &node.kind)
         }) {
+            let multi = !part.material_ranges.is_empty();
+            let output = generate(part, node, mask.as_ref(), index, tracking || multi);
+            let materials = output
+                .as_ref()
+                .ok()
+                .filter(|_| multi)
+                .map(|g| transfer::MaterialMap::new(part, &node.kind, g));
             cache.insert(
                 key,
                 Entry {
                     tracking,
+                    materials,
                     input: part.shape.clone(),
                     model: part.model,
                     layers: part.deformations.clone(),
                     kind: node.kind.clone(),
-                    output: cached_output(generate(part, node, mask.as_ref(), index), tracking),
+                    output: cached_output(output, tracking),
                     mask,
                 },
             );
         }
-        let result = cache[&key].output.as_ref().map_err(|&message| message)?;
+        let entry = &cache[&key];
+        let result = entry.output.as_ref().map_err(|&message| message)?;
+        if let Some(materials) = &entry.materials {
+            materials.apply(part);
+        }
         Ok(Some(result.mesh.clone()))
     }
 }
 
-fn generate(part: &Part, node: &Node, mask: Option<&Mask>, index: usize) -> Output {
+fn generate(part: &Part, node: &Node, mask: Option<&Mask>, index: usize, tracking: bool) -> Output {
     let kind = &node.kind;
     // Check the final output before allocating any intermediate levels.
     if let Kind::Subdivision(s) = kind {
@@ -514,7 +596,7 @@ fn generate(part: &Part, node: &Node, mask: Option<&Mask>, index: usize) -> Outp
                     });
                 }
                 mesh = Arc::new(Mesh::join(&[Primitive::Obj(Some(output.clone()))]));
-                if !node.attributes.is_empty() {
+                if tracking {
                     transfer.levels.push(output.clone());
                 }
                 data = Some(output);

@@ -100,6 +100,9 @@ impl Mesh {
             if !self.hidden.get(Element::Edge, i)
                 && let (Some(a), Some(b)) = (remap[a as usize], remap[b as usize])
             {
+                if self.loose.binary_search(&i).is_ok() {
+                    std::sync::Arc::make_mut(&mut result.loose).push(edges.len() / 2);
+                }
                 edges.extend([a, b]);
             }
         }

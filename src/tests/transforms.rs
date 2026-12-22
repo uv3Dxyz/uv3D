@@ -13,7 +13,11 @@ pub(super) fn result(h: &Harness) -> Transform {
     let node = h
         .studio
         .graph
-        .get(*h.studio.selected.last().unwrap())
+        .get(
+            h.studio
+                .graph
+                .transform_output(*h.studio.selected.last().unwrap()),
+        )
         .unwrap();
     let Kind::Transform(t) = node.kind else {
         panic!("expected a Transform node")
@@ -222,7 +226,9 @@ fn masked_transform_keeps_its_attribute_and_selection_when_editing_the_pivot() {
     h.click(pos2(294., 420.));
     begin(&mut h, Key::G, Key::X, false);
     number(&mut h, "1");
-    let id = h.studio.selected[0];
+    let id = h.studio.graph.transform_output(h.studio.selected[0]);
+    h.studio.selected = vec![id];
+    h.frame(vec![]);
     let mut expected = h.studio.graph.clone();
     assert!(expected.get(id).unwrap().inputs[1].is_some());
     assert!(!h.studio.objects.editing(id));
@@ -273,7 +279,7 @@ fn gizmo_drags_in_transform_edit_mode_control_only_the_pivot() {
 #[test]
 fn local_node_keeps_following_its_upstream_rotation_after_an_in_place_move() {
     let mut h = rotated_cube();
-    let parent = h.studio.selected[0];
+    let parent = h.studio.graph.transform_output(h.studio.selected[0]);
     let id = h.studio.graph.add_transform(
         parent,
         Transform {
@@ -406,7 +412,7 @@ fn shared_local_axes_follow_the_active_object_and_individual_axes_follow_each_ob
             scene
                 .parts
                 .iter()
-                .find(|p| p.owner == h.studio.selected[i])
+                .find(|p| p.owner == h.studio.graph.transform_output(h.studio.selected[i]))
                 .unwrap()
                 .model
                 .w_axis
@@ -470,7 +476,11 @@ fn object_pivots_distinguish_median_active_origin_and_cursor() {
         let scene = h.studio.graph.evaluate();
         assert_eq!(scene.parts.len(), 2);
         for (&id, x) in h.studio.selected.iter().zip(expected) {
-            let part = scene.parts.iter().find(|p| p.owner == id).unwrap();
+            let part = scene
+                .parts
+                .iter()
+                .find(|p| p.owner == h.studio.graph.transform_output(id))
+                .unwrap();
             assert_eq!(part.model.w_axis.x, x, "{mode}");
         }
     }
@@ -671,7 +681,7 @@ fn zero_scale_allows_subsequent_masked_edits_and_nonuniform_bounds_fit_all_axes(
     begin(&mut h, Key::S, Key::Z, false);
     h.key(Key::Num0, Modifiers::NONE);
     h.key(Key::Enter, Modifiers::NONE);
-    let output = h.studio.selected[0];
+    let output = h.studio.graph.transform_output(h.studio.selected[0]);
     let scene = h.studio.graph.evaluate();
     let mesh = h.studio.objects.mesh(&scene, None);
     assert!(mesh.vertices.iter().all(|v| v.position[2] == 0.));

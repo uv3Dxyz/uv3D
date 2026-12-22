@@ -11,7 +11,7 @@ use super::{
 };
 use crate::{
     geometry::Mesh,
-    graph::{Attribute, Element, Graph, Kind, NodeId, Scene, Transform},
+    graph::{Attribute, AttributeType, Element, Graph, Kind, NodeId, Scene, Transform, Value},
     ui::SelectionCommand,
 };
 use eframe::egui::*;
@@ -50,6 +50,8 @@ pub struct Objects {
     // display on edits without copying an otherwise unshared selection.
     pub(super) editing: BTreeMap<NodeId, Arc<Edit>>,
     pub brushes: BTreeMap<NodeId, Brush>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub typed_values: BTreeMap<NodeId, (AttributeType, Value)>,
     #[serde(skip)]
     projection: Option<(Arc<Picker>, Vec<glam::Mat4>)>,
     #[serde(skip)]
@@ -84,6 +86,7 @@ pub struct SavedTools {
     snapping: Snapping,
     overlays: [bool; 4],
     brushes: BTreeMap<NodeId, Brush>,
+    typed_values: BTreeMap<NodeId, (AttributeType, Value)>,
 }
 
 impl Default for SavedTools {
@@ -100,11 +103,13 @@ impl SavedTools {
             snapping: tools.snapping,
             overlays: tools.overlays.flags(),
             brushes: tools.brushes.clone(),
+            typed_values: tools.typed_values.clone(),
         }
     }
 
     pub fn matches(&self, tools: &Objects) -> bool {
-        self.selection == tools.selection
+        self.typed_values == tools.typed_values
+            && self.selection == tools.selection
             && self.settings == tools.settings
             && self.snapping == tools.snapping
             && self.overlays == tools.overlays.flags()
@@ -182,12 +187,17 @@ impl Objects {
         {
             return Err("Invalid viewport settings.");
         }
-        if self.brushes.values().any(|b| {
-            !(0.0..=1.).contains(&b.weight)
-                || !(0.0..=1.).contains(&b.strength)
-                || !(2.0..=300.).contains(&b.radius)
-                || !b.falloff.valid()
-        }) {
+        if self
+            .typed_values
+            .values()
+            .any(|(t, v)| !v.matches(*t) || !v.finite())
+            || self.brushes.values().any(|b| {
+                !b.weight.is_finite()
+                    || !(0.0..=1.).contains(&b.strength)
+                    || !(2.0..=300.).contains(&b.radius)
+                    || !b.falloff.valid()
+            })
+        {
             return Err("Invalid paint settings.");
         }
         Ok(())
@@ -195,6 +205,8 @@ impl Objects {
 
     pub fn retain(&mut self, graph: &Graph) {
         self.brushes.retain(|id, _| graph.attribute(*id).is_some());
+        self.typed_values
+            .retain(|id, _| graph.attribute(*id).is_some());
         if self.brushes.is_empty() {
             self.projection = None;
         }
@@ -210,7 +222,12 @@ impl Objects {
                 }
                 return node.inputs[0].is_some();
             }
-            node.mesh()
+            if edit.domain != Element::Vertex && graph.is_curve(*id) {
+                let edit = Arc::make_mut(edit);
+                edit.domain = Element::Vertex;
+                edit.clear();
+            }
+            node.displayable()
         });
     }
 
@@ -261,7 +278,7 @@ impl Objects {
             .frame
             .targets
             .iter()
-            .find(|t| t.id == id && t.node.is_some())?;
+            .find(|t| t.node.as_ref().is_some_and(|node| node.id == id))?;
         Some(op.for_target(target))
     }
     pub fn domain(&self, id: NodeId) -> Element {
@@ -314,13 +331,56 @@ impl Objects {
         self.marquee = None;
     }
 
-    pub fn assign(&mut self, graph: &mut Graph, scene: &Scene, id: NodeId, value: f32) {
+    pub fn typed_value(
+        values: &mut BTreeMap<NodeId, (AttributeType, Value)>,
+        id: NodeId,
+        ty: AttributeType,
+    ) -> &mut Value {
+        let entry = values.entry(id).or_insert_with(|| (ty, ty.initial()));
+        if entry.0 != ty {
+            *entry = (ty, ty.initial());
+        }
+        &mut entry.1
+    }
+
+    pub fn assignment(&self, id: NodeId, attribute: &Attribute) -> Value {
+        let ty = attribute.data_type;
+        match ty {
+            AttributeType::Boolean | AttributeType::Float => self.brushes[&id].value(ty).into(),
+            _ => self
+                .typed_values
+                .get(&id)
+                .filter(|(t, _)| *t == ty)
+                .map_or_else(|| ty.initial(), |(_, v)| v.clone()),
+        }
+    }
+
+    pub fn assign_field(&mut self, graph: &mut Graph, scene: &Scene, id: NodeId, value: Value) {
+        let whole = graph.get(id).is_some_and(|n| n.kind.spline_field());
         let Some(attribute) = graph.attribute_mut(id) else {
             return;
         };
         let mesh = self.mesh(scene, Some(id));
         if let Some(edit) = self.editing.get(&id) {
-            attribute.write(scene, &mesh, id, edit.values(value));
+            let mut changes: super::FieldChanges = edit
+                .selected
+                .iter()
+                .filter(|(_, indices)| !indices.is_empty())
+                .map(|(key, indices)| {
+                    (
+                        key.clone(),
+                        indices.iter().map(|&i| (i, value.clone())).collect(),
+                    )
+                })
+                .collect();
+            if whole {
+                for part in &scene.parts {
+                    if let Some(values) = changes.get_mut(&part.key) {
+                        values.extend((0..part.shape.counts().0).map(|i| (i, value.clone())));
+                    }
+                }
+            }
+            attribute.write_values(scene, &mesh, id, changes);
         }
     }
 
@@ -366,6 +426,13 @@ impl Objects {
             }
         }
         Arc::new(state)
+    }
+
+    pub fn active_control(&self, graph: &Graph, id: NodeId) -> Option<(Option<usize>, u32)> {
+        let edit = self.editing.get(&id)?;
+        let scene = graph.evaluate_node(id);
+        let (key, point) = edit.active(&scene, id)?;
+        (key.source == id).then(|| (key.slots.last().copied(), point))
     }
 
     pub fn active_edge(&self, scene: &Scene, id: NodeId) -> Option<(u32, u32)> {
@@ -429,7 +496,7 @@ impl Objects {
         id: NodeId,
     ) -> Option<(NodeId, Scene, Attribute)> {
         let (source, input) = if graph.get(id)?.mesh() {
-            (id, graph.evaluate_node(id))
+            graph.edit_input(id)
         } else {
             (graph.attribute_mesh(id)?, graph.attribute_preview(id))
         };
@@ -508,7 +575,7 @@ impl Objects {
     }
 
     pub fn switch(&mut self, graph: &Graph, scene: &Scene, id: NodeId, to: Element) {
-        if graph.attribute(id).is_some() {
+        if graph.attribute(id).is_some() || graph.is_curve(id) {
             return;
         }
         let mesh = self.mesh(scene, Some(id));
@@ -558,17 +625,72 @@ impl Objects {
             for target in &op.frame.targets {
                 let id = target.id;
                 let transform = op.for_target(target);
-                if target.node.is_some() {
-                    graph.get_mut(id).unwrap().kind = Kind::Transform(transform);
+                if let Some(node) = &target.node {
+                    match &mut graph.get_mut(node.id).unwrap().kind {
+                        Kind::Transform(t) | Kind::Bone(t) => *t = transform,
+                        _ => unreachable!(),
+                    }
                     outputs.push(id);
                     continue;
                 }
-                let output = graph.add_transform(id, transform, op.mask.clone());
-                self.set_mode(graph, output, Mode::Object);
+                let source = graph.transform_output(id);
+                let output = graph.add_transform(source, transform, op.mask.clone());
+                graph.get_mut(output).unwrap().viewport_transform = !op.direct_drag;
                 outputs.push(output);
             }
-            *selected = outputs;
+            if op.direct_drag {
+                *selected = outputs;
+            }
             ctx.request_repaint();
+        }
+    }
+
+    fn node_target(graph: &Graph, owner: NodeId, node: &crate::graph::Node, edit: bool) -> Target {
+        let (initial, basis, parent, origin, rotation) = match node.kind {
+            Kind::Bone(t) => {
+                let parent = graph.bone_space(node.inputs[0], &[]);
+                let world = parent.child(t);
+                let rotation = if edit {
+                    parent.rotation * t.pivot_rotation()
+                } else {
+                    world.rotation
+                };
+                (
+                    t,
+                    parent.rotation,
+                    Some(parent),
+                    world.matrix.w_axis.truncate(),
+                    rotation,
+                )
+            }
+            Kind::Transform(t) => {
+                let input = graph.input_orientation(node);
+                let basis = t.orientation.basis(input);
+                let rotation = if edit {
+                    basis * t.pivot_rotation()
+                } else {
+                    t.world_rotation(basis) * input * t.pivot_rotation()
+                };
+                (
+                    t,
+                    basis,
+                    None,
+                    Vec3::from(t.pivot) + basis * Vec3::from(t.translation),
+                    rotation,
+                )
+            }
+            _ => unreachable!(),
+        };
+        Target {
+            id: owner,
+            origin,
+            rotation: rotation.normalize(),
+            node: Some(NodeTransform {
+                id: node.id,
+                initial,
+                basis,
+                parent,
+            }),
         }
     }
 
@@ -586,23 +708,25 @@ impl Objects {
             if edit.is_some() && owner != id {
                 continue;
             }
-            if !drag_elements
-                && let Some(node) = graph.get(owner)
-                && let Kind::Transform(t) = node.kind
-            {
-                let input = graph.input_orientation(node);
-                let basis = t.orientation.basis(input);
-                let rotation = if edit.is_some() {
-                    basis * t.pivot_rotation()
-                } else {
-                    t.world_rotation(basis) * input * t.pivot_rotation()
-                };
-                targets.push(Target {
-                    id: owner,
-                    origin: Vec3::from(t.pivot) + basis * Vec3::from(t.translation),
-                    rotation: rotation.normalize(),
-                    node: Some(NodeTransform { initial: t, basis }),
-                });
+            let direct = graph
+                .get(owner)
+                .filter(|n| matches!(n.kind, Kind::Transform(_) | Kind::Bone(_)));
+            let node = if direct.is_some() || edit.is_some() {
+                direct
+            } else {
+                graph.matching_transform(owner, None)
+            };
+            if !drag_elements && let Some(node) = node {
+                // A selected ancestor already carries the child through
+                // this gesture. Applying a second delta would move it twice.
+                if edit.is_none()
+                    && selected.len() > 1
+                    && ((node.bone() && graph.selected_ancestor(node, selected))
+                        || (node.id != owner && selected.contains(&node.id)))
+                {
+                    continue;
+                }
+                targets.push(Self::node_target(graph, owner, node, edit.is_some()));
                 continue;
             }
             let mut parts = scene.parts.iter().filter(|p| p.owner == owner);
@@ -704,8 +828,16 @@ impl Objects {
             self.update_operation(false, ctx, view, scene, graph, selected);
             return true;
         }
-        let edit = selected.last().copied().filter(|&id| self.editing(id));
+        // Bone Edit Mode operates on the rest frame. The display mesh is
+        // only a pick target, never an editable collection of vertices.
+        let edit = selected
+            .last()
+            .copied()
+            .filter(|&id| self.editing(id) && graph.get(id).is_some_and(|n| !n.bone()));
         let attribute = edit.filter(|&id| graph.attribute(id).is_some());
+        let whole = attribute
+            .and_then(|id| graph.get(id))
+            .is_some_and(|n| n.kind.spline_field());
         if let Some(id) = attribute.filter(|&id| self.mode(id) == Mode::Paint) {
             if let Some(adjustment) = &self.adjustment {
                 if adjustment.update(ctx, self.brushes.get_mut(&id).unwrap()) {
@@ -726,10 +858,17 @@ impl Objects {
                 && (response.is_pointer_button_down_on() || response.clicked())
                 && ctx.input(|i| i.pointer.primary_pressed())
             {
-                let picker = self.paint_picker(scene, view);
+                let picker = if graph.is_curve(id) {
+                    let mut picker = Picker::new(view, scene, self.mesh(scene, None));
+                    picker.whole_splines = whole;
+                    Arc::new(picker)
+                } else {
+                    self.paint_picker(scene, view)
+                };
                 self.stroke = Some(PaintStroke::new(
                     graph.attribute(id).unwrap(),
                     brush,
+                    self.assignment(id, graph.attribute(id).unwrap()),
                     scene,
                     picker,
                 ));
@@ -854,11 +993,11 @@ impl Objects {
                 && ctx.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Delete))
             {
                 let value = if ctx.input(|i| i.key_pressed(Key::Delete)) {
-                    0.
+                    a.settings.default_value.clone()
                 } else {
-                    self.brushes[&id].value(a.data_type)
+                    self.assignment(id, a)
                 };
-                self.assign(graph, scene, id, value);
+                self.assign_field(graph, scene, id, value);
                 ctx.request_repaint();
             }
         }
@@ -868,6 +1007,7 @@ impl Objects {
         // Alt always targets an edge, whatever the current selection domain.
         let alt = ctx.input(|i| i.modifiers.alt);
         if let Some(id) = edit
+            && !whole
             && (alt || (ctrl && response.clicked()))
         {
             if response.clicked()
@@ -912,7 +1052,8 @@ impl Objects {
             }
         {
             let mesh = self.mesh(scene, edit);
-            let picker = Picker::new(view, scene, mesh).with_xray(self.selection.xray);
+            let mut picker = Picker::new(view, scene, mesh).with_xray(self.selection.xray);
+            picker.whole_splines = whole;
             let tweak = active == SelectTool::Tweak;
             let mut region = active == SelectTool::Circle || (start && !tweak);
             if active != SelectTool::Circle && (!start || self.selection.uses_gizmo()) {
@@ -940,7 +1081,22 @@ impl Objects {
                         region = false;
                     } else if !region && !ctrl {
                         if let Some(hit) = hit {
-                            state.click(hit, shift);
+                            if whole {
+                                let key = hit.0;
+                                if !shift {
+                                    state.clear();
+                                }
+                                if !(shift && state.selected.remove(&key).is_some())
+                                    && let Some(part) =
+                                        scene.parts.iter().find(|p| p.key == key && p.owner == id)
+                                {
+                                    state
+                                        .selected
+                                        .insert(key, (0..part.shape.counts().0).collect());
+                                }
+                            } else {
+                                state.click(hit, shift);
+                            }
                         } else if !start
                             && let Some(other) = picker.object(pos)
                             && other != id
@@ -1002,7 +1158,7 @@ impl Objects {
             // Directly dragging elements still moves the selection. Only
             // shortcuts and gizmo handles operate on a Transform's pivot.
             let drag_elements = edit.is_some() && drag && handle.is_none();
-            let Some(frame) = self.frame(graph, scene, selected, drag_elements) else {
+            let Some(mut frame) = self.frame(graph, scene, selected, drag_elements) else {
                 return false;
             };
             if frame.pivot_edit && tool == Tool::Scale {
@@ -1016,7 +1172,15 @@ impl Objects {
                 }
                 attribute
             });
+            if let Some(selection) = &mask {
+                let owner = frame.targets[0].id;
+                if let Some(node) = graph.matching_transform(owner, Some(selection)) {
+                    frame.targets[0] = Self::node_target(graph, owner, node, false);
+                    frame.targets[0].rotation = frame.local;
+                }
+            }
             let mut op = Operation::new(frame, mask, mesh, self.settings, tool, pos, drag);
+            op.direct_drag = drag && handle.is_none();
             if let Some((_, constraint)) = handle {
                 op.constraint = constraint;
             }

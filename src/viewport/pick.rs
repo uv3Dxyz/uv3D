@@ -100,6 +100,22 @@ struct Point {
 }
 
 impl Point {
+    fn nearest(self, other: Self, pos: Pos2) -> Self {
+        let delta = other.screen - self.screen;
+        let t = ((pos - self.screen).dot(delta) / delta.length_sq().max(1e-10)).clamp(0., 1.);
+        self.along(other, t)
+    }
+
+    fn intersects(self, other: Self, picker: &Picker, region: &Region) -> bool {
+        let steps = (self.screen.distance(other.screen) / 3.)
+            .ceil()
+            .clamp(1., 2048.) as usize;
+        (0..=steps).any(|i| {
+            let p = self.along(other, i as f32 / steps as f32);
+            region.contains(p.screen) && picker.visible(p)
+        })
+    }
+
     // Perspective-correct interpolation along the projected segment.
     fn along(self, other: Self, t: f32) -> Self {
         let inv_w = (1. - t) * self.inv_w + t * other.inv_w;
@@ -125,7 +141,29 @@ pub(super) use surface::SurfaceBrush;
 
 // Index projected triangles in small tiles once per pick. A box can then
 // test thousands of elements against the same visible surface.
+struct Path {
+    owner: NodeId,
+    key: MeshKey,
+    points: Vec<Point>,
+    controls: u32,
+}
+
+impl Path {
+    fn nearest(&self, pos: Pos2) -> impl Iterator<Item = Point> + '_ {
+        self.points.windows(2).map(move |s| s[0].nearest(s[1], pos))
+    }
+
+    fn intersects(&self, picker: &Picker, region: &Region) -> bool {
+        self.points
+            .windows(2)
+            .any(|s| s[0].intersects(s[1], picker, region))
+    }
+}
+
 pub struct Picker {
+    paths: Vec<Path>,
+    loose: Vec<[usize; 2]>,
+    pub(super) whole_splines: bool,
     view: View,
     owners: Vec<NodeId>,
     mesh: Arc<Mesh>,
@@ -202,7 +240,54 @@ impl Picker {
                 }
             }
         }
+        let paths = ranges(scene)
+            .filter_map(|r| {
+                let spline = r.part.spline.as_ref()?;
+                let n = spline.points.len();
+                if (0..n).any(|i| r.hidden(&mesh, Element::Vertex, i)) {
+                    return None;
+                }
+                let controls = mesh.vertices[r.first..r.first + n]
+                    .iter()
+                    .map(|v| Vec3::from(v.position))
+                    .collect::<Vec<_>>();
+                let samples = spline
+                    .sample(&controls)
+                    .into_iter()
+                    .map(|p| {
+                        let world = r.part.model.transform_point3(p);
+                        let clip = view.vp * world.extend(1.);
+                        Point {
+                            screen: view.screen(world),
+                            z: clip.z / clip.w,
+                            world,
+                            inv_w: clip.w.recip(),
+                            moving: false,
+                        }
+                    })
+                    .collect();
+                Some(Path {
+                    owner: r.part.owner,
+                    key: r.part.key.clone(),
+                    points: samples,
+                    controls: n as u32,
+                })
+            })
+            .collect();
+        let loose = mesh
+            .loose
+            .iter()
+            .filter_map(|&edge| {
+                let endpoints = mesh.edges.as_chunks::<2>().0[edge].map(|v| v as usize);
+                let owner = mesh.vertices[endpoints[0]].part as usize;
+                (scene.parts[owner].spline.is_none() && !mesh.hidden.get(Element::Edge, edge))
+                    .then_some(endpoints)
+            })
+            .collect();
         Self {
+            paths,
+            loose,
+            whole_splines: false,
             view: *view,
             owners: scene.parts.iter().map(|p| p.owner).collect(),
             mesh,
@@ -281,7 +366,74 @@ impl Picker {
     }
 
     pub fn object(&self, pos: Pos2) -> Option<NodeId> {
-        self.front(pos).map(|h| h.owner)
+        self.path_at(pos, None)
+            .map(|p| p.owner)
+            .or_else(|| {
+                self.loose
+                    .iter()
+                    .filter_map(|&[a, b]| {
+                        let p = self.points[a].nearest(self.points[b], pos);
+                        let d = p.screen.distance_sq(pos);
+                        (d <= 36. && self.visible(p))
+                            .then_some((d, self.owners[self.mesh.vertices[a].part as usize]))
+                    })
+                    .min_by(|a, b| a.0.total_cmp(&b.0))
+                    .map(|(_, owner)| owner)
+            })
+            .or_else(|| self.front(pos).map(|h| h.owner))
+    }
+
+    fn path_at(&self, pos: Pos2, id: Option<NodeId>) -> Option<&Path> {
+        let mut best = (49., 1.);
+        let mut hit = None;
+        for path in self
+            .paths
+            .iter()
+            .filter(|p| id.is_none_or(|i| p.owner == i))
+        {
+            for p in path.nearest(pos) {
+                let score = (p.screen.distance_sq(pos), p.z);
+                if score < best && self.visible(p) {
+                    best = score;
+                    hit = Some(path);
+                }
+            }
+        }
+        hit
+    }
+
+    pub(super) fn paint_curves(
+        &self,
+        scene: &Scene,
+        start: Pos2,
+        end: Pos2,
+        radius: f32,
+    ) -> Values {
+        let mut values = Values::new();
+        if self.whole_splines {
+            let steps = (start.distance(end) / (radius * 0.35).min(8.)).ceil() as usize;
+            for path in &self.paths {
+                let mut influence = 0_f32;
+                for i in 0..=steps {
+                    let pos = start.lerp(end, i as f32 / steps.max(1) as f32);
+                    for p in path.nearest(pos) {
+                        let amount = 1. - pos.distance(p.screen) / radius;
+                        if amount > influence && self.visible(p) {
+                            influence = amount;
+                        }
+                    }
+                }
+                if influence > 0. {
+                    values.insert(
+                        path.key.clone(),
+                        (0..path.controls).map(|i| (i, influence)).collect(),
+                    );
+                }
+            }
+        } else if let Some(part) = scene.parts.first() {
+            values = self.brush(scene, Element::Vertex, start, end, radius, part.owner);
+        }
+        values
     }
 
     pub fn surface(&self, pos: Pos2) -> Option<Vec3> {
@@ -343,6 +495,9 @@ impl Picker {
         id: NodeId,
         domain: Element,
     ) -> Option<(MeshKey, u32)> {
+        if self.whole_splines {
+            return self.path_at(pos, Some(id)).map(|p| (p.key.clone(), 0));
+        }
         let face_at_pointer = || {
             let mut nearest = None;
             self.selection_hits(pos, |hit| {
@@ -418,6 +573,18 @@ impl Picker {
 
     pub fn objects_in(&self, region: &Region) -> std::collections::BTreeSet<NodeId> {
         let mut hits = std::collections::BTreeSet::new();
+        let curves: ahash::AHashSet<_> = self.paths.iter().map(|p| p.owner).collect();
+        for path in &self.paths {
+            if path.intersects(self, region) {
+                hits.insert(path.owner);
+            }
+        }
+        for &[a, b] in &self.loose {
+            let owner = self.owners[self.mesh.vertices[a].part as usize];
+            if !hits.contains(&owner) && self.points[a].intersects(self.points[b], self, region) {
+                hits.insert(owner);
+            }
+        }
         region.sample(|pos| {
             self.selection_hits(pos, |hit| {
                 hits.insert(hit.owner);
@@ -428,6 +595,10 @@ impl Picker {
                 continue;
             }
             let owner = self.owners[self.mesh.vertices[i].part as usize];
+            // In Object Mode only the evaluated path is visible.
+            if curves.contains(&owner) {
+                continue;
+            }
             if !hits.contains(&owner) && region.contains(p.screen) && self.visible(*p) {
                 hits.insert(owner);
             }
@@ -444,6 +615,20 @@ impl Picker {
         set: &mut Selection,
         subtract: bool,
     ) {
+        if self.whole_splines {
+            for path in self
+                .paths
+                .iter()
+                .filter(|p| p.owner == id && p.intersects(self, region))
+            {
+                if subtract {
+                    set.remove(&path.key);
+                } else {
+                    set.insert(path.key.clone(), (0..path.controls).collect());
+                }
+            }
+            return;
+        }
         // A circle sweeps continuously between pointer samples. Reuse brush
         // picking to include edges and faces crossed between their centers.
         if let Region::Circle { start, end, radius } = *region {
@@ -492,7 +677,9 @@ impl Picker {
         for part in &mut reflected.parts {
             part.model = matrix * part.model;
         }
-        Self::new(&self.view, &reflected, self.mesh.clone())
+        let mut reflected = Self::new(&self.view, &reflected, self.mesh.clone());
+        reflected.whole_splines = self.whole_splines;
+        reflected
     }
 
     // Sample a swept circle. A face under the brush is reachable even when

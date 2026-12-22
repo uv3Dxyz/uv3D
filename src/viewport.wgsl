@@ -64,14 +64,15 @@ struct Surface {
     @location(3) @interpolate(flat) color: vec4f,
     @location(4) @interpolate(flat) settings: vec3f,
     @location(5) weight: f32,
+    @location(6) preview: vec4f,
 }
 
 @vertex
-fn mesh_vs(@location(0) position: vec3f, @location(1) normal: vec3f, @location(2) ao: f32, @location(3) part_index: u32, @location(5) weight: f32) -> Surface {
+fn mesh_vs(@location(0) position: vec3f, @location(1) normal: vec3f, @location(2) ao: f32, @location(3) part_index: u32, @location(5) weight: f32, @location(6) preview: vec4f) -> Surface {
     let part = parts[part_index];
     let world = part.model * vec4f(position, 1);
     let n = normalize((part.normal * vec4f(normal, 0)).xyz);
-    return Surface(scene.view_proj * world, world.xyz, n, ao, part.color, part.settings.xyz, weight);
+    return Surface(scene.view_proj * world, world.xyz, n, ao, part.color, part.settings.xyz, weight, preview);
 }
 
 fn weight_color(w: f32) -> vec3f {
@@ -79,6 +80,10 @@ fn weight_color(w: f32) -> vec3f {
     let t = saturate(w) * 4.0;
     let rgb = saturate(vec3f(t - 2.0, 2.0 - abs(t - 2.0), 2.0 - t));
     return mix(vec3f(0.04, 0.07, 0.04), vec3f(1.0), rgb);
+}
+
+fn field_color(weight:f32, preview:vec4f) -> vec3f {
+    return select(weight_color(weight),preview.rgb,preview.a > 0.5);
 }
 
 @fragment
@@ -97,7 +102,7 @@ fn solid_fs(input: Surface) -> @location(0) vec4f {
     // Only the -1 sentinel should fall back to material shading.
     if input.weight > -0.5 {
         let light = (0.62 + 0.34 * diffuse + 0.16 * bounce) * input.ao;
-        return vec4f(weight_color(input.weight) * light + vec3f(0.13 * rim), scene.eye.w);
+        return vec4f(field_color(input.weight,input.preview) * light + vec3f(0.13 * rim), scene.eye.w);
     }
     let reflected = reflect(-v,n);
     let shine = pow(saturate(dot(reflected,l)), mix(110.,4.,sqrt(roughness)));
@@ -146,23 +151,30 @@ struct Handle {
     @builtin(position) clip: vec4f,
     @location(0) uv: vec2f,
     @location(1) @interpolate(flat) selected: u32,
+    @location(2) @interpolate(flat) weight: f32,
+    @location(3) @interpolate(flat) preview: vec4f,
 }
 
 @vertex
-fn handle_vs(@builtin(vertex_index) corner:u32, @location(0) position:vec3f, @location(3) index:u32, @location(4) selected:u32) -> Handle {
+fn handle_vs(@builtin(vertex_index) corner:u32, @location(0) position:vec3f, @location(3) index:u32, @location(4) selected:u32, @location(5) weight:f32, @location(6) preview:vec4f) -> Handle {
     let part = parts[index];
     let uv = array(vec2f(-1,-1),vec2f(1,-1),vec2f(1,1),vec2f(-1,-1),vec2f(1,1),vec2f(-1,1))[corner];
-    if part.settings.z < 1.5 { return Handle(vec4f(0.,0.,-1.,1.),uv,selected); }
+    if part.settings.z < 1.5 { return Handle(vec4f(0.,0.,-1.,1.),uv,selected,-1.,preview); }
     let clip = scene.view_proj * part.model * vec4f(position,1);
-    let size = select(2.6,4.0,selected != 0u);
+    let curve = part.settings.y > 1.5;
+    let size = select(2.6,4.0,selected != 0u) + select(0.,2.,curve);
     let xy = clip.xy + uv * scene.settings.zw * size * clip.w;
-    return Handle(vec4f(xy, clip.z - 0.000001 * clip.w, clip.w),uv,selected);
+    return Handle(vec4f(xy, clip.z - 0.000001 * clip.w, clip.w),uv,selected,select(-1.,weight,curve),preview);
 }
 
 @fragment
 fn handle_fs(input:Handle) -> @location(0) vec4f {
     let distance = length(input.uv);
     if distance > 1. { discard; }
+    if input.weight >= 0. {
+        let border = select(vec3f(0.07,0.06,0.11),vec3f(1.,0.62,0.15),input.selected != 0u);
+        return vec4f(select(field_color(input.weight,input.preview),border,distance>0.72),1.);
+    }
     let fill = select(vec3f(0.89,0.86,1.),vec3f(1.,0.62,0.15),input.selected != 0u);
     return vec4f(select(fill,vec3f(0.07,0.06,0.11),distance>0.74),1.);
 }
@@ -175,24 +187,26 @@ fn selection_fs(input: Surface) -> @location(0) vec4f {
     let light = 0.85 + 0.15 * abs(dot(normal, normalize(scene.eye.xyz - input.position)));
     var color = vec3f(1.,0.61,0.17);
     if input.weight > -0.5 {
-        color = mix(weight_color(input.weight), color, 0.64);
+        color = mix(field_color(input.weight,input.preview), color, 0.64);
     }
     return vec4f(color * light, max(0.56, scene.eye.w));
 }
 
 struct Edge {
     @builtin(position) clip: vec4f,
-    @location(0) @interpolate(flat) weight: f32,
+    @location(0) weight: f32,
+    @location(1) @interpolate(flat) tint: vec3f,
+    @location(2) preview:vec4f,
 }
 
 @fragment
 fn edge_fs(input: Edge) -> @location(0) vec4f {
-    return vec4f(select(vec3f(1.,0.57,0.16), weight_color(input.weight), input.weight >= 0.), 1.);
+    return vec4f(select(input.tint, field_color(input.weight,input.preview), input.weight >= 0.), 1.);
 }
 
 // Draw a screen-space strip so the selection remains visible at any zoom.
 @vertex
-fn edge_vs(@builtin(vertex_index) corner:u32, @location(0) start:vec3f, @location(1) end:vec3f, @location(3) index:u32, @location(5) weight:f32) -> Edge {
+fn edge_vs(@builtin(vertex_index) corner:u32, @location(0) start:vec3f, @location(1) end:vec3f, @location(3) index:u32, @location(5) weights:vec2f, @location(6) color_a:vec4f, @location(7) color_b:vec4f) -> Edge {
     let mvp = scene.view_proj * parts[index].model;
     let a = mvp * vec4f(start, 1.);
     let b = mvp * vec4f(end, 1.);
@@ -200,6 +214,9 @@ fn edge_vs(@builtin(vertex_index) corner:u32, @location(0) start:vec3f, @locatio
     let normal = vec2f(-d.y,d.x) / max(length(d),0.00001);
     let uv = array(vec2f(0,-1),vec2f(1,-1),vec2f(1,1),vec2f(0,-1),vec2f(1,1),vec2f(0,1))[corner];
     let p = mix(a,b,uv.x);
-    let size = select(1.7, 2.8, weight < -1.);
-    return Edge(vec4f(p.xy + normal * uv.y * scene.settings.zw * size * p.w, p.z - 0.000001 * p.w, p.w),weight);
+    let weight = mix(weights.x, weights.y, uv.x);
+    // -4 is a handle, -3 an unweighted path, -2 an outline, -1 a selected edge.
+    let tint = select(vec3f(1.,0.57,0.16),parts[index].color.rgb,weight == -3. && parts[index].settings.z != 1.);
+    let size = select(select(1.7, 2.8, weight == -2.), 0.9, weight == -4.);
+    return Edge(vec4f(p.xy + normal * uv.y * scene.settings.zw * size * p.w, p.z - 0.000001 * p.w, p.w),weight,tint,mix(color_a,color_b,uv.x));
 }

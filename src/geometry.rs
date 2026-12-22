@@ -1,4 +1,5 @@
 mod polygons;
+pub mod splines;
 use crate::obj::ObjMesh;
 use glam::{Vec2, Vec3};
 use polygons::{Polygons, triangulate};
@@ -184,8 +185,10 @@ impl Tube {
                     normal: normal.to_array(),
                     ao,
                     part: 0,
+                    material_part: 0,
                     selected: 0,
                     weight: -1.,
+                    preview: [0; 4],
                 });
 
                 let next_ring = (ring + 1) % self.segments;
@@ -209,9 +212,13 @@ pub struct Vertex {
     pub position: [f32; 3],
     pub(crate) normal: [f32; 3],
     ao: f32,
-    pub part: u32,
+    // The shader reads a material slot at location 3. CPU operations keep
+    // using the geometry part, even when its islands have different materials.
+    pub material_part: u32,
     pub selected: u32,
     pub weight: f32,
+    pub preview: [u8; 4],
+    pub part: u32,
 }
 
 // Edit visibility never renumbers the mesh used by evaluation or picking.
@@ -230,8 +237,11 @@ pub struct Mesh {
     pub indices: Arc<Vec<u32>>,
     pub faces: Arc<Polygons>,
     pub edges: Arc<Vec<u32>>,
+    // Edge indices without incident faces, for solid-view drawing and picking.
+    pub loose: Arc<Vec<usize>>,
     pub highlights: Vec<u32>,
     pub edge_weights: Vec<f32>,
+    pub edge_colors: Vec<[u8; 4]>,
     pub hidden: Hidden,
 }
 
@@ -279,6 +289,10 @@ impl Mesh {
             vertices: Vec::with_capacity(data.topology.vertices as usize),
             indices: Arc::new(Vec::with_capacity(data.topology.triangles as usize * 3)),
             edges: Arc::new(Vec::with_capacity(data.topology.edges.len() * 2)),
+            loose: Arc::new(
+                (data.topology.edges.len() - data.topology.loose.len()..data.topology.edges.len())
+                    .collect(),
+            ),
             ..Default::default()
         };
         for i in 0..data.topology.vertices as usize {
@@ -287,8 +301,10 @@ impl Mesh {
                 normal: [0., 0., 1.],
                 ao: 1.,
                 part: 0,
+                material_part: 0,
                 selected: 0,
                 weight: -1.,
+                preview: [0; 4],
             });
         }
         Arc::make_mut(&mut mesh.edges).extend(data.topology.edges.iter().flatten().copied());
@@ -317,8 +333,10 @@ impl Mesh {
                         normal: corner.normalize().to_array(),
                         ao: 1.,
                         part: 0,
+                        material_part: 0,
                         selected: 0,
                         weight: -1.,
+                        preview: [0; 4],
                     });
                 }
             }
@@ -363,10 +381,13 @@ impl Mesh {
             let offset = result.vertices.len() as u32;
             for v in &mut mesh.vertices {
                 v.part = index as u32;
+                v.material_part = v.part;
             }
             result.vertices.append(&mut mesh.vertices);
             Arc::make_mut(&mut result.faces).append(&mesh.faces, offset);
             Arc::make_mut(&mut result.indices).extend(mesh.indices.iter().map(|i| i + offset));
+            let edge_start = result.edges.len() / 2;
+            Arc::make_mut(&mut result.loose).extend(mesh.loose.iter().map(|&i| i + edge_start));
             Arc::make_mut(&mut result.edges).extend(mesh.edges.iter().map(|i| i + offset));
         }
         result

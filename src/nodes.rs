@@ -2,7 +2,7 @@ mod cut;
 mod menu;
 
 use crate::{
-    geometry::Primitive,
+    geometry::{Primitive, splines::CurvePrimitive},
     graph::{Connection, Graph, Kind, Node, NodeId},
     ui::*,
     viewport::Objects,
@@ -15,16 +15,37 @@ const NODE_SIZE: Vec2 = vec2(166., 36.);
 impl Kind {
     pub fn style(&self) -> (Icon, Color32, &'static str) {
         match self {
+            Self::Mesh(_) => (Icon::GridFill, PURPLE, "Mesh data"),
             Self::Source(Primitive::Obj(_)) => (Icon::Load, MINT, "OBJ import"),
             Self::SaveObj(_) => (Icon::Save, MINT, "OBJ export"),
             Self::Source(Primitive::Tube(_)) => (Icon::Knot, PURPLE, "Mesh primitive"),
             Self::Source(Primitive::Cube { .. }) => (Icon::Cube, PURPLE, "Mesh primitive"),
             Self::Transform(_) => (Icon::Move, BLUE, "Geometry modifier"),
+            Self::Bone(_) => (Icon::Bone, BLUE, "Rigging"),
+            Self::BoneDeform(_) => (Icon::Bone, MINT, "Mesh deformation"),
+            Self::AutomaticWeights => (Icon::Bone, MASK, "Rigging"),
             Self::Material(_) => (Icon::Material, PINK, "Surface shading"),
+            Self::Curve(_) => (Icon::Spline, MINT, "Curve"),
+            Self::Spline(_) => (Icon::Spline, BLUE, "Curve primitive"),
+            Self::CurvePrimitive(CurvePrimitive::Circle { .. }) => {
+                (Icon::CurveCircle, BLUE, "Curve primitive")
+            }
+            Self::CurvePrimitive(CurvePrimitive::Line { .. }) => {
+                (Icon::CurveLine, BLUE, "Curve primitive")
+            }
+            Self::CurveAttribute(..) => (Icon::Spline, MASK, "Curve attribute"),
             Self::JoinMesh => (Icon::Join, MINT, "Geometry modifier"),
+            Self::JoinCurve => (Icon::Join, MINT, "Curve modifier"),
+            Self::CurveToMesh { .. } => (Icon::GridFill, MINT, "Conversion"),
+            Self::MeshToCurve => (Icon::Spline, MINT, "Conversion"),
             Self::Subset => (Icon::Subset, MINT, "Geometry modifier"),
             Self::ApplySubset(_) => (Icon::ApplySubset, MINT, "Geometry modifier"),
             Self::SurfaceDeform(_) => (Icon::SurfaceDeform, MINT, "Geometry modifier"),
+            Self::MeshDeform(_) => (Icon::MeshDeform, MINT, "Geometry modifier"),
+            Self::Shrinkwrap(_) => (Icon::Shrinkwrap, MINT, "Geometry modifier"),
+            Self::SmoothMesh(_) => (Icon::SmoothMesh, MINT, "Geometry modifier"),
+            Self::LaplacianSmooth(_) => (Icon::LaplacianSmooth, MINT, "Geometry modifier"),
+            Self::CorrectiveSmooth(_) => (Icon::CorrectiveSmooth, MINT, "Geometry modifier"),
             Self::Subdivision(_) => (Icon::Subdivision, MINT, "Geometry modifier"),
             Self::LoopCut(_) => (Icon::LoopCut, MINT, "Geometry modifier"),
             Self::Extrude(_) => (Icon::Extrude, MINT, "Geometry modifier"),
@@ -60,7 +81,10 @@ fn node_size(node: &Node) -> Vec2 {
         Kind::SaveAttribute(_)
             | Kind::LoadAttribute(_)
             | Kind::BridgeEdgeLoops(_)
+            | Kind::LaplacianSmooth(_)
+            | Kind::CorrectiveSmooth(_)
             | Kind::SurfaceDeform(_)
+            | Kind::AutomaticWeights
             | Kind::TriangulateFaces(_)
     ) {
         return vec2(206_f32.max(socket_width), NODE_SIZE.y);
@@ -97,6 +121,15 @@ impl Socket {
                     + rect.width() * (slot + 1) as f32 / (node.input_socket_count() + 1) as f32,
                 rect.top(),
             )
+        } else if node.automatic_weights() {
+            let index = match self.port {
+                Port::Member(id) => node.outputs.iter().position(|o| o.id == id).unwrap_or(0),
+                _ => node.outputs.len(),
+            };
+            pos2(
+                rect.left() + rect.width() * (index + 1) as f32 / (node.outputs.len() + 2) as f32,
+                rect.bottom(),
+            )
         } else if !node.outputs.is_empty() {
             let index = match self.port {
                 Port::Output => 1,
@@ -107,14 +140,15 @@ impl Socket {
                 rect.left() + rect.width() * index as f32 / (node.outputs.len() + 3) as f32,
                 rect.bottom(),
             )
-        } else if node.kind.transfers_attributes() {
+        } else if node.attribute_output() {
+            let slots = node.input_socket_count().max(2);
             let x = if self.port == Port::Attributes {
-                node.input_socket_count()
+                slots
             } else {
                 1
             };
             pos2(
-                rect.left() + rect.width() * x as f32 / (node.input_socket_count() + 1) as f32,
+                rect.left() + rect.width() * x as f32 / (slots + 1) as f32,
                 rect.bottom(),
             )
         } else {
@@ -144,9 +178,7 @@ impl Socket {
         }
         if group
             && output.port == Port::Output
-            && graph
-                .get(output.node)
-                .is_some_and(|n| n.kind.transfers_attributes())
+            && graph.get(output.node).is_some_and(|n| n.attribute_output())
         {
             return;
         }
@@ -158,9 +190,12 @@ fn group_socket_menu(
     port: &Response,
     graph: &Graph,
     node: &Node,
-    attributes: bool,
+    socket: usize,
 ) -> Option<Connection> {
-    let links = || node.links().filter(|l| l.group == attributes);
+    let links = || {
+        node.links()
+            .filter(|&link| node.link_socket(link) == socket)
+    };
     let mut connected = links();
     let first = connected.next()?;
     if connected.next().is_none() {
@@ -170,8 +205,12 @@ fn group_socket_menu(
     port.context_menu(|ui| {
         ui.set_min_width(160.);
         ui.set_max_width(320.);
-        ui.strong(if attributes {
+        ui.strong(if node.attribute_group(socket) {
             "Disconnect attributes"
+        } else if node.bone_group() {
+            "Disconnect bone"
+        } else if matches!(node.kind, Kind::JoinCurve | Kind::Curve(_)) {
+            "Disconnect curve"
         } else {
             "Disconnect mesh"
         });
@@ -207,7 +246,11 @@ fn output_menu(port: &Response, graph: &Graph, node: &Node, kind: Port) -> Optio
                 ui.strong("Expose attribute");
                 let members = graph.attribute_members(node.id);
                 if members.is_empty() {
-                    ui.weak("Connect attributes to the wide orange input.");
+                    ui.weak(if node.automatic_weights() {
+                        "Connect bones to the blue input."
+                    } else {
+                        "Connect attributes to the wide orange input."
+                    });
                 }
                 let exposed: Vec<_> = node
                     .outputs
@@ -237,9 +280,8 @@ fn output_menu(port: &Response, graph: &Graph, node: &Node, kind: Port) -> Optio
             let mut found = false;
             for other in &graph.nodes {
                 for link in other.links().filter(|l| l.from == id) {
-                    let collection = node.kind.transfers_attributes()
-                        && id == node.id
-                        && other.is_collection_link(link);
+                    let collection =
+                        node.attribute_output() && id == node.id && other.is_collection_link(link);
                     if collection != (kind == Port::Attributes) {
                         continue;
                     }
@@ -401,6 +443,8 @@ pub struct NodeEditor {
     #[serde(skip)]
     drag: Option<Socket>,
     #[serde(skip)]
+    bake_status: Option<(String, Color32, f64)>,
+    #[serde(skip)]
     cut: cut::WireCut,
     #[serde(skip)]
     drag_origin: Vec2,
@@ -451,6 +495,44 @@ impl NodeEditor {
 
     pub fn reveal(&mut self, id: NodeId) {
         self.reveal = Some(id);
+    }
+
+    pub fn bake(
+        &mut self,
+        ctx: &Context,
+        graph: &mut Graph,
+        selected: &mut Vec<NodeId>,
+        objects: &mut Objects,
+        curve: bool,
+    ) {
+        let result = if curve {
+            graph.bake_curve(selected)
+        } else {
+            graph.bake_mesh(selected)
+        };
+        let (message, color) = match result {
+            Ok(id) => {
+                let node = graph.get_mut(id).unwrap();
+                if !selected.contains(&id) {
+                    node.position = self.grid.snap(node.position.into());
+                }
+                let name = node.name.clone();
+                *selected = vec![id];
+                objects.preview_output = None;
+                objects.set_mode(graph, id, crate::viewport::Mode::Object);
+                self.reveal(id);
+                (format!("Baked to {name}   •   Original nodes kept"), MINT)
+            }
+            Err(error) => (error.to_owned(), PINK),
+        };
+        self.bake_status = Some((message, color, ctx.input(|i| i.time) + 4.));
+        ctx.request_repaint_after(std::time::Duration::from_secs(4));
+        ctx.request_repaint();
+    }
+
+    pub fn bake_feedback(&self, ui: &Ui) -> Option<(&str, Color32)> {
+        let (text, color, until) = self.bake_status.as_ref()?;
+        (ui.input(|i| i.time) < *until).then_some((text, *color))
     }
 
     pub fn duplicate(&mut self, graph: &mut Graph, selected: &mut Vec<NodeId>) {
@@ -616,35 +698,54 @@ impl NodeEditor {
                         .read_response(Id::unique(("node", node.id)))
                         .is_some_and(|r| r.secondary_clicked())
                 }));
-        if let Some((mut kind, interactive)) = self.menu.show(ui, head, body, context_click) {
+        if let Some((choice, interactive)) = self.menu.show(ui, head, body, context_click) {
+            let mut kind = choice.kind;
+            if let Kind::Bone(t) = &mut kind
+                && selected
+                    .iter()
+                    .any(|&id| graph.get(id).is_some_and(Node::bone))
+            {
+                // Place a new child at the tip of the unit parent shape.
+                t.pivot = [0., 1., 0.];
+            }
             let before = interactive.then(|| graph.clone());
-            if let Kind::Attribute(attribute) = &mut kind
+            let curve = kind.curve_domain().is_some();
+            let whole = kind.spline_field();
+            if let Kind::Attribute(attribute) | Kind::CurveAttribute(_, attribute) = &mut kind
                 && let Some(&id) = selected.last()
                 && graph.get(id).is_some_and(Node::mesh)
                 && objects.editing(id)
+                && graph.is_curve(id) == curve
                 && objects.domain(id) == attribute.domain
             {
-                *attribute = objects.capture(&graph.evaluate_node(id), id, false);
+                let (_, scene) = graph.edit_input(id);
+                *attribute = objects.capture(&scene, id, false);
+                if whole {
+                    attribute.select_splines(&scene);
+                }
             }
             if let Kind::LoopCut(cut) = &mut kind
                 && let Some(&id) = selected.last()
                 && graph.get(id).is_some_and(Node::mesh)
-                && let Some((part, edge)) = objects.active_edge(&graph.evaluate_node(id), id)
+                && let Some((part, edge)) = objects.active_edge(&graph.edit_input(id).1, id)
             {
                 cut.part = part;
                 cut.edge = edge;
             }
-            let id = if matches!(kind, Kind::Subset)
+            let id = if matches!(kind, Kind::Subset | Kind::MeshToCurve)
                 && let Some(&id) = selected.last()
                 && graph.get(id).is_some_and(Node::mesh)
+                && !graph.is_curve(id)
                 && objects.editing(id)
-                && objects.domain(id) == crate::graph::Element::Face
-                && let scene = graph.evaluate_node(id)
+                && Some(objects.domain(id)) == kind.mask_domain()
+                && let (source, scene) = graph.edit_input(id)
                 && objects.can_capture(&scene, id)
             {
                 let mask = objects.capture(&scene, id, false);
-                let faces = graph.add(Kind::Attribute(mask), Some(id));
-                graph.add(kind, Some(faces))
+                let selection = graph.add(Kind::Attribute(mask), Some(source));
+                graph.add(kind, Some(selection))
+            } else if choice.standalone {
+                graph.add(kind, None)
             } else {
                 graph.add_from_selection(kind, selected)
             };
@@ -656,6 +757,25 @@ impl NodeEditor {
                 let node = graph.get_mut(id).unwrap();
                 node.position = self.grid.snap(node.position.into());
             }
+        }
+        let curve = graph.prefer_curve(selected);
+        let bake = menu::bake_button(ui, head, curve);
+        let shortcut = !menu_open
+            && ui.rect_contains_pointer(body)
+            && !ui.ctx().egui_wants_keyboard_input()
+            && ui.input(|i| {
+                !i.pointer.any_down()
+                    && (pressed_once(i, Key::B, Modifiers::CTRL)
+                        || pressed_once(i, Key::B, Modifiers::COMMAND))
+            });
+        if ui.is_enabled()
+            && !already_placing
+            && !cutting
+            && self.drag.is_none()
+            && self.marquee.is_none()
+            && let Some(curve) = bake.or_else(|| shortcut.then_some(curve))
+        {
+            self.bake(ui.ctx(), graph, selected, objects, curve);
         }
         self.grid.show(ui, head);
         fit |= tool(
@@ -713,7 +833,7 @@ impl NodeEditor {
             }
         }
         self.place(ui, body, graph, selected);
-        if head.width() >= 406. {
+        if head.width() >= 505. {
             right(
                 ui.painter(),
                 head.right_center() - vec2(112., 0.),
@@ -746,7 +866,7 @@ impl NodeEditor {
                 if let Some(source) = graph.source_node(link.from) {
                     let port = if source.id != link.from {
                         Port::Member(link.from)
-                    } else if node.is_collection_link(link) && source.kind.transfers_attributes() {
+                    } else if node.is_collection_link(link) && source.attribute_output() {
                         Port::Attributes
                     } else {
                         Port::Output
@@ -767,6 +887,8 @@ impl NodeEditor {
                         z,
                         if link.group || node.mask_input(link.index) {
                             MASK
+                        } else if node.bone_input(link.index) {
+                            BLUE
                         } else {
                             MINT
                         },
@@ -839,7 +961,7 @@ impl NodeEditor {
             if node.name != node.kind.name() {
                 drag.on_hover_text(format!("{}  ·  {}", node.name, node.kind.name()));
             }
-            if node.mesh() {
+            if node.displayable() {
                 let eye = area.right_center() - vec2(18. * z, 0.);
                 let toggle = ui
                     .interact(
@@ -872,8 +994,8 @@ impl NodeEditor {
                 icon.draw(&p, eye, 17. * z, color);
             }
             let count = node.input_socket_count();
-            let output = (!node.kind.sink()).then_some(Port::Output);
-            let attributes = node.kind.transfers_attributes().then_some(Port::Attributes);
+            let output = (!node.kind.sink() && !node.automatic_weights()).then_some(Port::Output);
+            let attributes = node.attribute_output().then_some(Port::Attributes);
             let members = node.outputs.iter().map(|p| Port::Member(p.id));
             for kind in (0..count)
                 .map(Port::Input)
@@ -892,7 +1014,9 @@ impl NodeEditor {
                 };
                 let pos = socket.position(area, node);
                 let attribute_group = input.is_some_and(|i| node.attribute_group(i));
-                let group = attribute_group || input.is_some() && node.group_input();
+                let group = attribute_group
+                    || input.is_some() && node.group_input()
+                    || node.bone_group() && input == Some(1);
                 let wide = group || kind == Port::Attributes;
                 let extra_width = if wide { 9. * z.max(0.7) } else { 0. };
                 let hit_size = Vec2::splat(20. * z.max(0.5)) + vec2(extra_width, 0.);
@@ -906,7 +1030,7 @@ impl NodeEditor {
                 let clicked = if cutting {
                     None
                 } else if group {
-                    group_socket_menu(&port, graph, node, attribute_group)
+                    group_socket_menu(&port, graph, node, input.unwrap())
                         .map(LinkAction::Disconnect)
                 } else if let Some(slot) = input {
                     if port.secondary_clicked() {
@@ -927,7 +1051,13 @@ impl NodeEditor {
                 let mask = attribute_group
                     || matches!(kind, Port::Attributes | Port::Member(_))
                     || input.map_or_else(|| node.attribute(), |slot| node.mask_input(slot));
-                let tint = if mask { MASK } else { MINT };
+                let tint = if mask {
+                    MASK
+                } else if input.map_or_else(|| node.bone(), |slot| node.bone_input(slot)) {
+                    BLUE
+                } else {
+                    MINT
+                };
                 if let Port::Member(id) = kind {
                     if port.clicked() {
                         *selected = vec![node.id];
@@ -938,23 +1068,49 @@ impl NodeEditor {
                         ui.strong(graph.field_label(id));
                         ui.label("Click to preview weights. Drag to connect. Right-click to disconnect or remove the socket.");
                     });
+                } else if node.bone_group() && kind != Port::Attributes {
+                    port.on_hover_ui(|ui| match input {
+                        Some(0) if node.automatic_weights() => { ui.label("Mesh · Geometry to weight in the rest pose"); }
+                        Some(0) => { ui.label("Mesh · Geometry to deform"); }
+                        Some(1) => {
+                            ui.strong(format!("Bones · {} connected", node.bones().count()));
+                            ui.label("Connect bone outputs. Right-click to disconnect a bone.");
+                        }
+                        Some(_) => {
+                            let fields = graph.weight_fields(node);
+                            ui.strong(format!("Vertex Attributes · {} available", fields.len()));
+                            ui.label("Connect vertex weights or an attribute group. Pair them in Node Properties.");
+                            for field in fields.iter().take(8) {
+                                ui.label(graph.field_name(field.member));
+                            }
+                        }
+                        None => { ui.label("Deformed mesh"); }
+                    });
                 } else if attribute_group || kind == Port::Attributes {
                     port.on_hover_ui(|ui| {
                         let members = graph.attribute_members(node.id);
                         ui.strong(format!("{} · {}", if attribute_group {"Attributes input"} else {"Attributes output"}, members.len()));
-                        ui.label(if attribute_group {"Connect attributes from the input mesh. Right-click to disconnect."} else {"Right-click to expose a single attribute or disconnect a wire. Drag to pass the group."});
+                        ui.label(if !attribute_group {
+                            "Right-click to expose a single attribute or disconnect a wire. Drag to pass the group."
+                        } else if matches!(node.kind, Kind::JoinCurve) {
+                            "Connect Point or Spline attributes from the input curves. Right-click to disconnect."
+                        } else {
+                            "Connect attributes from the input mesh. Right-click to disconnect."
+                        });
                         for &id in members.iter().take(8) {
                             ui.label(graph.field_label(id));
                         }
                     });
                 } else if group {
                     port.on_hover_ui(|ui| {
+                        let curve = matches!(node.kind, Kind::Curve(_) | Kind::JoinCurve);
                         ui.strong(format!(
-                            "Mesh inputs · {} connected",
+                            "{} inputs · {} connected",
+                            if curve { "Curve" } else { "Mesh" },
                             node.inputs.iter().flatten().count()
                         ));
                         ui.label(
-                            "Drag a mesh output here to add it. Right-click to disconnect a mesh.",
+                            if curve {"Drag a curve output here to add its splines. Right-click to disconnect."} else {"Drag a mesh output here to add it. Right-click to disconnect a mesh."},
                         );
                     });
                 } else if mask {
@@ -962,16 +1118,64 @@ impl NodeEditor {
                         (_, None) => "Attribute output",
                         (Kind::GetAttribute(_), _) => "Connect a modifier’s attributes output",
                         (Kind::AttributeMath(_), Some(0)) => "Attribute A",
+                        (Kind::MeshToCurve, Some(1)) => "Selection · Edge Attribute from the input mesh. Leave empty to convert all edges.",
                         (Kind::AttributeMath(_), Some(_)) => "Attribute B",
                         (Kind::SaveAttribute(_), _) => "Attribute to save",
                         (Kind::SmoothAttribute(_), _) => "Attribute to smooth",
                         (Kind::ConvertAttribute(_), _) => "Attribute to convert",
                         (Kind::InvertAttribute, _) => "Attribute to invert",
                         (Kind::RemapAttribute(_), _) => "Attribute to remap",
+                        (Kind::Shrinkwrap(_), _) => "Influence · Optional Vertex Attribute from Source",
+                        (Kind::LaplacianSmooth(_), _) => "Influence · A Vertex Attribute scales Factor and Border on each pass",
+                        (Kind::SmoothMesh(_) | Kind::CorrectiveSmooth(_), _) => "Influence · A Vertex Attribute multiplies Factor on each pass",
+                        (Kind::SurfaceDeform(_) | Kind::MeshDeform(_), _) => {
+                            "Influence · Optional Vertex Attribute from Deform. Zero pins a vertex and one applies full strength."
+                        }
                         (Kind::Subset | Kind::ApplySubset(_), _) => {
                             "Face Attribute defining the subset"
                         }
                         _ => "Selection mask",
+                    });
+                } else if node.bone() {
+                    port.on_hover_text(match input {
+                        Some(0) => "Bone Parent · Inherit the parent bone’s transform",
+                        Some(_) => "Mesh Display · Optional custom shape in bone space",
+                        None => "Bone output · Connect to another bone’s parent input",
+                    });
+                } else if matches!(node.kind, Kind::CurveToMesh { .. }) {
+                    port.on_hover_text(match input {
+                        Some(0) => "Curve · Paths to convert",
+                        Some(_) => "Profile Curve · Optional cross section swept along every path",
+                        None => "Mesh output",
+                    });
+                } else if matches!(node.kind, Kind::MeshToCurve) {
+                    port.on_hover_text(if input.is_some() {
+                        "Mesh · Edges to trace"
+                    } else {
+                        "Curve · Polyline splines"
+                    });
+                } else if matches!(node.kind, Kind::JoinCurve) {
+                    port.on_hover_text(
+                        "Joined curves with their original spline types and materials",
+                    );
+                } else if node.kind.smoothing() {
+                    port.on_hover_text(if input.is_some() {
+                        "Mesh to smooth"
+                    } else {
+                        "Smoothed mesh"
+                    });
+                } else if matches!(node.kind, Kind::Shrinkwrap(_)) {
+                    port.on_hover_text(match input {
+                        Some(0) => "Source · Mesh to wrap",
+                        Some(_) => "Target · Surface to wrap onto",
+                        None => "Wrapped mesh",
+                    });
+                } else if matches!(node.kind, Kind::MeshDeform(_)) {
+                    port.on_hover_text(match input {
+                        Some(0) => "Source · Closed rest cage",
+                        Some(1) => "Target · Edited cage with the same topology as Source",
+                        Some(_) => "Deform · Mesh inside the Source cage",
+                        None => "Deformed mesh",
                     });
                 } else if matches!(node.kind, Kind::SurfaceDeform(_)) {
                     port.on_hover_text(match input {
@@ -988,10 +1192,16 @@ impl NodeEditor {
                         None => "Full mesh with subset edits",
                     });
                 } else if node.attribute() || matches!(node.kind, Kind::SaveObj(_)) {
-                    port.on_hover_text("Mesh input");
+                    port.on_hover_text(if matches!(node.kind, Kind::CurveAttribute(..)) {
+                        "Curve input"
+                    } else {
+                        "Mesh input"
+                    });
                 }
                 let empty = if attribute_group {
                     node.attributes.is_empty()
+                } else if node.bone_group() && group {
+                    node.bones().next().is_none()
                 } else if group {
                     node.inputs.iter().all(Option::is_none)
                 } else {
@@ -1156,6 +1366,6 @@ fn draw_node(
         StrokeKind::Middle,
     );
     icon.draw(p, at(18., 0.), 18. * z, accent);
-    let width = rect.width() - if node.mesh() { 78. } else { 54. } * z;
+    let width = rect.width() - if node.displayable() { 78. } else { 54. } * z;
     node_label(p, at(46., 0.), &node.name, 14.5 * z, width);
 }

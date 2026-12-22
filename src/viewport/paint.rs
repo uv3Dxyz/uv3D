@@ -7,7 +7,7 @@ use super::{
     smooth::Neighbors,
 };
 use crate::geometry::Mesh;
-use crate::graph::{Attribute, AttributeType, MeshKey, NodeId, Scene};
+use crate::graph::{Attribute, AttributeType, MeshKey, NodeId, Scene, Value};
 use crate::ui::{self, Icon, LABEL, TEXT};
 use eframe::egui::*;
 use falloff::Falloff;
@@ -31,14 +31,19 @@ pub enum BrushKind {
 }
 
 impl BrushKind {
-    pub fn shortcuts(&mut self, ui: &Ui, rect: Rect) {
-        ui::choice_shortcuts(
-            ui,
-            rect,
-            self,
-            &[Self::Draw, Self::Add, Self::Subtract, Self::Smooth],
-            Self::name,
-        );
+    fn choices(ty: AttributeType) -> &'static [Self] {
+        match ty {
+            AttributeType::String | AttributeType::Quaternion => &[Self::Draw, Self::Smooth],
+            _ => &[Self::Draw, Self::Add, Self::Subtract, Self::Smooth],
+        }
+    }
+
+    pub fn shortcuts(&mut self, ui: &Ui, rect: Rect, ty: AttributeType) {
+        let options = Self::choices(ty);
+        if !options.contains(self) {
+            *self = Self::Draw;
+        }
+        ui::choice_shortcuts(ui, rect, self, options, Self::name);
     }
     pub fn name(self) -> &'static str {
         match self {
@@ -49,7 +54,7 @@ impl BrushKind {
         }
     }
 
-    pub fn choose(&mut self, ui: &mut Ui) {
+    pub fn choose(&mut self, ui: &mut Ui, ty: AttributeType) {
         ui.set_min_width(125.);
         for (kind, hint) in [
             (Self::Draw, "Blend toward a value"),
@@ -57,6 +62,9 @@ impl BrushKind {
             (Self::Subtract, "Decrease weights or set elements to false"),
             (Self::Smooth, "Average connected elements  (hold Shift)"),
         ] {
+            if !Self::choices(ty).contains(&kind) {
+                continue;
+            }
             ui.selectable_value(self, kind, kind.name())
                 .on_hover_text(hint);
         }
@@ -65,7 +73,7 @@ impl BrushKind {
     pub fn value_label(self, data_type: AttributeType) -> Option<&'static str> {
         match self {
             Self::Draw => Some("Value"),
-            Self::Add | Self::Subtract if data_type == AttributeType::Float => Some("Amount"),
+            Self::Add | Self::Subtract if data_type.ranged() => Some("Amount"),
             _ => None,
         }
     }
@@ -73,7 +81,8 @@ impl BrushKind {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Action {
-    Draw(f32),
+    Draw,
+    Erase,
     Add(f32),
     Smooth,
 }
@@ -109,18 +118,16 @@ impl Brush {
             return Action::Smooth;
         }
         if mods.ctrl || mods.command {
-            return Action::Draw(0.);
+            return Action::Erase;
         }
-        let amount = if data_type == AttributeType::Float {
-            self.weight
-        } else {
-            1.
-        };
         match self.kind {
-            BrushKind::Draw => Action::Draw(self.value(data_type)),
-            BrushKind::Add => Action::Add(amount),
-            BrushKind::Subtract => Action::Add(-amount),
             BrushKind::Smooth => Action::Smooth,
+            _ if matches!(data_type, AttributeType::String | AttributeType::Quaternion) => {
+                Action::Draw
+            }
+            BrushKind::Draw => Action::Draw,
+            BrushKind::Add => Action::Add(1.),
+            BrushKind::Subtract => Action::Add(-1.),
         }
     }
 
@@ -138,7 +145,7 @@ impl Brush {
     pub fn value(self, data_type: AttributeType) -> f32 {
         match data_type {
             AttributeType::Boolean => f32::from(self.boolean),
-            AttributeType::Float => self.weight,
+            _ => self.weight,
         }
     }
 
@@ -152,7 +159,17 @@ impl Brush {
         }
     }
 
-    pub fn menu(&mut self, ui: &Ui, at: Pos2, data_type: AttributeType, painting: bool) {
+    pub fn menu(
+        &mut self,
+        ui: &Ui,
+        at: Pos2,
+        attribute: &Attribute,
+        painting: bool,
+        targets: &mut BTreeMap<NodeId, (AttributeType, Value)>,
+        id: NodeId,
+    ) {
+        let data_type = attribute.data_type;
+        let limits = attribute.settings.limits(data_type);
         let control = |x: f32, width: f32, id, text: &str| {
             let origin = at + vec2(x, 0.);
             let rect = Rect::from_center_size(origin + vec2(width * 0.5, 0.), vec2(width, 28.));
@@ -170,8 +187,8 @@ impl Brush {
         let kind = if painting { self.kind } else { BrushKind::Draw };
         if painting {
             let button = control(0., 88., "Paint brush", kind.name());
-            self.kind.shortcuts(ui, button.rect);
-            Popup::menu(&button).show(|ui| self.kind.choose(ui));
+            self.kind.shortcuts(ui, button.rect, data_type);
+            Popup::menu(&button).show(|ui| self.kind.choose(ui, data_type));
             ui::divider(ui.painter(), at.x + 91., at.y);
         }
         let x = if painting { 94. } else { 0. };
@@ -179,6 +196,7 @@ impl Brush {
             let value = match data_type {
                 AttributeType::Boolean => if self.boolean { "True" } else { "False" }.to_owned(),
                 AttributeType::Float => format!("{:.3}", self.weight),
+                _ => data_type.name().to_owned(),
             };
             let button = control(x, 114., "Attribute value", &format!("{title} {value}"));
             match data_type {
@@ -186,8 +204,9 @@ impl Brush {
                     ui::toggle_shortcuts(ui, button.rect, &mut self.boolean, true)
                 }
                 AttributeType::Float => {
-                    ui::numeric_shortcuts(ui, button.rect, &mut self.weight, 1., 0.0..=1.)
+                    ui::numeric_shortcuts(ui, button.rect, &mut self.weight, 1., limits.clone())
                 }
+                _ => {}
             }
             Popup::from_toggle_button_response(&button)
                 .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
@@ -202,18 +221,31 @@ impl Brush {
                         }
                         AttributeType::Float => {
                             let slider = ui.add(
-                                Slider::new(&mut self.weight, 0.0..=1.)
-                                    .custom_parser(ui::evaluate_number)
-                                    .text(title),
+                                Slider::new(
+                                    &mut self.weight,
+                                    attribute.settings.min as f32..=attribute.settings.max as f32,
+                                )
+                                .clamping(if attribute.settings.clamp {
+                                    SliderClamping::Always
+                                } else {
+                                    SliderClamping::Never
+                                })
+                                .custom_parser(ui::evaluate_number)
+                                .text(title),
                             );
                             ui::numeric_shortcuts(
                                 ui,
                                 slider.rect,
                                 &mut self.weight,
                                 Self::default().weight,
-                                0.0..=1.,
+                                limits,
                             );
                         }
+                        _ => crate::properties::value_popup(
+                            ui,
+                            attribute,
+                            super::Objects::typed_value(targets, id, data_type),
+                        ),
                     }
                 });
         } else {
@@ -304,7 +336,7 @@ impl Brush {
         let action = self.action(data_type, ctx.input(|i| i.modifiers));
         let color = match action {
             Action::Smooth => ui::MINT,
-            Action::Draw(0.) => ui::PINK,
+            Action::Erase => ui::PINK,
             Action::Add(v) if v < 0. => ui::PINK,
             Action::Add(_) => ui::BLUE,
             _ => Color32::WHITE,
@@ -465,27 +497,49 @@ impl Adjustment {
     }
 }
 
-pub fn legend(p: &Painter, at: Pos2, data_type: AttributeType) {
+pub fn legend(p: &Painter, at: Pos2, field: &Attribute) {
+    use crate::graph::Visualization::*;
+    let mode = field.visualization();
+    if matches!(mode, Color | Categories | Direction | Off) {
+        ui::right(p, at, mode.name(), 13., LABEL);
+        return;
+    }
     // Keep these stops in sync with weight_color in viewport.wgsl.
     let blue = Color32::from_rgb(10, 18, 255);
     let red = Color32::from_rgb(255, 18, 10);
-    if data_type == AttributeType::Boolean {
+    if field.data_type == AttributeType::Boolean && mode == Weight {
         for (offset, color, name) in [(0., red, "True"), (64., blue, "False")] {
             let end = at - vec2(offset, 0.);
             ui::right(p, end, name, 13., LABEL);
             p.circle_filled(end - vec2(42., 0.), 5., color);
         }
     } else {
-        ui::right(p, at, "1", 13., LABEL);
-        ui::right(p, at - vec2(134., 0.), "0", 13., LABEL);
+        let hi = ui::right(p, at, field.settings.max.to_string(), 13., LABEL);
+        let at = hi.left_center() + vec2(8., 0.);
+        ui::right(
+            p,
+            at - vec2(134., 0.),
+            field.settings.min.to_string(),
+            13.,
+            LABEL,
+        );
         let mut ramp = epaint::Mesh::default();
-        let colors = [
-            blue,
-            Color32::from_rgb(10, 255, 255),
-            Color32::from_rgb(10, 255, 10),
-            Color32::from_rgb(255, 255, 10),
-            red,
-        ];
+        let colors = if matches!(mode, Grayscale | Signed) {
+            std::array::from_fn(|i| {
+                let v =
+                    field.settings.min + (field.settings.max - field.settings.min) * i as f64 / 4.;
+                let [r, g, b, _] = field.display_sample(&Value::Number(v)).1;
+                Color32::from_rgb(r, g, b)
+            })
+        } else {
+            [
+                blue,
+                Color32::from_rgb(10, 255, 255),
+                Color32::from_rgb(10, 255, 10),
+                Color32::from_rgb(255, 255, 10),
+                red,
+            ]
+        };
         for (i, color) in colors.into_iter().enumerate() {
             let pos = at - vec2(126. - i as f32 * 27.5, 0.);
             ramp.colored_vertex(pos - vec2(0., 4.), color);
@@ -503,6 +557,7 @@ pub fn legend(p: &Painter, at: Pos2, data_type: AttributeType) {
 // Keep the input projection fixed and read all values from the same snapshot
 // until the action changes. Each element uses its strongest sample only once.
 pub struct Stroke {
+    target: Value,
     before: Attribute,
     baseline: Attribute,
     action: Option<Action>,
@@ -515,8 +570,15 @@ pub struct Stroke {
 }
 
 impl Stroke {
-    pub fn new(attribute: &Attribute, brush: Brush, scene: &Scene, picker: Arc<Picker>) -> Self {
+    pub fn new(
+        attribute: &Attribute,
+        brush: Brush,
+        target: Value,
+        scene: &Scene,
+        picker: Arc<Picker>,
+    ) -> Self {
         Self {
+            target: attribute.sanitize(target),
             before: attribute.clone(),
             baseline: attribute.clone(),
             action: None,
@@ -568,7 +630,7 @@ impl Stroke {
                 .or_else(|| ctx.input(|i| i.pointer.press_origin()))
                 .unwrap_or(end);
             self.previous = pos;
-            let mut changes = self.mirrors.sample(
+            let mut hits = self.mirrors.sample(
                 &self.picker,
                 scene,
                 attribute.domain,
@@ -577,9 +639,10 @@ impl Stroke {
                 self.brush.radius,
             );
             let action = self.action.unwrap();
+            let mut changes = super::FieldChanges::new();
             for part in ranges(scene) {
                 let key = &part.part.key;
-                let Some(values) = changes.get_mut(key).filter(|v| !v.is_empty()) else {
+                let Some(values) = hits.get_mut(key).filter(|v| !v.is_empty()) else {
                     continue;
                 };
                 let neighbors = (action == Action::Smooth).then(|| {
@@ -588,9 +651,10 @@ impl Stroke {
                     })
                 });
                 let applied = self.applied.entry(key.clone()).or_default();
-                let original = self.baseline.parts.get(key);
-                values.retain(|i, value| {
-                    let coverage_key = if attribute.data_type == AttributeType::Boolean {
+                for (i, value) in values.iter() {
+                    let coverage_key = if self.picker.whole_splines {
+                        0
+                    } else if attribute.data_type == AttributeType::Boolean {
                         self.mirrors
                             .coverage_key(part, self.picker.mesh(), attribute.domain, *i)
                     } else {
@@ -601,29 +665,60 @@ impl Stroke {
                         .influence(attribute.data_type, coverage_key, *value);
                     let strongest = applied.entry(*i).or_default();
                     if alpha <= *strongest {
-                        return false;
+                        continue;
                     }
                     *strongest = alpha;
-                    let base = original.map_or(0., |p| p.value(*i));
-                    *value = match action {
-                        Action::Draw(target) => base * (1. - alpha) + target * alpha,
-                        Action::Add(amount) => (base + amount * alpha).clamp(0., 1.),
-                        Action::Smooth => {
-                            let mean = neighbors.as_ref().unwrap().average(
-                                *i,
-                                original,
-                                base,
-                                attribute.data_type,
-                            );
-                            base * (1. - alpha) + mean * alpha
+                    let base = self.baseline.field(key, *i);
+                    let value = match action {
+                        Action::Add(sign) => {
+                            let mut result = base.clone();
+                            match &mut result {
+                                Value::Number(v) => {
+                                    let amount = if attribute.data_type == AttributeType::Boolean {
+                                        1.
+                                    } else {
+                                        self.target.component(0)
+                                    };
+                                    *v += amount * f64::from(sign * alpha);
+                                    if attribute.data_type == AttributeType::Boolean {
+                                        *v = v.clamp(0., 1.);
+                                    }
+                                }
+                                Value::Channels(c) => {
+                                    for (k, v) in c.iter_mut().enumerate() {
+                                        *v += self.target.component(k) as f32 * sign * alpha;
+                                    }
+                                }
+                                Value::Text(_) => {}
+                            }
+                            attribute.sanitize(result)
+                        }
+                        _ => {
+                            let target = match action {
+                                Action::Erase => attribute.settings.default_value.clone(),
+                                Action::Smooth => neighbors.as_ref().unwrap().average(
+                                    *i,
+                                    &self.baseline,
+                                    key,
+                                    &base,
+                                ),
+                                _ => self.target.clone(),
+                            };
+                            if alpha >= 1. {
+                                target
+                            } else {
+                                attribute
+                                    .interpolate(&[(base.clone(), 1. - alpha), (target, alpha)])
+                            }
                         }
                     };
-                    *value != base
-                });
+                    if value != base {
+                        changes.entry(key.clone()).or_default().insert(*i, value);
+                    }
+                }
             }
-            changes.retain(|_, v| !v.is_empty());
             if !changes.is_empty() {
-                attribute.write(scene, self.picker.mesh(), id, changes);
+                attribute.write_values(scene, self.picker.mesh(), id, changes);
                 ctx.request_repaint();
             }
         }

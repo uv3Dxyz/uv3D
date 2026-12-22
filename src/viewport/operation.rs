@@ -3,7 +3,7 @@ use super::{
     snap::{SnapState, Snapping},
 };
 use crate::geometry::Mesh;
-use crate::graph::{Attribute, Graph, NodeId, Orientation, Scene, Transform};
+use crate::graph::{Attribute, BoneSpace, Graph, NodeId, Orientation, Scene, Transform};
 use eframe::egui::*;
 use glam::{EulerRot, Quat, Vec3};
 use std::sync::Arc;
@@ -71,8 +71,11 @@ pub struct Target {
 }
 
 pub struct NodeTransform {
+    // The node being updated may be downstream of the active owner.
+    pub id: NodeId,
     pub initial: Transform,
     pub basis: Quat,
+    pub parent: Option<BoneSpace>,
 }
 
 pub struct Frame {
@@ -114,7 +117,12 @@ impl NodeTransform {
         let pivot_axes = self.basis * t.pivot_rotation();
         if pivot_edit {
             match tool {
-                Tool::Move => t.pivot = (Vec3::from(t.pivot) + movement).into(),
+                Tool::Move => {
+                    let local = self
+                        .parent
+                        .map_or(movement, |parent| parent.local_vector(movement));
+                    t.pivot = (Vec3::from(t.pivot) + local).into();
+                }
                 Tool::Rotate => rotate(
                     &mut t.pivot_rotation,
                     self.initial.pivot_rotation(),
@@ -159,7 +167,12 @@ impl NodeTransform {
                 basis * (factors * (basis.conjugate() * offset)) - offset
             }
         };
-        t.translation = (Vec3::from(t.translation) + self.basis.conjugate() * shift).into();
+        let local = if let Some(parent) = self.parent {
+            t.orientation.basis(t.pivot_rotation()).conjugate() * parent.local_vector(shift)
+        } else {
+            self.basis.conjugate() * shift
+        };
+        t.translation = (Vec3::from(t.translation) + local).into();
         t
     }
 }
@@ -301,6 +314,7 @@ pub struct Operation {
     start: Pos2,
     pointer: Pos2,
     pub drag: bool,
+    pub direct_drag: bool,
     pub constraint: Constraint,
     numbers: Numbers,
     angle: f32,
@@ -327,6 +341,7 @@ impl Operation {
             start,
             pointer: start,
             drag,
+            direct_drag: false,
             constraint: Constraint::Free,
             numbers: Numbers::default(),
             angle: 0.,
@@ -565,12 +580,13 @@ impl Operation {
             .frame
             .targets
             .iter()
-            .filter(|target| target.node.is_some())
-            .map(|target| (target.id, self.for_target(target)))
+            .filter_map(|target| Some((target.node.as_ref()?.id, self.for_target(target))))
             .collect();
         if !preview.is_empty() {
-            let edit = self.frame.pivot_edit.then(|| self.frame.targets[0].id);
-            *scene = graph.viewport_scene(edit, &preview);
+            let edit =
+                (self.frame.pivot_edit || self.mask.is_some()).then(|| self.frame.targets[0].id);
+            *scene =
+                graph.interaction_scene(edit, self.frame.targets.iter().map(|t| t.id), &preview);
         }
         for target in self
             .frame

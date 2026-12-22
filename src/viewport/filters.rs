@@ -1,5 +1,6 @@
 //! Evaluate attribute nodes per mesh part. Only the final result needs
 //! sparse storage, derived vertex weights and individual pivot groups.
+mod fields;
 use super::{MeshCache, elements::Range, ranges, smooth::Neighbors, topology::face_edges};
 use crate::{
     geometry::Mesh,
@@ -8,18 +9,35 @@ use crate::{
 use std::collections::HashMap;
 
 fn convert(part: Range<'_>, mesh: &Mesh, values: Vec<f32>, from: Element, to: Element) -> Vec<f32> {
-    use Element::{Edge, Face, Vertex};
     if from == to {
         return values;
     }
     let mut totals = vec![0.; part.len(to)];
     let mut counts = vec![0u32; part.len(to)];
-    // Count every incidence, including zeros. Traverse the same pairs in
-    // either direction without averaging through an intermediate domain.
-    let mut pair = |first, i: usize, j: usize| {
-        let (source, target) = if from == first { (i, j) } else { (j, i) };
+    incidences(part, mesh, from, to, |source, target| {
         totals[target] += values[source];
         counts[target] += 1;
+    });
+    for (total, count) in totals.iter_mut().zip(counts) {
+        *total /= count.max(1) as f32;
+    }
+    totals
+}
+
+fn incidences(
+    part: Range<'_>,
+    mesh: &Mesh,
+    from: Element,
+    to: Element,
+    mut visit: impl FnMut(usize, usize),
+) {
+    use Element::{Edge, Face, Vertex};
+    let mut pair = |first, i: usize, j: usize| {
+        if from == first {
+            visit(i, j)
+        } else {
+            visit(j, i)
+        }
     };
     match (from, to) {
         (Vertex, Edge) | (Edge, Vertex) => {
@@ -46,10 +64,6 @@ fn convert(part: Range<'_>, mesh: &Mesh, values: Vec<f32>, from: Element, to: El
         }
         _ => unreachable!(),
     }
-    for (total, count) in totals.iter_mut().zip(counts) {
-        *total /= count.max(1) as f32;
-    }
-    totals
 }
 
 impl Attribute {
@@ -96,6 +110,7 @@ impl Attribute {
             individual_pivot: self.individual_pivot,
             ..Default::default()
         };
+        result.settings.visualization = self.settings.visualization;
         let mut uses = HashMap::<NodeId, usize>::new();
         for node in order.iter().filter(|n| n.kind.attribute_filter()) {
             for id in node.inputs.iter().flatten() {

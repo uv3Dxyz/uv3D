@@ -7,7 +7,7 @@ impl Mode {
         let Some(node) = graph.get(id) else {
             return &[];
         };
-        if node.mesh() {
+        if node.displayable() {
             &[Self::Object, Self::Edit]
         } else if node.kind.attribute_data().is_some() {
             if node.inputs[0].is_some() {

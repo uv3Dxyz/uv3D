@@ -1,23 +1,23 @@
 use super::*;
 
 #[derive(Default, Clone, Copy)]
-struct VertexRing {
-    neighbors: Vec3,
-    centers: Vec3,
-    boundary: Vec3,
+struct VertexRing<T = Vec3> {
+    neighbors: T,
+    centers: T,
+    boundary: T,
     edges: u32,
     faces: u32,
     borders: u32,
     irregular: bool,
 }
 
-impl VertexRing {
-    fn smooth(self, p: Vec3) -> Vec3 {
+impl<T: super::transfer::Sample> VertexRing<T> {
+    fn smooth(self, p: T) -> T {
         if self.irregular {
             return p;
         }
         if self.borders == 2 {
-            return (6. * p + self.boundary) * 0.125;
+            return (p * 6. + self.boundary) * 0.125;
         }
         if self.borders != 0 || self.faces != self.edges || self.edges < 3 {
             return p;
@@ -25,13 +25,13 @@ impl VertexRing {
         // Catmull–Clark (F + 2R + (n-3)P) / n, using neighbor sums
         // to avoid a second pass over the edge midpoints.
         let n = self.edges as f32;
-        ((self.centers + self.neighbors) / n + (n - 2.) * p) / n
+        ((self.centers + self.neighbors) / n + p * (n - 2.)) / n
     }
 }
 
 #[derive(Default, Clone, Copy)]
-struct Edge {
-    centers: Vec3,
+struct Edge<T = Vec3> {
+    centers: T,
     faces: u32,
 }
 
@@ -47,12 +47,12 @@ pub(super) fn step(
     let mut out = OutputMesh::new(v + edges.len() + f, quads, src)?;
     let smooth = method == Method::CatmullClark;
     let mut ring = if smooth {
-        vec![VertexRing::default(); v]
+        vec![VertexRing::<Vec3>::default(); v]
     } else {
         Vec::new()
     };
     let mut adjacent = if smooth {
-        vec![Edge::default(); edges.len()]
+        vec![Edge::<Vec3>::default(); edges.len()]
     } else {
         Vec::new()
     };
@@ -152,19 +152,19 @@ pub(super) fn step(
 
 // Use the same point ordering, boundary rules and Catmull-Clark stencil
 // as step(). Intermediate levels stay continuous even for Boolean inputs.
-pub(super) fn interpolate(
+pub(super) fn interpolate<T: super::transfer::Sample>(
     mesh: &Mesh,
     output: &ObjMesh,
     method: Method,
     domain: Element,
-    input: &[f32],
-) -> Vec<f32> {
+    input: &[T],
+) -> Vec<T> {
     let edges = mesh.edges.as_chunks::<2>().0;
     let v = mesh.vertices.len();
     if domain == Element::Face {
         return faces(mesh)
             .zip(input)
-            .flat_map(|(f, &w)| std::iter::repeat_n(w, f.len()))
+            .flat_map(|(f, w)| std::iter::repeat_n(w.clone(), f.len()))
             .collect();
     }
     if domain == Element::Edge {
@@ -175,18 +175,18 @@ pub(super) fn interpolate(
             .map(|&[a, b]| {
                 let [a, b] = pair(a, b).map(|p| p as usize);
                 if a < v && (v..v + edges.len()).contains(&b) {
-                    input[b - v]
+                    input[b - v].clone()
                 } else {
-                    0.
+                    T::default()
                 }
             })
             .collect();
     }
     let smooth = method == Method::CatmullClark;
     let mut result = input.to_vec();
-    result.resize(v + edges.len(), 0.);
-    let mut rings = vec![VertexRing::default(); if smooth { v } else { 0 }];
-    let mut adjacent = vec![Edge::default(); if smooth { edges.len() } else { 0 }];
+    result.resize(v + edges.len(), T::default());
+    let mut rings = vec![VertexRing::<T>::default(); if smooth { v } else { 0 }];
+    let mut adjacent = vec![Edge::<T>::default(); if smooth { edges.len() } else { 0 }];
     let mut indices = ahash::HashMap::default();
     if smooth {
         for (i, &[a, b]) in edges.iter().enumerate() {
@@ -194,33 +194,33 @@ pub(super) fn interpolate(
         }
     }
     for face in faces(mesh) {
-        let avg = face.iter().map(|&i| input[i as usize]).sum::<f32>() / face.len() as f32;
-        result.push(avg);
+        let avg = face.iter().map(|&i| input[i as usize].clone()).sum::<T>() / face.len() as f32;
+        result.push(avg.clone());
         if smooth {
             for (i, &a) in face.iter().enumerate() {
                 let r = &mut rings[a as usize];
-                r.centers.x += avg;
+                r.centers += avg.clone();
                 r.faces += 1;
                 let e = &mut adjacent[indices[&pair(a, face[(i + 1) % face.len()])]];
-                e.centers.x += avg;
+                e.centers += avg.clone();
                 e.faces += 1;
             }
         }
     }
     for (i, &[a, b]) in edges.iter().enumerate() {
-        let sum = input[a as usize] + input[b as usize];
-        result[v + i] = sum * 0.5;
+        let sum = input[a as usize].clone() + input[b as usize].clone();
+        result[v + i] = sum.clone() * 0.5;
         if smooth {
-            let e = adjacent[i];
+            let e = &adjacent[i];
             if e.faces == 2 {
-                result[v + i] = (sum + e.centers.x) * 0.25;
+                result[v + i] = (sum + e.centers.clone()) * 0.25;
             }
             for (p, q) in [(a, b), (b, a)] {
                 let r = &mut rings[p as usize];
                 r.edges += 1;
-                r.neighbors.x += input[q as usize];
+                r.neighbors += input[q as usize].clone();
                 if e.faces == 1 {
-                    r.boundary.x += input[q as usize];
+                    r.boundary += input[q as usize].clone();
                     r.borders += 1;
                 }
                 r.irregular |= e.faces > 2;
@@ -228,7 +228,7 @@ pub(super) fn interpolate(
         }
     }
     for (i, r) in rings.into_iter().enumerate() {
-        result[i] = r.smooth(Vec3::splat(input[i])).x;
+        result[i] = r.smooth(input[i].clone());
     }
     result
 }

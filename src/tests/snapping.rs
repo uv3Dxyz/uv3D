@@ -39,7 +39,7 @@ fn origin(h: &Harness) -> Vec3 {
     scene
         .parts
         .iter()
-        .find(|p| p.owner == h.studio.selected[0])
+        .find(|p| p.owner == h.studio.graph.transform_output(h.studio.selected[0]))
         .unwrap()
         .model
         .w_axis
@@ -272,14 +272,16 @@ fn hidden_vertices_are_excluded_from_snapping_and_preserve_transform_indices() {
     h.click(pos2(581., 432.));
     h.key(Key::G, Modifiers::NONE);
     h.click(CORNER);
-    let scene = h.studio.graph.evaluate();
+    let source = h.studio.selected[0];
+    let scene = h
+        .studio
+        .graph
+        .interaction_scene(Some(source), [source], &[]);
     assert_eq!(&*scene.parts[0].deformations[0].vertices, &[5]);
     let mesh = h.studio.objects.mesh(&scene, Some(h.studio.selected[0]));
     assert_eq!(mesh.vertices[4].position, [-1., -1., 1.]);
     assert_ne!(mesh.vertices[4].position, mesh.vertices[5].position);
-    assert!(!h.studio.objects.editing(h.studio.selected[0]));
-    assert_eq!(h.studio.objects.hidden_count(), 0);
-    h.key(Key::Tab, Modifiers::NONE);
+    assert!(h.studio.objects.editing(source));
     assert_eq!(h.studio.objects.hidden_count(), 1);
 }
 

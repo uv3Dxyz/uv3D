@@ -2,7 +2,8 @@ mod controls;
 mod cut;
 mod edit_menu;
 mod elements;
-pub(crate) use elements::{MeshCache, Values, ranges};
+pub(crate) use elements::{FieldChanges, MeshCache, ranges};
+mod field_display;
 mod filters;
 mod gizmo;
 mod mode_pie;
@@ -158,6 +159,8 @@ impl Viewport {
                     objects.pie = Some(mode_pie::ModePie::new(id, pos));
                     ui.ctx().request_repaint();
                 }
+            } else if graph.is_curve(id) || graph.get(id).is_some_and(|n| n.bone()) {
+                // Topology shortcuts below operate on meshes only.
             } else if ui.input(|i| pressed_once(i, Key::R, Modifiers::CTRL))
                 && graph.get(id).is_some_and(|node| node.mesh())
             {
@@ -250,7 +253,7 @@ impl Viewport {
             }
             graph
                 .get(id)
-                .is_some_and(|node| node.mesh() || node.kind.attribute_data().is_some())
+                .is_some_and(|node| node.displayable() || node.kind.attribute_data().is_some())
         });
         let is_attribute = active.is_some_and(|id| graph.attribute(id).is_some());
         let modes = active.map_or(&[][..], |id| Mode::available(graph, id));
@@ -269,14 +272,17 @@ impl Viewport {
                 MUTED,
             );
         } else {
-            let button =
-                hit(ui, mode_rect, "object mode").on_hover_text(if is_attribute && !editable {
+            let button = hit(ui, mode_rect, "object mode").on_hover_text(
+                if is_attribute && !editable && active.is_some_and(|id| graph.is_curve(id)) {
+                    "Connect a curve to the input."
+                } else if is_attribute && !editable {
                     "Connect a mesh to the green input."
                 } else if active.is_some() {
                     "Switch mode  (Tab)   •   Mode pie  (Ctrl+Tab)"
                 } else {
                     "Select an object to edit it"
-                });
+                },
+            );
             let color = highlight(p, &button, editing);
             label(
                 p,
@@ -334,8 +340,13 @@ impl Viewport {
         let edit = active.filter(|&id| editable && objects.editing(id));
         let attribute = edit.filter(|_| is_attribute);
         let painting = attribute.is_some() && next == Mode::Paint;
-        let pivot_edit =
-            edit.is_some_and(|id| matches!(graph.get(id).unwrap().kind, Kind::Transform(_)));
+        let pivot_edit = edit.is_some_and(|id| {
+            matches!(
+                graph.get(id).unwrap().kind,
+                Kind::Transform(_) | Kind::Bone(_)
+            )
+        });
+        let bone_edit = edit.is_some_and(|id| graph.get(id).unwrap().bone());
         let loop_cut = active.is_some_and(|id| {
             let node = graph.get(id).unwrap();
             (node.visible || edit == Some(id)) && matches!(node.kind, Kind::LoopCut(_))
@@ -343,7 +354,7 @@ impl Viewport {
         let mut scene = if let Some(pin) = objects.preview_output {
             graph.attribute_preview(pin)
         } else {
-            graph.viewport_scene(edit.or(filter_id), &[])
+            graph.interaction_scene(edit.or(filter_id), selected.iter().copied(), &[])
         };
         let pos = |dx| head.right_center() - vec2(dx, 0.);
         if tool(
@@ -381,9 +392,9 @@ impl Viewport {
             self.wire = true;
         }
         let fit_hint = if edit.is_some() {
-            "Frame visible meshes"
+            "Frame visible geometry"
         } else {
-            "Frame visible meshes  (F)"
+            "Frame visible geometry  (F)"
         };
         let fit = tool(ui, pos(17.), Icon::Fit, fit_hint, false);
         let response = ui.interact(body, Id::unique("orbit"), Sense::click_and_drag());
@@ -436,11 +447,12 @@ impl Viewport {
         let show_points = painting
             && edit.is_some_and(|id| objects.domain(id) == Element::Vertex)
             && (self.wire || scene.counts().0 <= 128);
-        let visible_edit = edit.filter(|_| overlays && (!painting || show_points));
+        let visible_edit = edit.filter(|_| !bone_edit && overlays && (!painting || show_points));
         let filtered = filter_id.and_then(|id| graph.evaluated_attribute(id).ok());
         let preview = attribute
             .and_then(|id| graph.attribute(id))
-            .or(filtered.as_deref());
+            .or(filtered.as_deref())
+            .filter(|a| a.visualization() != crate::graph::Visualization::Off);
         let mesh = objects.display_mesh(&scene, edit.filter(|_| !painting), preview);
         let hidden_count = objects.hidden_count();
         let edge_count = mesh.edges.len() / 2;
@@ -499,12 +511,12 @@ impl Viewport {
             } else {
                 18.
             };
-            paint::legend(&p, body.right_bottom() - vec2(16., height), a.data_type);
+            paint::legend(&p, body.right_bottom() - vec2(16., height), a);
         }
         if let Some(id) = attribute {
             let a = graph.attribute(id).unwrap();
             let brush = objects.brushes.get_mut(&id).unwrap();
-            brush.menu(ui, menus, a.data_type, painting);
+            brush.menu(ui, menus, a, painting, &mut objects.typed_values, id);
             if let Some(control) = &objects.adjustment {
                 control.show(&p, *brush);
             } else if painting && objects.pie.is_none() {
@@ -576,19 +588,37 @@ impl Viewport {
             && let Some(node) = selected
                 .last()
                 .and_then(|&id| graph.get(id))
-                .filter(|n| n.mesh() || preview.is_some())
+                .filter(|n| n.displayable() || preview.is_some())
         {
             let at = body.left_top() + vec2(16., 21.);
             let mut name = if let Some(a) = preview {
+                let field_domain =
+                    graph.curve_field_domain(objects.preview_output.unwrap_or(node.id));
                 let count = if painting || filter_id.is_some() {
-                    format!("{} assigned", a.count())
+                    format!(
+                        "{} assigned",
+                        if field_domain == Some(crate::geometry::splines::CurveDomain::Spline) {
+                            a.parts.len()
+                        } else {
+                            a.count()
+                        }
+                    )
                 } else {
-                    format!("{} selected", objects.count())
+                    let count =
+                        if field_domain == Some(crate::geometry::splines::CurveDomain::Spline) {
+                            objects.editing.get(&node.id).map_or(0, |edit| {
+                                edit.selected.values().filter(|s| !s.is_empty()).count()
+                            })
+                        } else {
+                            objects.count()
+                        };
+                    format!("{count} selected")
                 };
                 let name = objects
                     .preview_output
                     .map_or(node.name.as_str(), |id| graph.field_name(id));
-                format!("{}   •   {}   •   {count}", name, a.domain.name())
+                let domain = field_domain.map_or(a.domain.name(), |d| d.name());
+                format!("{}   •   {}   •   {count}", name, domain)
             } else if edit == Some(node.id) {
                 let info = if node.visible {
                     ""
@@ -600,6 +630,8 @@ impl Viewport {
                 } else {
                     let mode = if pivot_edit {
                         "Edit Pivot"
+                    } else if graph.is_curve(node.id) {
+                        "Point"
                     } else {
                         objects.domain(node.id).name()
                     };
@@ -653,6 +685,8 @@ impl Viewport {
         }
         if let Some(id) = edit
             && graph.attribute(id).is_none()
+            && !bone_edit
+            && !graph.is_curve(id)
         {
             let p = ui.painter();
             let at = if head.width() >= 1164. {
@@ -720,7 +754,13 @@ impl Viewport {
                 ("Faces", face_count),
                 (if compact_stats { "Tris" } else { "Triangles" }, t),
             ];
-            for (i, (name, count)) in stats.into_iter().enumerate() {
+            let curve_stats = [("Points", v), ("Splines", scene.parts.len())];
+            let stats = if scene.parts.iter().all(|p| p.spline.is_some()) {
+                curve_stats.as_slice()
+            } else {
+                stats.as_slice()
+            };
+            for (i, (name, count)) in stats.iter().enumerate() {
                 if i > 0 {
                     divider(&p, at.x + gap, at.y);
                     at.x += gap * 2.;
@@ -731,7 +771,17 @@ impl Viewport {
             p.text(
                 body.center(),
                 Align2::CENTER_CENTER,
-                "No visible mesh",
+                if selected
+                    .last()
+                    .and_then(|&id| graph.get(id))
+                    .is_some_and(|n| n.empty_curve())
+                {
+                    "Add a spline in Node Properties or bake curves into this node"
+                } else if selected.last().is_some_and(|&id| graph.is_curve(id)) {
+                    "No visible curve"
+                } else {
+                    "No visible mesh"
+                },
                 FontId::proportional(16.),
                 LABEL,
             );

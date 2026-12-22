@@ -1,7 +1,7 @@
 use super::elements::Range as PartRange;
 use crate::{
     geometry::Mesh,
-    graph::{AttributeType, Element, SelectionPart, Smooth},
+    graph::{Attribute, AttributeType, Element, MeshKey, Smooth, Value},
 };
 use smallvec::SmallVec;
 
@@ -61,27 +61,34 @@ impl Neighbors {
         Self(neighbors)
     }
 
+    pub(super) fn ring(&self, index: usize) -> &[u32] {
+        &self.0[index]
+    }
+
     pub(super) fn average(
         &self,
         index: u32,
-        part: Option<&SelectionPart>,
-        base: f32,
-        data_type: AttributeType,
-    ) -> f32 {
-        let Some(part) = part else { return 0. };
+        field: &Attribute,
+        key: &MeshKey,
+        base: &Value,
+    ) -> Value {
         let ring = &self.0[index as usize];
-        let sum = ring.iter().map(|&i| part.value(i)).sum::<f32>();
-        match data_type {
-            AttributeType::Float => (base + sum) / (ring.len() + 1) as f32,
-            AttributeType::Boolean => {
-                let half = ring.len() as f32 * 0.5;
-                if sum == half {
-                    base
-                } else {
-                    f32::from(sum > half)
-                }
-            }
+        if field.data_type == AttributeType::Boolean {
+            let sum = ring
+                .iter()
+                .map(|&i| field.field(key, i).scalar())
+                .sum::<f32>();
+            let half = ring.len() as f32 * 0.5;
+            return if sum == half {
+                base.clone()
+            } else {
+                Value::Number(f64::from(sum > half))
+            };
         }
+        let samples = std::iter::once((base.clone(), 1.))
+            .chain(ring.iter().map(|&i| (field.field(key, i), 1.)))
+            .collect::<Vec<_>>();
+        field.interpolate(&samples)
     }
 
     pub(super) fn smooth(&self, values: &mut Vec<f32>, settings: Smooth) {

@@ -36,37 +36,14 @@ fn reflections(axes: [bool; 3], frame: Mat4) -> impl Iterator<Item = Mat4> {
 
 impl Brush {
     pub fn symmetry_buttons(&mut self, ui: &Ui, field: Rect) {
-        let width = (field.width() - 6.) / 3.;
-        for (i, name) in ["X", "Y", "Z"].into_iter().enumerate() {
-            let rect = Rect::from_min_size(
-                field.min + vec2(i as f32 * (width + 3.), 0.),
-                vec2(width, field.height()),
-            );
-            let response = ui::hit(ui, rect, ("Paint symmetry", name))
-                .on_hover_text(format!("Mirror strokes across local {name} = 0"));
-            ui::toggle_shortcuts(ui, rect, &mut self.symmetry[i], false);
-            if response.clicked() {
-                self.symmetry[i] ^= true;
-                ui.ctx().request_repaint();
-            }
-            let col = [ui::PINK, ui::MINT, ui::BLUE][i];
-            let active = self.symmetry[i];
-            let bg = if active {
-                col
-            } else if response.hovered() {
-                ui::HOVER
-            } else {
-                ui::FIELD
-            };
-            ui.painter().rect_filled(rect, 4, bg);
-            ui.painter().text(
-                rect.center(),
-                Align2::CENTER_CENTER,
-                name,
-                FontId::proportional(14.),
-                if active { ui::BAR } else { col },
-            );
-        }
+        ui::axis_buttons(
+            ui,
+            field,
+            "Paint symmetry",
+            &mut self.symmetry,
+            [false; 3],
+            |name| format!("Mirror strokes across local {name} = 0"),
+        );
     }
 
     pub fn mirror_cursors(self, p: &Painter, scene: &Scene, view: &View, hit: Vec3) {
@@ -120,6 +97,18 @@ impl Mirrors {
         radius: f32,
     ) -> Values {
         let mut hits = Values::new();
+        if scene.parts.first().is_some_and(|p| p.spline.is_some()) {
+            for view in std::iter::once(source).chain(self.views.iter()) {
+                for (key, points) in view.paint_curves(scene, start, end, radius) {
+                    let values = hits.entry(key).or_default();
+                    for (i, w) in points {
+                        let value = values.entry(i).or_default();
+                        *value = value.max(w);
+                    }
+                }
+            }
+            return hits;
+        }
         let delta = start.distance(end);
         let steps = (delta / (radius * 0.35).min(8.)).ceil() as usize;
         for i in 0..=steps {

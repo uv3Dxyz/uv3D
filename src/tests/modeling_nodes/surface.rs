@@ -11,7 +11,7 @@ fn surface(g: &mut Graph, source: NodeId, target: NodeId, deform: NodeId) -> Nod
     )
 }
 
-fn positions(g: &Graph, id: NodeId) -> Vec<Vec3> {
+pub(super) fn positions(g: &Graph, id: NodeId) -> Vec<Vec3> {
     let scene = g.evaluate_node(id);
     let mesh = MeshCache::default().update(&scene, None);
     mesh.vertices
@@ -31,7 +31,7 @@ fn settings(g: &mut Graph, id: NodeId) -> &mut SurfaceDeform {
     s
 }
 
-fn close(a: Vec3, b: Vec3) {
+pub(super) fn close(a: Vec3, b: Vec3) {
     assert!(a.distance(b) < 1e-5, "{a:?} != {b:?}");
 }
 
@@ -61,7 +61,7 @@ fn rigid_motion_rotates_offsets_outside_the_surface_and_preserves_deform_identit
     let id = surface(&mut g, source, target, deform);
     assert_eq!(
         g.get(id).unwrap().inputs,
-        [Some(source), Some(target), Some(deform)]
+        [Some(source), Some(target), Some(deform), None]
     );
     assert_eq!(counts(&g, id), [8, 12, 6]);
     assert_eq!(g.evaluate().parts.len(), 1);
@@ -284,7 +284,7 @@ fn separate_regions_drive_joined_parts_and_keep_downstream_masks() {
     let source = imported(&mut g, &strip(false));
     let target = imported(&mut g, &strip(true));
     let id = g.add(Kind::SurfaceDeform(Default::default()), Some(join));
-    assert_eq!(g.get(id).unwrap().inputs, [None, None, Some(join)]);
+    assert_eq!(g.get(id).unwrap().inputs, [None, None, Some(join), None]);
     assert!(g.connect(source, id, 0));
     assert!(g.connect(target, id, 1));
     let duplicate = g.duplicate(&[id])[0];
@@ -304,6 +304,11 @@ fn separate_regions_drive_joined_parts_and_keep_downstream_masks() {
         p.z += 23.;
     }
     assert_eq!(positions(&g, tr), expected);
+    assert!(g.connect(mask, id, 3));
+    expected[4].z -= 23.;
+    expected[5].z -= 23.;
+    assert_eq!(positions(&g, tr), expected);
+    assert!(g.evaluate_node(id).parts[0].deformations.is_empty());
     g.remove(&[id]);
     assert_eq!(g.get(tr).unwrap().primary_input(), Some(join));
     assert_eq!(positions(&g, tr)[3], original[3] + Vec3::Y);
@@ -329,7 +334,7 @@ fn surface_menu_parameters_undo_and_save_round_trip() {
     h.frame(vec![]);
     assert_eq!(
         h.studio.graph.get(id).unwrap().inputs,
-        [Some(source), Some(target), Some(deform)]
+        [Some(source), Some(target), Some(deform), None]
     );
     h.label("Bound vertices");
     h.label("Interpolation falloff");
@@ -349,4 +354,178 @@ fn surface_menu_parameters_undo_and_save_round_trip() {
     loaded.load_project(&path).unwrap();
     assert_eq!(loaded.graph, h.studio.graph);
     assert_eq!(positions(&loaded.graph, id), halfway);
+}
+
+fn setup_influence(g: &mut Graph) -> [NodeId; 3] {
+    let source = imported(g, PANEL);
+    let target = g.add(
+        Kind::Transform(Transform {
+            translation: [0., 0., 4.],
+            ..Default::default()
+        }),
+        Some(source),
+    );
+    let deform = imported(g, TRI);
+    [source, target, deform]
+}
+
+#[test]
+fn vertex_influence_tracks_paint_and_filters_without_moving_unassigned_vertices() {
+    let mut g = Graph::empty();
+    let [source, target, deform] = setup_influence(&mut g);
+    let mask = attribute(&mut g, deform, Element::Vertex, &[(0, 1.), (2, 0.25)]);
+    let id = g.add_from_selection(
+        Kind::SurfaceDeform(Default::default()),
+        &[source, target, mask],
+    );
+    let node = g.get(id).unwrap();
+    assert_eq!(
+        node.inputs,
+        [Some(source), Some(target), Some(deform), Some(mask)]
+    );
+    assert_eq!(node.input_socket_count(), 4);
+    assert_eq!(node.input_label(node.links().last().unwrap()), "Influence");
+    assert_eq!(g.evaluate().parts.len(), 1);
+    let rest = positions(&g, deform);
+    let check = |g: &Graph, heights: [f32; 3]| {
+        for ((p, q), h) in rest.iter().zip(positions(g, id)).zip(heights) {
+            close(q, *p + Vec3::Z * h);
+        }
+    };
+    check(&g, [4., 0., 1.]);
+    let out = g.evaluate_node(id);
+    assert_eq!(&*out.parts[0].deformations[0].vertices, &[0, 2]);
+    assert!(Arc::ptr_eq(
+        &out.parts[0].deformations[0].vertices,
+        &g.attribute(mask).unwrap().parts[&out.parts[0].key].elements
+    ));
+    settings(&mut g, id).strength = 0.5;
+    check(&g, [2., 0., 0.5]);
+    let scene = g.evaluate_node(deform);
+    let mesh = MeshCache::default().update(&scene, None);
+    let paint = |g: &mut Graph, weights: [(u32, f32); 2]| {
+        g.attribute_mut(mask).unwrap().write(
+            &scene,
+            &mesh,
+            deform,
+            [(scene.parts[0].key.clone(), weights.into())].into(),
+        );
+    };
+    paint(&mut g, [(0, 0.), (1, 0.75)]);
+    check(&g, [0., 1.5, 0.5]);
+    let inverse = g.add(Kind::InvertAttribute, Some(mask));
+    assert!(g.connect(inverse, id, 3));
+    check(&g, [2., 0.5, 1.5]);
+    assert!(g.connect(mask, id, 3));
+    paint(&mut g, [(1, 0.), (2, 0.)]);
+    check(&g, [0.; 3]);
+    assert!(g.modifier_mask(g.get(id).unwrap()).is_ok());
+    assert!(g.evaluate_node(id).parts[0].deformations.is_empty());
+    g.disconnect(id, 3);
+    check(&g, [2.; 3]);
+    assert!(g.validate().is_ok());
+}
+
+#[test]
+fn influence_requires_vertices_on_deform_and_fails_closed_when_rewired() {
+    let mut g = Graph::empty();
+    let [source, target, deform] = setup_influence(&mut g);
+    let id = surface(&mut g, source, target, deform);
+    let unchanged = positions(&g, deform);
+    let wrong = attribute(&mut g, source, Element::Vertex, &[(0, 1.)]);
+    let face = attribute(&mut g, deform, Element::Face, &[(0, 1.)]);
+    let edge = attribute(&mut g, deform, Element::Edge, &[(1, 1.)]);
+    assert!(!g.connect(face, id, 3));
+    assert!(!g.connect(edge, id, 3));
+    assert!(!g.connect(deform, id, 3));
+    let downstream = attribute(&mut g, id, Element::Vertex, &[(0, 1.)]);
+    assert!(!g.connect(downstream, id, 3));
+    assert!(g.connect(wrong, id, 3));
+    assert!(
+        g.modifier_mask(g.get(id).unwrap())
+            .unwrap_err()
+            .contains("Deform")
+    );
+    assert_eq!(positions(&g, id), unchanged);
+    let converted = g.add(Kind::ConvertAttribute(Element::Vertex), Some(face));
+    assert!(g.connect(converted, id, 3));
+    close(positions(&g, id)[0], Vec3::Z * 4.);
+    g.get_mut(converted).unwrap().kind = Kind::ConvertAttribute(Element::Face);
+    assert_eq!(positions(&g, id), unchanged);
+    assert!(
+        g.modifier_mask(g.get(id).unwrap())
+            .unwrap_err()
+            .contains("Vertex")
+    );
+    g.disconnect(id, 3);
+    close(positions(&g, id)[0], Vec3::Z * 4.);
+}
+
+#[test]
+fn legacy_surface_loads_unmasked_and_weighted_projects_round_trip() {
+    let mut h = transforms::cube();
+    let g = &mut h.studio.graph;
+    let [source, target, deform] = setup_influence(g);
+    let id = surface(g, source, target, deform);
+    g.get_mut(id).unwrap().inputs.pop();
+    h.studio.selected = vec![id];
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy.uv");
+    h.studio.save_project(&path).unwrap();
+    h.studio.load_project(&path).unwrap();
+    assert_eq!(
+        h.studio.graph.get(id).unwrap().inputs,
+        [Some(source), Some(target), Some(deform), None]
+    );
+    close(positions(&h.studio.graph, id)[0], Vec3::Z * 4.);
+    let mask = attribute(&mut h.studio.graph, deform, Element::Vertex, &[(0, 0.375)]);
+    h.studio.graph.get_mut(id).unwrap().position = [280., 275.];
+    h.studio.editor.reset_view();
+    h.frame(vec![]);
+    h.frame(vec![]);
+    let node = h.node(id);
+    let influence = node.left_top() + vec2(node.width() * 0.8, 0.);
+    h.drag(
+        PointerButton::Primary,
+        h.node(mask).center_bottom(),
+        influence,
+    );
+    h.frame(vec![]);
+    assert_eq!(h.studio.graph.get(id).unwrap().inputs[3], Some(mask));
+    h.label("Weighted vertices");
+    h.label("Influence");
+    h.drag(PointerButton::Secondary, influence, influence);
+    assert_eq!(h.studio.graph.get(id).unwrap().inputs[3], None);
+    close(positions(&h.studio.graph, id)[0], Vec3::Z * 4.);
+    h.key(Key::Z, Modifiers::COMMAND);
+    assert_eq!(h.studio.graph.get(id).unwrap().inputs[3], Some(mask));
+    let path = dir.path().join("weighted.uv");
+    h.studio.save_project(&path).unwrap();
+    let mut loaded = Studio::default();
+    loaded.load_project(&path).unwrap();
+    assert_eq!(loaded.graph, h.studio.graph);
+    close(positions(&loaded.graph, id)[0], Vec3::Z * 1.5);
+    close(positions(&loaded.graph, id)[1], Vec3::X * 2.);
+}
+
+#[test]
+fn transferred_vertex_attribute_from_group_controls_subdivided_deform_mesh() {
+    let mut g = Graph::empty();
+    let [source, target, deform] = setup_influence(&mut g);
+    let face = attribute(&mut g, deform, Element::Face, &[(0, 1.)]);
+    let vertex = attribute(&mut g, deform, Element::Vertex, &[(0, 0.5)]);
+    let sub = g.add(subdivide(Method::Simple, 1), Some(deform));
+    assert!(g.connect(face, sub, 1));
+    assert!(g.connect(vertex, sub, 1));
+    let id = surface(&mut g, source, target, sub);
+    g.connect_member(sub, id, 3);
+    let influence = g.get(id).unwrap().inputs[3].unwrap();
+    assert_eq!(g.attribute_domain(influence), Some(Element::Vertex));
+    let expected = positions(&g, sub);
+    let actual = positions(&g, id);
+    assert!(expected.len() > 3);
+    for (p, q) in expected.into_iter().zip(actual) {
+        close(q, p + Vec3::Z * (2. - p.x - p.y));
+    }
+    assert!(g.validate().is_ok());
 }

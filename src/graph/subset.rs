@@ -8,7 +8,7 @@ impl Graph {
             let node = self.get(edited)?;
             match node.kind {
                 Kind::Subset => return Some(node),
-                Kind::Source(_) | Kind::JoinMesh => return None,
+                Kind::Source(_) | Kind::Mesh(_) | Kind::JoinMesh => return None,
                 _ => edited = node.primary_input()?,
             }
         }

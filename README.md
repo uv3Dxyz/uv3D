@@ -49,6 +49,53 @@ The project also restores the panel layout, camera, editor pan and zoom, grid, s
 
 Click the active node's name at the top of **Node Properties** to rename it. **Enter** confirms and **Esc** cancels. Adding, duplicating or renaming a node automatically resolves conflicts with a numbered suffix such as **Cube.001** or **Cube.002**. Connections follow node IDs, so renaming keeps all wires intact.
 
+## Bake nodes to a Mesh or Curve
+
+Select the geometry nodes and click **Bake** or press **Ctrl+B** over the node editor. A selection of curves produces one **Curve**. Meshes and mixed selections produce one **Mesh**. Use the arrow beside **Bake** or the **Edit** menu to choose **Bake to Mesh** or **Bake to Curve** explicitly. In viewport Edit Mode, **Ctrl+B** still starts Bevel.
+
+- To fill an existing **Mesh** or **Curve**, Shift-select one empty destination along with the sources. It keeps its name, position and outgoing links. Otherwise the editor creates a new node.
+- Selecting a whole branch bakes its final output once. For example, selecting Cube, Subdivision and Transform in a chain produces one transformed, subdivided cube. The bake applies world transforms and masked edits.
+- **Bake to Curve** keeps each Bézier, Polyline, NURBS and B-Spline editable, including handles, weights, degree, resolution and cyclic settings. It also keeps per-spline materials and Point and Spline attributes.
+- **Bake to Mesh** keeps material assignments, polygons, UV seams, loose edges and Vertex, Edge and Face attributes. Curves become edges sampled at the current resolution. Point values are sampled onto vertices and Spline values are copied to edges.
+- Check **Baked materials** and **Baked attributes** in Node Properties. To reuse a field, right-click the wide orange output and choose its name and domain. Matching fields from different branches combine, with missing values set to zero.
+- The selected sources are hidden and remain editable. You can change or delete them without affecting the bake. **Ctrl+Z** undoes the bake, including visibility changes. Saving the project embeds the geometry, materials and attributes in the `.uv` file.
+
+## Curves and spline attributes
+
+Press **Tab** in the node editor and search for a curve primitive.
+
+- **Curve Circle** creates a closed circle in the XY plane centered at the origin. **Radius** defaults to 1 m. **Resolution** sets the number of points around the circle, from 3 to 4096, with a default of 32. Use 3 for a triangle or 6 for a hexagonal profile.
+- **Curve Line** connects two XYZ positions. **Start** defaults to (0, 0, 0) and **End** to (0, 0, 1) in meters.
+- **Bézier**, **Polyline**, **NURBS** and **B-Spline** each start with five editable control points at different heights. The searches `bezier` and `bspline` work too. To edit the individual points of a generated circle or line, select it and press **Ctrl+B** in the node editor to bake it into a Curve.
+
+Search for **Empty Curve** to create a standalone Curve with no input sockets. Use **+ Add spline** in its properties to start drawing. Baked Curves also have no inputs. To keep a live connection instead, select several primitives and add **Curve**. Its group input accepts any number of curve outputs, including other Curve nodes. Edit local splines in its properties and connected splines on their source nodes.
+
+- Use **Point** to choose a control point, or click it in the source node’s Edit Mode. Edit its position, insert a point after it, or remove it. **Cyclic** closes the path. **Resolution** sets the samples per span on smooth splines.
+- Bézier handles are offsets from the point. B-Spline and NURBS have a degree from 1 to 6, limited by the control count. NURBS also has a positive weight per point. Smooth B-splines use clamped uniform knots on open paths and periodic knots on closed paths.
+- **Point Attribute** stores a typed value per control point. **Spline Attribute** assigns one value to a whole spline. In Edit Mode click a control point or a path, Shift-click to extend, then press **Enter** to assign or **Delete** to clear. In Paint Mode brush over points or paths. The **Visualization** setting controls the preview.
+- Add **Transform** with either attribute selected to use it as a mask. Moving, rotating or scaling selected controls in curve Edit Mode creates a Point Attribute and a Transform. Changing the display resolution preserves the mask. Inserted points start with the point attribute’s default and inherit the spline value.
+
+Curve data and attributes are saved in the project. Mesh-only modifiers and OBJ export accept meshes. Use a curve’s output directly for Transform, Material, Curve, Join Curve or either curve attribute node.
+
+### Join curves and their attributes
+
+1. Press **Tab** and search for **Join Curve** or **JC**. The node connects visible curve outputs from left to right and hides their individual previews. Meshes stay visible. Each spline keeps its type, control points, settings, transform and material. Editing a source updates the joined result.
+2. Drag additional curves to the **wide green input**. The green output carries all the splines as one curve object. Right-click the input to disconnect a branch.
+3. Connect **Point Attribute** and **Spline Attribute** outputs to the **wide orange input**. You can also connect an entire attribute group from a baked Curve or another Join Curve. Fields merge by attribute name and domain. A Point field named `Influence` stays separate from a Spline field with the same name. Missing values are zero.
+4. Right-click the **wide orange output** to expose an attribute. Click its round socket to preview the weights or drag it to the mask input of a Transform on the joined curve. To make an independent copy of the joined splines, select Join Curve and press **Ctrl+B** in the node editor.
+
+### Convert between curves and meshes
+
+For a quick cylinder, add **Curve Line** and **Curve Circle**. Select the line, Shift-click the circle, then add **Curve to Mesh**. Enable **Fill Caps** to close both ends. Change the line’s endpoints to aim the cylinder and the circle’s radius and resolution to adjust its cross section.
+
+- **Curve to Mesh** samples each input spline at its current resolution. With only **Curve** connected, the result is a chain of loose edges. Cyclic splines close the chain without duplicating the first point.
+- To sweep a surface, select the path first and the profile second, then add **Curve to Mesh**. You can also connect them manually to the left **Curve** and right **Profile Curve** inputs. Each profile spline follows each path. The path supplies the material. Center the profile around the origin and use a Transform to adjust its size. XY, XZ and YZ planar profiles are supported.
+- **Fill Caps** is off by default. Turn it on to add a polygon to each end of an open path with a cyclic profile. Open profiles form ribbons. Cyclic paths join their last ring to the first.
+- **Mesh to Curve** turns connected edge chains into polyline splines. It splits chains at junctions, preserves closed loops and skips isolated vertices. The optional orange **Selection** input accepts an Edge Attribute from the mesh. Unconnected means all edges. A connected field includes only edges with nonzero weights.
+- To convert a selection directly, select mesh edges in Edit Mode and add **Mesh to Curve** in the node editor. It captures the selected edges in an Edge Attribute. You can also select an existing Edge Attribute before adding the node to connect its mesh and selection together.
+
+Both nodes update when their inputs change. To make the result independent, select the conversion node and press **Ctrl+B** over the node editor.
+
 ## Load and save OBJ meshes
 
 1. Press **Tab** in the node editor, choose **Load OBJ**, then click **Load OBJ…** in Node Properties. The viewport frames the mesh. Use the green output for editing, attributes, transforms and joins.
@@ -69,7 +116,7 @@ Join Mesh combines geometry into one indexed mesh. Overlapping surfaces and sepa
 
 Connect each branch’s attributes or entire attribute group to the **wide orange input** on Join Mesh. Set **Attribute name** in Node Properties to share a name across branches. Leaving it blank uses the unique node name.
 
-Join Mesh combines attributes when both name and domain match. For example, two vertex attributes named `Weight` become one vertex field, while a face attribute named `Weight` stays separate. Missing values are zero. Mixing Boolean and float inputs gives a float result. If several definitions apply to one branch, the closest one along its mesh wire wins. For a tie, the first connected definition wins.
+Join Mesh combines attributes when both name and domain match. For example, two vertex attributes named `Weight` become one vertex field, while a face attribute named `Weight` stays separate. Missing branches get the neutral value for the type, such as zero for weights. Matching defaults stay implicit. Standard Boolean masks and Float weights combine as Float. Use the same data type for other fields with matching names and domains. If several definitions apply to one branch, the closest one along its mesh wire wins. For a tie, the first connected definition wins.
 
 ## Carry attributes through topology changes
 
@@ -79,7 +126,7 @@ Join Mesh combines attributes when both name and domain match. For example, two 
 4. Right-click the **wide orange output** on Join Mesh or a modifier. Choose an attribute by name and domain to add a round orange output to that node. Click that socket to preview weights and press **Esc** to exit. Drag it to a mask, filter or Save Attribute input. Dragging the wide output straight to a single input exposes and connects the first compatible attribute.
 5. To disconnect a wire, right-click an output and choose its destination, or click **×** beside the wire in **Node Properties → Connections**. Right-click a round attribute socket and choose **Remove output socket** to remove it and all its outgoing wires. Existing projects with Get Attribute nodes still open.
 
-The original attributes stay editable upstream. Subdivision follows the chosen smoothing method. Loop Cut follows the slide position. Duplicated corners keep their weights, split edges and faces inherit their parent values, and welded vertices and combined faces average their inputs. New edges and faces without a source start at zero. Boolean values use a 50% threshold. Unaffected parts pass through unchanged.
+The original attributes stay editable upstream. Subdivision follows the chosen smoothing method. Loop Cut follows the slide position. Duplicated corners keep their weights, split edges and faces inherit their parent values, and welded vertices and combined faces average their inputs. New elements without a source start at the field default. Automatic Boolean interpolation uses a 50% threshold. Unaffected parts pass through unchanged.
 
 ## Subdivision and Loop Cut
 
@@ -190,12 +237,85 @@ Use a simple surface to drive a different mesh. In the Node Editor, select three
 | Source | The surface in its rest shape. |
 | Target | The edited surface. Keep the Source vertex indices and polygon connectivity. A masked Transform on a branch of Source works well. |
 | Deform | The mesh to move. It can have different topology and more detail. |
+| Influence (orange, optional) | A Vertex Attribute on the Deform mesh. Its weights multiply Strength per vertex. |
 
 With one mesh selected, the node connects it to **Deform**. With two, it connects **Source** and **Target**. You can also wire the three inputs manually. Only the Deform mesh goes to the output, keeping its vertex order, UVs and materials.
 
 The node binds automatically in world space. Place Deform near Source where you want it to follow the surface. Editing Source or Deform rebuilds the binding. Editing Target reuses it. **Strength** blends from the original mesh at 0 to the full deformation at 1. Lower **Interpolation falloff** gives adjacent faces more influence on vertices away from the surface.
 
+To control which vertices move, add a **Vertex Attribute** to the mesh feeding **Deform**. Choose **Float** for smooth weights or **Boolean** for an on/off selection. Assign values in Edit Mode or brush them in Paint Mode, then connect the attribute to **Influence**. You can also select Source, Target and the Vertex Attribute before adding Surface Deform to connect all four inputs automatically.
+
+An unconnected Influence gives every vertex full strength. With an attribute connected, unassigned vertices stay fixed. A weight of 0.5 applies half the current Strength and 1 applies all of it. Painting new weights reuses the binding. Check **Weighted vertices** under **Result** to see how many vertices have nonzero weights.
+
 If Source and Target are incompatible, the node leaves Deform unchanged and explains the issue under **Result**. Equal vertex counts alone do not guarantee matching topology.
+
+## Mesh Deform
+
+Use a simple closed cage to shape the mesh inside it. For example, enclose a detailed model in a cube, select the four top corners of the cube in Edit Mode and rotate them. The original cube is **Source** and the resulting Transform is **Target**.
+
+1. Select the rest cage, the edited cage and the mesh to deform in that order. Press **Tab** in the Node Editor and choose **Mesh Deform**.
+2. The three green inputs are **Source**, **Target** and **Deform**. Source and Target must share vertex indices and polygon connectivity. Deform can have its own topology. Only Deform goes to the output, preserving its materials, UVs and vertex order.
+3. Optionally connect a **Vertex Attribute** from Deform to the orange **Influence** socket. A weight of 0 pins a vertex and 1 applies the full **Strength**. Use Float to paint a gradient. Leaving the socket empty applies Strength to all bound vertices.
+4. Check **Result** for the bound count. Vertices on or inside the cage follow its edits. Vertices outside stay fixed, including those in the open space of a concave cage.
+
+Binding uses [3D mean value coordinates](https://www.cs.rice.edu/~jwarren/papers/meanvalue.pdf). Changing Source or Deform rebuilds the binding. Changes to Target, Strength and Influence reuse it. Keep the cage simple because each bound vertex stores a weight for every vertex of its cage component. Use closed, consistently wound faces without loose edges or self-intersections. Separate cage components work independently. If they overlap, the first enclosing component in face order controls the vertex.
+
+## Shrinkwrap
+
+Select **Source** first and **Target** second, press **Tab** in the Node Editor and choose **Shrinkwrap**. Source moves onto Target and keeps its topology, UVs and materials. The meshes can have different topology. The third, orange **Influence** socket accepts a Vertex Attribute from Source. Use a Float attribute for a smooth blend. A weight of 0 pins a vertex and 1 applies the full wrap, including the offset. Leave Influence empty to wrap the whole Source.
+
+| Wrap Method | How it finds a target |
+| --- | --- |
+| Nearest Surface Point | Finds the closest point on a face or its boundary. |
+| Project | Casts along Source vertex normals or local axes. Choose Positive, Negative or Both. Both uses the closest hit. Limit 0 allows any distance. Misses stay in place. |
+| Nearest Vertex | Finds the closest Target vertex. Offset follows the line back toward Source. Snap Mode is unavailable. |
+| Target Normal Project | Searches for a point whose interpolated Target normal passes through the Source vertex. This can produce smoother results and costs more to compute. |
+
+**Offset** is a signed distance in meters. **Snap Mode** controls its direction and whether the vertex moves.
+
+| Snap Mode | Behavior |
+| --- | --- |
+| On Surface | Offset along the line toward the original vertex. |
+| Outside Surface | Orient the offset along that line toward the exterior. |
+| Above Surface | Offset along the smooth Target normal. |
+| Inside | Move vertices that lie outside the allowed interior. Positive offsets shrink that interior. |
+| Outside | Move vertices that lie inside the exclusion zone. Positive offsets expand that zone. |
+
+Inside and outside follow the hit face normal, so check Target winding and sharp corners. Changes to weights, Offset and Snap Mode reuse the projection. For more about the controls, see [Blender’s Shrinkwrap manual](https://docs.blender.org/manual/en/5.0/modeling/modifiers/deform/shrinkwrap.html).
+
+## Smooth Mesh
+
+Select a mesh and use **Tab → Smooth Mesh** in the Node Editor. You can also select a **Vertex Attribute** to connect both its mesh and its weights automatically. Leave the orange **Influence** socket empty to smooth the entire mesh. With an attribute connected, a weight of 0 pins a vertex and 1 applies the full Factor on each pass. Pinned vertices still guide their neighbors.
+
+Each pass moves vertices toward the average midpoint of their connected edges, following [Blender’s Smooth modifier](https://raw.githubusercontent.com/blender/blender/main/source/blender/modifiers/intern/MOD_smooth.cc). All vertices use the positions from the start of the pass. Loose edges count, isolated vertices stay fixed and disconnected parts stay separate. Smoothing preserves topology, UVs and materials.
+
+- **Factor** defaults to **0.5**. At **1** a fully weighted vertex moves halfway toward the average position of its neighbors. Negative values move away from that average.
+- **Iterations** runs **1–1000** passes and defaults to **1**. More passes soften details and can shrink the mesh.
+- **X**, **Y** and **Z** control the local axes independently. All start enabled. For example, enable only **Z** to soften a height field while keeping the footprint fixed.
+
+## Laplacian Smooth
+
+Select a mesh and use **Tab → Laplacian Smooth** to relax surface detail while keeping the original topology. Select a **Vertex Attribute** instead to connect both its mesh and its weights. An empty **Influence** socket applies the full effect everywhere. With a connected attribute, each weight scales the local strength on every pass and zero pins the vertex.
+
+- **Factor** controls the interior using cotangent weights. **Border** independently smooths open edges and loose curves using inverse edge lengths. Both default to **0.01**. Set Border to **0** to keep an outline fixed. Negative values exaggerate detail.
+- **Iterations** defaults to **1**. Use **0** to bypass the node or up to **1000** passes to repeat the effect. Each pass solves for the enabled local **X**, **Y** and **Z** coordinates.
+- **Preserve Volume** starts enabled. It compensates for shrinkage separately on each closed shell, respecting pinned vertices and disabled axes. Open surfaces have no enclosed volume. On a regular cube, turn this off to see uniform shrinkage.
+- **Normalized** starts enabled for consistent smoothing across mesh scales. Turn it off to increase the relative influence on smaller faces.
+
+The node uses an implicit solve based on [Blender’s Laplacian Smooth modifier](https://github.com/blender/blender/blob/main/source/blender/modifiers/intern/MOD_laplaciansmooth.cc). If extreme settings prevent convergence, the input passes through unchanged and Node Properties shows a warning.
+
+## Corrective Smooth
+
+Select the output of a deformation such as a masked Transform, Mesh Deform or Surface Deform. Press **Tab → Corrective Smooth** in the Node Editor. Connect a **Vertex Attribute** from the same mesh to **Influence** to limit the correction. A weight of zero pins a vertex and an empty socket gives every vertex full influence.
+
+The node smooths both the current pose and its rest shape, then restores surface detail in the orientation of the bent mesh. The rest shape comes from the original mesh or the latest operation that rebuilt its topology. Place the deformation after that operation so the node can compare the two shapes. At the default **Scale** of **1**, an undeformed input stays unchanged.
+
+- **Factor** controls the strength of each pass and starts at **0.5**. **Iterations** defaults to **5** and accepts **0–1000**. Zero bypasses smoothing.
+- **Smooth Type** offers **Simple** for equal neighbor weights and **Length Weight** for weights based on the current edge lengths.
+- **Only Smooth** previews the relaxed surface. With it turned off, **Scale** sets how much detail returns. **0** leaves the surface smooth and values above **1** exaggerate the detail.
+- **Pin Boundaries** holds vertices on open polygon edges in their incoming positions. Both toggles start off.
+
+For background on the technique, see [Blender’s Corrective Smooth manual](https://docs.blender.org/manual/en/4.5/modeling/modifiers/deform/corrective_smooth.html).
 
 ## Solidify
 
@@ -249,7 +369,7 @@ Dissolve needs one continuous boundary per region. For a closed shell or a regio
 1. In **Object Mode**, click a mesh in the viewport. The Node Editor selects the visible node that produced it. For example, clicking the starter mesh selects Material. Clicking either part of a joined mesh selects Join Mesh.
 2. Press **Tab** over the viewport to enter Edit Mode. **Ctrl+Tab** opens a pie menu with the selected node’s available modes. Meshes offer Object and Edit, and connected Attribute nodes also offer Paint. Click a mode, or hold **Ctrl+Tab**, move toward a mode and release **Tab**. Right-click or press **Esc** to dismiss the menu. In Edit Mode, choose **1** for vertices, **2** for edges or **3** for faces.
 3. Click an element, **Shift+click** to toggle individual elements, or drag a box from empty space. **Shift+drag** adds to the selection. The box selects visible vertices, edge midpoints or face centers. **A** selects all elements in the current mode except those hidden with **H** or **Shift+H**.
-4. On a mesh node other than Transform, press **G** to move the selection, **R** to rotate or **S** to scale. Move the pointer to preview the result. Left-click or press **Enter** to confirm. Right-click or press **Esc** to cancel. The new Transform node becomes active in **Object Mode**. Press **Tab** to edit its pivot or drag selected elements directly to make another masked edit.
+4. On a mesh node other than Transform, press **G** to move the selection, **R** to rotate or **S** to scale. Move the pointer to preview the result. Left-click or press **Enter** to confirm. Right-click or press **Esc** to cancel. The active node, mode and element selection stay in place. Repeat the shortcut to adjust the same Transform.
 5. In Object Mode, use the same transform shortcuts on selected visible objects. **Ctrl+drag** is a shortcut for moving an object.
 
 ### Viewport selection tools
@@ -359,6 +479,32 @@ Click **Show Overlays** (the overlapping circles) to hide or restore the grid, w
 
 The transform gizmo and active snap feedback stay available with overlays hidden.
 
+### Bones
+
+Press **Tab** in the node editor and search for **Bone**. With nothing selected, the node displays a one-meter octahedral bone pointing along local +Y. Select a bone and add another to place a child at the parent’s tip.
+
+- Connect a blue bone output to **Bone Parent** on the left. The child inherits translation, rotation and scale, even when the parent is hidden. Transforming a selected chain moves it once.
+- Connect a mesh to the green **Mesh Display** input on the right to replace the default shape. You can also select a mesh before adding Bone. Its materials and geometry remain live. The source preview turns off so clicking the shape selects the bone. Disconnect the mesh to restore the default shape.
+- In **Object Mode**, use **G**, **R** and **S** to pose a bone. In **Edit Mode**, **G** and **R** change its rest position and axes in the parent’s space. **S** has no effect in Edit Mode. The shape is for display and picking. Use **Bone Deform** to skin a mesh.
+
+### Automatic Weights
+
+1. Position the bones inside the mesh in **Edit Mode**. Each bone runs one unit along its local Y axis from its pivot. Custom display meshes only affect how the bones look.
+2. Select the mesh and the bones to bind. Press **Tab** and add **Automatic Weights**. The left input takes the mesh and the wide blue input takes any number of bones.
+3. Use **Preview** beside a bone in Node Properties to see its weights. Press **Esc** to exit. You can also right-click the wide orange output to expose individual Float vertex attributes. Each field follows its bone’s name.
+4. With **Automatic Weights** selected, add **Bone Deform** and click **Pair by Name**. This connects the mesh, bones and weight group. To use an existing Bone Deform, connect the same mesh and bones to it and drag the orange group output to its Vertex Attributes input.
+
+Automatic Weights spreads influence from visible rest segments along connected mesh edges and normalizes the result per vertex. A fully occluded island falls back to proximity. Changing the input geometry or rest pose updates the weights. Posing bones in **Object Mode** reuses them.
+
+### Bone Deform
+
+1. Make a **Vertex Attribute** on the mesh for each bone. Choose **Float** to paint smooth transitions or **Boolean** for rigid regions. For automatic pairing, set **Attribute name** to the bone’s exact name.
+2. Select the mesh, bones and attributes together and add **Bone Deform** with **Tab**. Alternatively, connect the mesh on the left, bone outputs to the wide blue middle socket and vertex attributes to the wide orange socket on the right. The orange socket also accepts whole attribute groups and uses their vertex fields.
+3. In **Node Properties → Bone Pairings**, choose a vertex attribute beside each bone. **Pair by Name** fills in exact, case-sensitive matches. Ambiguous or unmatched names keep their current assignments. Choose **Unpaired** or hover over the field and press **Backspace** to clear it. Existing pairs follow renames.
+4. Pose a bone in **Object Mode**. Its children follow, even when the parent has no weights of its own. The mesh updates from the rest pose defined by the bones’ pivot locations and rotations.
+
+Bone Deform defaults to linear blend skinning. Enable **Preserve Volume** to use dual-quaternion blending and reduce pinching at bends and twists. Bone scale still applies. Each vertex’s positive weights are normalized across the paired bones. A single positive weight gives that bone full control. Vertices with zero total weight stay in place. The mesh keeps its topology, materials and UVs.
+
 ### Transform nodes and masks
 
 Select a **Transform** node in the graph and move the pointer over the viewport. **Tab** switches between two sets of controls.
@@ -372,9 +518,40 @@ Both modes update the same node and keep its connections, including any mask. Th
 
 Pivot Location is the center before the node's translation. Pivot Rotation sets the axes for rotation and scale, in XYZ degrees. Changing either pivot field keeps the transform values and re-evaluates the mesh with the new pivot. For example, on a fresh cube Transform, press **Tab**, **G X 1 Enter**, then **Tab** and **R Z 90 Enter** to turn the cube around the center of its right face.
 
-Starting on a source, Join Mesh or Material creates a **Transform** node. In Object Mode it affects the entire mesh. For a mesh selection, the original mesh feeds both **Attribute** and **Transform** through their green inputs. Attribute sends its selection to the orange mask input on Transform.
+When using **G**, **R**, **S** or the gizmo on a source, Join Mesh or Material, the source stays active and the viewport shows the transformed result. In Object Mode these tools reuse the unmasked **Transform** on that branch. In Edit Mode the first operation creates an **Attribute** with the selection and connects it to the orange mask input of a Transform. Selecting different elements creates a separate pair.
 
-Choose **Vertex Attribute**, **Edge Attribute** or **Face Attribute** for the elements you want to store. Each node has a fixed domain. **Boolean** masks default to false. **Float** masks store weights from 0 to 1. A weight of 0.25 moves a vertex one quarter of the way to its transformed position. A vertex shared by several edges or faces uses their highest weight once. Converting a Float mask to Boolean makes every nonzero value true.
+Reselect the same elements, in any order, to adjust their existing Transform. Matching checks the element domain, mesh part, topology, indices and full weights along the connected stack of Transform nodes. Fractional paint weights and unrelated branches stay untouched. Select the Transform itself and press **Tab** over the viewport to edit its pivot.
+
+### Attribute types and presets
+
+Choose **Vertex Attribute**, **Edge Attribute** or **Face Attribute** for a mesh, or **Point Attribute** or **Spline Attribute** for a curve. Each node keeps its domain when you change **Preset** or **Data type** in Node Properties.
+
+| Preset | Data type | Suggested use |
+| --- | --- | --- |
+| Selection mask | Boolean | On/off selections |
+| Weight | Float | Deformation influence from 0 to 1 |
+| Unbounded float | Float | Signed quantities or values above 1 |
+| ID | Integer | Discrete identifiers with nearest sampling |
+| Crease | Float | Sharp transitions with a grayscale preview |
+| Stiffness | Float | Full influence by default and painted exceptions |
+| UV | Vector 2 | Coordinate pairs |
+| Normal | Vector 3 | Directions with normalized interpolation |
+| Velocity | Vector 3 | Motion vectors with a magnitude preview |
+| RGBA color | Color | Four channels with a color picker |
+| Rotation | Quaternion | Unit rotations in X, Y, Z, W order |
+| Transform matrix | Matrix | A 4 × 4 matrix, initially the identity |
+| Text label | String | Named regions with distinct preview colors |
+
+Choose **Vector 4** directly for four independent channels. A preset applies all settings together. Changing the type converts assigned values, which can discard components or precision. **Ctrl+Z** undoes a change. The preset menu shows **Custom** when the current settings differ from every preset.
+
+- **Default** supplies the value of unassigned elements. **Remove**, **Delete** and erasing restore it. Changing the default retains different assigned values, including explicit zeros.
+- **Minimum** and **Maximum** set the display range for numeric fields. Enable **Clamp** to limit both existing and new values to that range. Turn it off before entering signed or larger values. The limits apply per channel. Booleans, text and rotations use their own type rules.
+- **Interpolation** controls how a node combines source elements. Automatic uses Linear for continuous data, Threshold for Boolean, Nearest for Integer and String, and Spherical for Quaternion. Choose Majority for labels, Any or All for masks, or Normalized for direction vectors. Only compatible options appear.
+- **Visualization** changes the preview in Edit and Paint Mode. Choose Weight, Grayscale, Signed, Categories, Color, Direction, Magnitude or Off where available. Categories gives the same value a consistent color. The range and preview never rescale the stored data.
+
+### Using attributes as masks
+
+Transform and other influence inputs accept Boolean, Integer and Float attributes. They limit the influence to 0 through 1 while retaining the original field. A weight of 0.25 moves a vertex one quarter of the way to its transformed position. A vertex shared by several edges or faces uses their highest weight once. Converting a Float mask to Boolean makes every nonzero value true.
 
 To save a selection separately, select elements in mesh Edit Mode and add the matching attribute node in the Node Editor. For example, a face selection goes into **Face Attribute**. **Show selection** restores it on the input mesh. Change the selection, click the Attribute node again and choose **Capture selection** to replace the saved values. With Attribute selected, adding **Transform** connects both its mesh and mask automatically.
 
@@ -384,7 +561,7 @@ Masks identify elements by source, join input path and mesh resolution. Changing
 
 ### Convert Attribute
 
-Select an attribute or filter, add **Convert Attribute**, then choose **Target domain**. Each output element receives the average of its directly connected source elements. Unassigned elements count as zero. For example, a face with one fully weighted corner and three unassigned corners gets a weight of 0.25.
+Select an attribute or filter, add **Convert Attribute**, then choose **Target domain**. Each output element combines its directly connected sources according to the interpolation setting. Unassigned elements use the field default. Standard weights use the average. For example, a face with one fully weighted corner and three unassigned corners gets a weight of 0.25.
 
 | Target | From vertices | From edges | From faces |
 | --- | --- | --- | --- |
@@ -398,11 +575,11 @@ Select an attribute and add **Attribute Math**. The orange input on the left is 
 
 To combine two attributes, select the first, Shift-click the second, then add **Attribute Math**. They need the same mesh and domain. Use **Convert Attribute** to match the domains. With two numbers and no mesh input, the result is a constant. Connect it to another Math node or to the mask of a Transform with a mesh input.
 
-**Add**, **Subtract** (A − B), **Multiply**, **Divide** (A ÷ B), **Minimum** and **Maximum** operate on each element independently. Unassigned elements count as zero. Division by zero returns zero. Results stay between 0 and 1.
+**Add**, **Subtract** (A − B), **Multiply**, **Divide** (A ÷ B), **Minimum** and **Maximum** operate on each element independently. Unassigned elements use the field default. Division by zero returns zero. Standard weights stay between 0 and 1. For unclamped results, choose **Unbounded float** on the source. Vector, matrix and color operations work per channel, and a scalar operand applies to every channel.
 
 ### Invert and remap attributes
 
-**Invert Attribute** computes `1 − weight`. An unassigned element gets a weight of 1.
+**Invert Attribute** computes `1 − value`. An unassigned element with the default weight of 0 gets a weight of 1.
 
 **Remap Attribute** maps input weights on the horizontal axis to output weights on the vertical axis. The diagonal passes weights through unchanged. Click the graph to add or select a point, then drag it or edit **X · Input** and **Y · Output**. The two endpoints move vertically. Use **Delete** over the graph to remove the selected interior point, or **Reset** to restore the diagonal.
 
@@ -411,11 +588,11 @@ To combine two attributes, select the first, Shift-click the second, then add **
 - **Vector** gives straight segments between adjacent Vector points.
 - **Factor** blends the original weights at 0 with the full curve result at 1.
 
-Select a filter to preview its output without changing the source. These filters produce Float weights on vertex, edge or face domains. Boolean inputs contribute 0 or 1. Connect the result to another filter, the matching Save Attribute node or a Transform mask.
+Select a filter to preview its output without changing the source. Math, Invert and Remap accept numeric fields and colors. Boolean inputs contribute 0 or 1. Connect the result to another filter, the matching Save Attribute node or a compatible mask input.
 
 ### Smooth Attribute
 
-Select an attribute or a loaded mask and add **Smooth Attribute**. Its orange output keeps the same domain and supplies Float weights, including when its input is Boolean. Select the filter to preview the weights. Edit the source node to change the original mask. Connect the filter to a **Transform**, another **Smooth Attribute** or the matching Save node.
+Select an attribute or a loaded mask and add **Smooth Attribute**. Its orange output keeps the same domain. Standard Boolean masks produce Float weights. Typed fields use their own interpolation rules. Select the filter to preview the weights. Edit the source node to change the original mask. Connect the filter to a **Transform**, another **Smooth Attribute** or the matching Save node.
 
 Each iteration averages an element with its immediate neighbors, then mixes the old value toward that mean by **Strength**. Set **Iterations** from 1 to 1,000. The defaults are one iteration and 0.5 strength. At strength 1, an isolated vertex of weight 1 on a cube gives itself and its three neighbors a weight of 0.25 after one iteration. More iterations spread the weights farther along connected geometry.
 
@@ -427,26 +604,26 @@ Each iteration averages an element with its immediate neighbors, then mixes the 
 
 Older projects keep each saved attribute's domain. Older Load nodes use their embedded data and Save nodes use their connected attribute. File nodes without domain information default to Vertex.
 
-The JSON file stores one attribute at the current mesh resolution. It includes the domain, Boolean or Float type, nonzero values and any individual origins. **Reload** replaces edits with the file contents. A failed load keeps the previous values. To write edits to disk, connect the Load output to the matching Save input and click **Save JSON…**. Undo affects the graph and leaves files on disk unchanged.
+The JSON file stores one attribute at the current mesh resolution. Version 2 stores the domain, type, default, limits, clamp state, interpolation, visualization, values that differ from the default, and any individual origins. Version 1 Boolean and Float files still load with their original mask settings. **Reload** replaces edits with the file contents. A failed load keeps the previous values. To write edits to disk, connect the Load output to the matching Save input and click **Save JSON…**. Undo affects the graph and leaves files on disk unchanged.
 
 ### Editing and painting attributes
 
 Select a mesh node and add a vertex, edge or face attribute. With that node selected, choose **Edit Mode** or **Paint Mode** in Node Properties or the viewport mode menu. Both modes show the input mesh without changing visibility in the graph. Use **Done** or **Tab** over the viewport to return to the result.
 
-- Set **Data type** to Boolean or Float. **Clear all** resets values across all saved mesh resolutions. The **1**, **2** and **3** shortcuts change selection domains on mesh nodes only.
+- Set **Preset** or **Data type** and adjust **Attribute settings**. **Clear all** restores defaults across all saved mesh resolutions. The **1**, **2** and **3** shortcuts change selection domains on mesh nodes only.
 - In **Edit Mode**, click, Shift-click, drag a selection box or press **A**. Set **Value** and click **Assign** or press **Enter**. **Remove** or **Delete** resets only the selected elements. Selection is independent of the stored values.
 - In **Paint Mode**, choose a brush in the viewport header or Node Properties and left-drag on the surface. Hold **Shift** to smooth or **Ctrl** to erase. Releasing the modifier restores the chosen brush, even during a stroke. **Esc** or right-click cancels the stroke. **Ctrl+Z** undoes the entire stroke.
 - Each brush sample starts on the frontmost face under the cursor. The radius in pixels converts to a surface distance at that depth. The brush follows connected faces around corners and stops at gaps. A large brush can reach the far side if the path around the mesh is short enough.
 - Weights run from blue (0) through cyan (0.25), green (0.5) and yellow (0.75) to red (1). Vertex values blend across the surface. On a coarse mesh such as a cube, paint near its vertices or choose the face domain to paint whole faces. **W** reveals the wire overlay and vertex targets.
 
-| Brush | Float | Boolean |
+| Brush | Weight preset | Boolean |
 | --- | --- | --- |
 | Draw | Blend toward **Value**. | Set the chosen true or false value. |
 | Add | Increase by **Amount**, up to 1. | Set to true. |
 | Subtract | Decrease by **Amount**, down to 0. | Set to false. |
 | Smooth | Blend toward the average of each element and its neighbors. | Use the majority of neighboring values. Ties keep the current value. |
 
-Smooth follows mesh connectivity. Vertices share an edge, edges meet at a vertex and faces share a boundary edge. Separate parts of a Join Mesh stay independent.
+Draw and Smooth also work with typed values. For text and integer smoothing, choose **Majority** to let neighboring categories win. Add and Subtract are available for numeric fields, colors and masks. Smooth follows mesh connectivity. Vertices share an edge, edges meet at a vertex and faces share a boundary edge. Separate parts of a Join Mesh stay independent.
 
 Press **F** to adjust radius or **Shift+F** to adjust strength. Move the pointer closer to or farther from the center of the ring. Left-click or **Enter** accepts the preview. Right-click or **Esc** restores the original setting. **[** and **]** also resize the brush.
 

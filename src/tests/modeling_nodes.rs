@@ -7,12 +7,17 @@ use glam::Vec3;
 use std::{fs, sync::Arc};
 
 mod bridge;
+mod cage;
 mod cleanup;
+mod corrective;
 mod fill;
 mod grid_fill;
+mod laplacian;
 mod modifiers;
 mod ngons;
 mod poke;
+mod shrinkwrap;
+mod smooth_mesh;
 mod solidify;
 mod subset;
 mod surface;
@@ -194,10 +199,10 @@ fn non_manifold_cut_does_not_leave_a_partial_ring() {
         "v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nv 0 2 0\nv 0 1 1\nf 1 2 3 4\nf 4 3 5\nf 3 4 6",
     );
     let cut = g.add(loop_cut(2, 0.), Some(src));
-    let before = g.evaluate_node(src);
+    let mut before = g.evaluate_node(src);
     let result = g
         .models
-        .evaluate(g.get(cut).unwrap(), &before.parts[0], 0, None);
+        .evaluate(g.get(cut).unwrap(), &mut before.parts[0], 0, None);
     assert!(result.unwrap_err().contains("non-manifold"));
     assert!(Arc::ptr_eq(&output(&g, src), &output(&g, cut)));
 }
@@ -429,10 +434,10 @@ fn reject_invalid_parameters_and_skip_oversized_refinement() {
     let mut g = Graph::empty();
     let src = g.add(Kind::Source(Primitive::Tube(Tube::KNOT)), None);
     let node = g.add(subdivide(Method::Simple, 6), Some(src));
-    let before = g.evaluate_node(src);
+    let mut before = g.evaluate_node(src);
     let result = g
         .models
-        .evaluate(g.get(node).unwrap(), &before.parts[0], 0, None);
+        .evaluate(g.get(node).unwrap(), &mut before.parts[0], 0, None);
     assert!(result.unwrap_err().contains("buffer limit"));
     assert_eq!(g.evaluate_node(node).counts(), before.counts());
     for bad in [

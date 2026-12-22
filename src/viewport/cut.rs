@@ -39,7 +39,7 @@ impl Viewport {
             };
             (src, *settings)
         } else {
-            (node.id, LoopCut::default())
+            (graph.transform_output(node.id), LoopCut::default())
         };
         let scene = graph.evaluate_node(source);
         if scene.parts.is_empty()

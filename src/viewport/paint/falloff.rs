@@ -53,7 +53,7 @@ impl Falloff {
     fn curve(self, data_type: AttributeType) -> Curve {
         self.preset.unwrap_or(match data_type {
             AttributeType::Boolean => Curve::Constant,
-            AttributeType::Float => Curve::Smooth,
+            _ => Curve::Smooth,
         })
     }
 
