@@ -3113,7 +3113,9 @@ dependencies = [
  "ahash",
  "bytemuck",
  "eframe",
+ "find-msvc-tools",
  "glam",
+ "image",
  "itoa",
  "rfd",
  "serde",
@@ -3121,6 +3123,7 @@ dependencies = [
  "smallvec",
  "tempfile",
  "wgpu",
+ "winit",
  "zmij",
 ]
 

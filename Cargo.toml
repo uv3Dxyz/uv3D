@@ -18,5 +18,12 @@ tempfile = "3"
 wgpu = { version = "30", default-features = false, features = ["vulkan", "wgsl"] }
 zmij = "1"
 
+[target.'cfg(windows)'.dev-dependencies]
+winit = { version = "0.30", default-features = false }
+
+[build-dependencies]
+find-msvc-tools = "0.1.17"
+image = { version = "0.25", default-features = false, features = ["ico"] }
+
 [profile.dev]
 debug = 1

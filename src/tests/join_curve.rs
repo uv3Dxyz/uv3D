@@ -188,24 +188,32 @@ fn merges_by_curve_domain_and_rebinds_only_compatible_outputs() {
 }
 
 #[test]
-fn legacy_baked_outputs_recover_domains_before_joining() {
-    let mut g = Graph::empty();
-    let source = g.add(Kind::spline(SplineType::Polyline), None);
-    curve_field(&mut g, source, Point, 0.5);
-    curve_field(&mut g, source, Spline, 0.9);
-    let baked = g.bake_curve(&[source]).unwrap();
-    for member in g.attribute_members(baked) {
-        g.expose(baked, member).unwrap();
+fn stored_geometry_keeps_materials_and_recovers_legacy_attribute_domains() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("geometry.uv");
+    std::fs::write(&path, include_bytes!("fixtures/embedded.uv")).unwrap();
+    let mut studio = Studio::default();
+    studio.load_project(&path).unwrap();
+    let mesh = studio.selected[0];
+    let curve = studio.selected[1];
+    let g = &mut studio.graph;
+    let input = g.evaluate_node(mesh);
+    assert_eq!(input.parts[0].shape.counts().0, 8);
+    assert!(!input.parts[0].material.smooth);
+    let v = g.expose(mesh, g.attribute_members(mesh)[0]).unwrap();
+    assert_eq!(values(g, v), [0.75]);
+    for member in g.attribute_members(curve) {
+        g.expose(curve, member).unwrap();
     }
-    // Older projects saved the curve domain on the baked field alone.
-    for output in &mut g.get_mut(baked).unwrap().outputs {
+    // Older projects saved the curve domain on the stored field alone.
+    for output in &mut g.get_mut(curve).unwrap().outputs {
         output.curve_domain = None;
     }
     let mut g: Graph = serde_json::from_slice(&serde_json::to_vec(&g).unwrap()).unwrap();
     g.validate().unwrap();
     g.normalize_after_load();
     let join = g.add(Kind::JoinCurve, None);
-    let pins = g.get(baked).unwrap().outputs.clone();
+    let pins = g.get(curve).unwrap().outputs.clone();
     for pin in &pins {
         assert!(g.connect(pin.id, join, 1));
     }
@@ -218,7 +226,7 @@ fn legacy_baked_outputs_recover_domains_before_joining() {
 }
 
 #[test]
-fn nested_groups_baked_fields_and_named_pins_survive_save_duplicate_and_bake() {
+fn nested_groups_and_named_pins_survive_save_and_duplicate() {
     let mut g = Graph::empty();
     let a = g.add(Kind::spline(SplineType::Bezier), None);
     let p = curve_field(&mut g, a, Point, 0.2);
@@ -226,11 +234,11 @@ fn nested_groups_baked_fields_and_named_pins_survive_save_duplicate_and_bake() {
     let inner = g.add(Kind::JoinCurve, None);
     assert!(g.connect(p, inner, 1) && g.connect(s, inner, 1));
     let b = g.add(Kind::spline(SplineType::Nurbs), None);
-    curve_field(&mut g, b, Point, 0.8);
-    curve_field(&mut g, b, Spline, 0.4);
-    let baked = g.bake_curve(&[b]).unwrap();
+    let p2 = curve_field(&mut g, b, Point, 0.8);
+    let s2 = curve_field(&mut g, b, Spline, 0.4);
     let join = g.add(Kind::JoinCurve, None);
-    assert!(g.connect(inner, join, 1) && g.connect(baked, join, 1));
+    assert!(g.connect(inner, join, 1));
+    assert!(g.connect(p2, join, 1) && g.connect(s2, join, 1));
     let points = g.expose(join, p).unwrap();
     let splines = g.expose(join, s).unwrap();
     assert_eq!(values(&g, points), [0.2, 0.8]);
@@ -266,21 +274,9 @@ fn nested_groups_baked_fields_and_named_pins_survive_save_duplicate_and_bake() {
     let g = &mut loaded.graph;
     assert_eq!(&studio.graph, g);
     assert_eq!(values(g, pin), [0.6, 0.4]);
-    let copy = g.duplicate(&[transform, outer, join, inner, a, p, s, baked]);
+    let copy = g.duplicate(&[transform, outer, join, inner, a, p, s, b, p2, s2]);
     let copy_pin = g.get(copy[0]).unwrap().inputs[1].unwrap();
     assert_ne!(copy_pin, pin);
     assert_eq!(values(g, copy_pin), [0.6, 0.4]);
-    let result = g.bake_curve(&[transform]).unwrap();
-    assert_eq!(g.get(result).unwrap().input_socket_count(), 0);
-    assert_eq!(g.get(result).unwrap().baked.len(), 2);
-    for member in g.attribute_members(result) {
-        let out = g.expose(result, member).unwrap();
-        let expected = if g.curve_field_domain(out) == Some(Spline) {
-            [0.6, 0.4]
-        } else {
-            [0.2, 0.8]
-        };
-        assert_eq!(values(g, out), expected);
-    }
     g.validate().unwrap();
 }

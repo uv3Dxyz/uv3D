@@ -5,6 +5,27 @@ use crate::{
 };
 use Element::{Edge, Face, Vertex};
 
+#[test]
+fn batched_curve_values_match_individual_samples_across_intervals() {
+    use crate::curve::{Curve, Handle, Point};
+    for handle in [Handle::Auto, Handle::Clamped, Handle::Vector] {
+        let mut curve = Curve {
+            points: vec![
+                Point::new(0., 0.1),
+                Point::new(0.3, 0.8),
+                Point::new(0.6, 0.2),
+                Point::new(1., 1.),
+            ],
+            factor: 0.75,
+        };
+        curve.points[1].handle = handle;
+        let mut inputs = [0., 0.6, 0.75, 0.75, 1., 0.3, 0.5, 0.3, 0.2, 1.5, -0.5];
+        let expected = inputs.map(|v| curve.apply(v));
+        curve.apply_slice(&mut inputs);
+        assert_eq!(inputs, expected);
+    }
+}
+
 pub(super) fn attribute(
     g: &mut Graph,
     mesh_id: NodeId,

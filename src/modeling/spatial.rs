@@ -56,7 +56,7 @@ struct Branch {
 }
 
 #[derive(Debug)]
-pub(super) struct Tree {
+pub(crate) struct Tree {
     root: Branch,
     order: Vec<usize>,
 }

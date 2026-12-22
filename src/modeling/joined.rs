@@ -50,7 +50,7 @@ impl ModelCache {
             return false;
         }
         let first = indices[0];
-        let tracking = self.tracking(node);
+        let tracking = !node.attributes.is_empty();
         let matches = cache.get(&node.id).is_some_and(|c| {
             c.tracking == tracking
                 && c.settings == node.kind
@@ -105,8 +105,8 @@ impl ModelCache {
     }
 }
 
-// Bake and cross-part modeling use the same world-space geometry. Reverse
-// mirrored boundaries and their UVs together, retaining n-gons and loose edges.
+// Reverse mirrored boundaries and their UVs together in world space,
+// retaining n-gons and loose edges.
 fn world_mesh(scene: &Scene, mesh: &Mesh) -> Result<ObjMesh, &'static str> {
     let mut out = OutputMesh::new(mesh.vertices.len(), mesh.faces.len(), None)?;
     let textured = scene
@@ -180,32 +180,6 @@ fn world_mesh(scene: &Scene, mesh: &Mesh) -> Result<ObjMesh, &'static str> {
         }
     }
     out.finish()
-}
-
-pub(crate) fn bake_mesh(scene: &Scene) -> Result<Arc<ObjMesh>, &'static str> {
-    // The positions of an already evaluated mesh are immutable. A standalone
-    // snapshot can share those buffers without retaining any graph links.
-    if let [part] = scene.parts.as_slice()
-        && let Primitive::Obj(Some(data)) = &part.shape
-        && data.path.as_os_str().is_empty()
-        && !data.positions.is_empty()
-        && part.spline.is_none()
-        && part.model == glam::Mat4::IDENTITY
-        && part.deformations.is_empty()
-    {
-        return Ok(data.clone());
-    }
-    let count = scene
-        .parts
-        .iter()
-        .map(|p| p.shape.counts().0 as usize)
-        .sum();
-    check_size(count, 0)?;
-    if count == 0 {
-        return Err("The selected outputs have no geometry to bake.");
-    }
-    let mesh = MeshCache::default().update(scene, None);
-    world_mesh(scene, &mesh).map(Arc::new)
 }
 
 // Assemble one shared vertex space before connecting or welding vertices.

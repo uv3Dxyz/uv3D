@@ -77,6 +77,15 @@ impl Mesh {
                 result.vertices.push(vertex);
             }
         }
+        for range in &self.point_clouds {
+            let mut visible = remap[range.start as usize..range.end as usize]
+                .iter()
+                .flatten();
+            if let Some(&first) = visible.next() {
+                let last = visible.next_back().copied().unwrap_or(first);
+                result.point_clouds.push(first..last + 1);
+            }
+        }
         let indices = std::sync::Arc::make_mut(&mut result.indices);
         let edges = std::sync::Arc::make_mut(&mut result.edges);
         let faces = std::sync::Arc::make_mut(&mut result.faces);
@@ -112,6 +121,7 @@ impl Mesh {
             .map(|&v| remap[v as usize].unwrap())
             .collect();
         result.edge_weights.clone_from(&self.edge_weights);
+        result.edge_colors.clone_from(&self.edge_colors);
         result
     }
 }

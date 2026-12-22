@@ -1,4 +1,73 @@
+use super::transfer::Sample;
 use super::*;
+
+#[derive(Debug)]
+pub(super) struct Creases {
+    vertices: Arc<[f32]>,
+    edges: Vec<f32>,
+}
+
+// Each split edge joins an old endpoint to its original edge's midpoint.
+// The new spokes from midpoints to face centers have no parent edge.
+fn parent_edge([a, b]: [u32; 2], vertices: usize, edges: usize) -> Option<usize> {
+    let [a, b] = pair(a, b).map(|p| p as usize);
+    if a < vertices && (vertices..vertices + edges).contains(&b) {
+        Some(b - vertices)
+    } else {
+        None
+    }
+}
+
+impl Creases {
+    pub(super) fn new(mesh: &Mesh, [vertex, edge]: [Option<&SelectionPart>; 2]) -> Self {
+        let dense = |part: Option<&SelectionPart>, len| {
+            let Some(part) = part else { return Vec::new() };
+            let mut values = vec![0.; len];
+            for (i, w) in part.entries() {
+                values[i as usize] = w.clamp(0., 1.);
+            }
+            values
+        };
+        Self {
+            vertices: dense(vertex, mesh.vertices.len()).into(),
+            edges: dense(edge, mesh.edges.len() / 2),
+        }
+    }
+
+    pub(super) fn refined(&self, vertices: usize, output: &ObjMesh) -> Self {
+        // Old vertices keep their indices at every level.
+        let edges = if self.edges.is_empty() {
+            Vec::new()
+        } else {
+            output
+                .topology
+                .edges
+                .iter()
+                .map(|&pair| {
+                    parent_edge(pair, vertices, self.edges.len()).map_or(0., |i| self.edges[i])
+                })
+                .collect()
+        };
+        Self {
+            vertices: self.vertices.clone(),
+            edges,
+        }
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct SharpNeighbors([(f32, u32); 3]);
+
+impl SharpNeighbors {
+    fn add(&mut self, strength: f32, neighbor: u32) {
+        let mut next = (strength, neighbor);
+        for entry in &mut self.0 {
+            if entry.0 < next.0 {
+                std::mem::swap(entry, &mut next);
+            }
+        }
+    }
+}
 
 #[derive(Default, Clone, Copy)]
 struct VertexRing<T = Vec3> {
@@ -11,7 +80,7 @@ struct VertexRing<T = Vec3> {
     irregular: bool,
 }
 
-impl<T: super::transfer::Sample> VertexRing<T> {
+impl<T: Sample> VertexRing<T> {
     fn smooth(self, p: T) -> T {
         if self.irregular {
             return p;
@@ -35,10 +104,85 @@ struct Edge<T = Vec3> {
     faces: u32,
 }
 
+// Geometry and transferred vertex fields must use identical weights, even
+// at fractional creases and intersections with an open mesh boundary.
+fn refine_points<T: Sample>(
+    mesh: &Mesh,
+    mut rings: Vec<VertexRing<T>>,
+    adjacent: &[Edge<T>],
+    creases: Option<&Creases>,
+    get: impl Fn(usize) -> T,
+    mut set: impl FnMut(usize, T),
+) {
+    let v = mesh.vertices.len();
+    let weights = creases.map_or(&[][..], |c| c.edges.as_slice());
+    let mut sharp = vec![SharpNeighbors::default(); if weights.is_empty() { 0 } else { v }];
+    for (i, &[a, b]) in mesh.edges.as_chunks::<2>().0.iter().enumerate() {
+        let sum = get(a as usize) + get(b as usize);
+        let mut value = sum.clone() * 0.5;
+        if let Some(edge) = adjacent.get(i) {
+            let w = weights.get(i).copied().unwrap_or(0.);
+            if edge.faces == 2 && w < 1. {
+                let smooth = (sum + edge.centers.clone()) * 0.25;
+                value = if w == 0. {
+                    smooth
+                } else {
+                    smooth * (1. - w) + value * w
+                };
+            }
+            for (p, q) in [(a, b), (b, a)] {
+                let r = &mut rings[p as usize];
+                let neighbor = get(q as usize);
+                r.neighbors += neighbor.clone();
+                r.edges += 1;
+                if edge.faces == 1 {
+                    r.boundary += neighbor;
+                    r.borders += 1;
+                }
+                r.irregular |= edge.faces > 2;
+                if let Some(row) = sharp.get_mut(p as usize) {
+                    row.add(if edge.faces == 1 { 1. } else { w }, q);
+                }
+            }
+        }
+        set(v + i, value);
+    }
+    if rings.is_empty() {
+        for i in 0..v {
+            set(i, get(i));
+        }
+        return;
+    }
+    for (i, r) in rings.into_iter().enumerate() {
+        let p = get(i);
+        let pin = creases
+            .and_then(|c| c.vertices.get(i))
+            .copied()
+            .unwrap_or(0.);
+        let [(_, a), (line, b), (corner, _)] = sharp.get(i).copied().unwrap_or_default().0;
+        if r.irregular || r.faces == 0 || pin == 1. || corner == 1. {
+            set(i, p);
+            continue;
+        }
+        // A single sharp edge ends smoothly. Two form a cubic crease and
+        // three meet at a corner. Blend those rules by incident strengths.
+        let mut value = r.smooth(p.clone());
+        if line > 0. {
+            let along = (p.clone() * 6. + get(a as usize) + get(b as usize)) * 0.125;
+            value = value * (1. - line) + along * (line - corner) + p.clone() * corner;
+        }
+        if pin > 0. {
+            value = value * (1. - pin) + p * pin;
+        }
+        set(i, value);
+    }
+}
+
 pub(super) fn step(
     mesh: &Mesh,
     src: Option<&ObjMesh>,
     method: Method,
+    creases: Option<&Creases>,
 ) -> Result<ObjMesh, &'static str> {
     let edges = mesh.edges.as_chunks::<2>().0;
     let v = mesh.vertices.len();
@@ -116,48 +260,26 @@ pub(super) fn step(
             );
         }
     }
-    for (e, &[a, b]) in edges.iter().enumerate() {
-        let sum = position(mesh, a) + position(mesh, b);
-        let mut value = sum * 0.5;
-        if smooth {
-            let edge = adjacent[e];
-            if edge.faces == 2 {
-                value = (sum + edge.centers) * 0.25;
-            }
-            for (p, q) in [(a, b), (b, a)] {
-                let r = &mut ring[p as usize];
-                let neighbor = position(mesh, q);
-                r.neighbors += neighbor;
-                r.edges += 1;
-                if edge.faces == 1 {
-                    r.boundary += neighbor;
-                    r.borders += 1;
-                }
-                if edge.faces > 2 {
-                    r.irregular = true;
-                }
-            }
-        }
-        out.positions[v + e] = value.to_array();
-    }
-    for (i, vertex) in mesh.vertices.iter().enumerate() {
-        out.positions[i] = if smooth {
-            ring[i].smooth(vertex.position.into()).to_array()
-        } else {
-            vertex.position
-        };
-    }
+    refine_points(
+        mesh,
+        ring,
+        &adjacent,
+        creases,
+        |i| Vec3::from(mesh.vertices[i].position),
+        |i, p| out.positions[i] = p.into(),
+    );
     out.finish()
 }
 
 // Use the same point ordering, boundary rules and Catmull-Clark stencil
 // as step(). Intermediate levels stay continuous even for Boolean inputs.
-pub(super) fn interpolate<T: super::transfer::Sample>(
+pub(super) fn interpolate<T: Sample>(
     mesh: &Mesh,
     output: &ObjMesh,
     method: Method,
     domain: Element,
     input: &[T],
+    creases: Option<&Creases>,
 ) -> Vec<T> {
     let edges = mesh.edges.as_chunks::<2>().0;
     let v = mesh.vertices.len();
@@ -172,13 +294,10 @@ pub(super) fn interpolate<T: super::transfer::Sample>(
             .topology
             .edges
             .iter()
-            .map(|&[a, b]| {
-                let [a, b] = pair(a, b).map(|p| p as usize);
-                if a < v && (v..v + edges.len()).contains(&b) {
-                    input[b - v].clone()
-                } else {
-                    T::default()
-                }
+            .map(|&e| {
+                parent_edge(e, v, edges.len())
+                    .map(|i| input[i].clone())
+                    .unwrap_or_default()
             })
             .collect();
     }
@@ -207,28 +326,13 @@ pub(super) fn interpolate<T: super::transfer::Sample>(
             }
         }
     }
-    for (i, &[a, b]) in edges.iter().enumerate() {
-        let sum = input[a as usize].clone() + input[b as usize].clone();
-        result[v + i] = sum.clone() * 0.5;
-        if smooth {
-            let e = &adjacent[i];
-            if e.faces == 2 {
-                result[v + i] = (sum + e.centers.clone()) * 0.25;
-            }
-            for (p, q) in [(a, b), (b, a)] {
-                let r = &mut rings[p as usize];
-                r.edges += 1;
-                r.neighbors += input[q as usize].clone();
-                if e.faces == 1 {
-                    r.boundary += input[q as usize].clone();
-                    r.borders += 1;
-                }
-                r.irregular |= e.faces > 2;
-            }
-        }
-    }
-    for (i, r) in rings.into_iter().enumerate() {
-        result[i] = r.smooth(input[i].clone());
-    }
+    refine_points(
+        mesh,
+        rings,
+        &adjacent,
+        creases,
+        |i| input[i].clone(),
+        |i, p| result[i] = p,
+    );
     result
 }

@@ -130,7 +130,15 @@ fn transform_rows_keep_their_own_axis_defaults_and_respect_text_focus() {
     h.frame(vec![]);
     let xyz = |header| {
         let y = h.label(header).y;
-        [29., 58., 87.].map(|dy| pos2(1280., y + dy))
+        ["X", "Y", "Z"].map(|axis| {
+            let at = h
+                .labels
+                .iter()
+                .find(|(t, p)| t == axis && p.y > y && p.x > 930.)
+                .unwrap()
+                .1;
+            pos2(1280., at.y)
+        })
     };
     let [x, _, z] = xyz("Translation");
     let y = xyz("Scale")[1];

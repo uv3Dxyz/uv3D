@@ -8,7 +8,7 @@ use eframe::App;
 
 mod attribute_files;
 mod attributes;
-mod bake;
+mod blend_shape;
 mod bone_deform;
 mod bones;
 mod conversion;
@@ -20,8 +20,9 @@ mod modal_tools;
 mod modeling_nodes;
 mod obj_files;
 mod parameters;
-mod performance;
+pub(crate) mod performance;
 mod project;
+mod proportional;
 mod remap;
 mod selection;
 mod snapping;
@@ -173,6 +174,27 @@ impl Harness {
     fn node(&self, id: NodeId) -> Rect {
         self.rect(("node", id))
     }
+}
+
+#[test]
+fn node_editor_has_no_bake_actions_or_shortcut() {
+    let mut h = transforms::cube();
+    let cube = h.studio.selected[0];
+    let curve = h.add("NURBS");
+    for selected in [vec![curve], vec![cube]] {
+        h.studio.selected = selected.clone();
+        h.frame(vec![Event::PointerMoved(h.rect("canvas").center())]);
+        let before = h.studio.graph.clone();
+        h.key(Key::B, Modifiers::CTRL);
+        assert_eq!(before, h.studio.graph);
+        assert_eq!(selected, h.studio.selected);
+    }
+    h.click(h.label("Edit"));
+    h.label("Duplicate selection     Shift+D");
+    assert!(!h.labels.iter().any(|(s, _)| s.contains("Bake")));
+    h.key(Key::Escape, Modifiers::NONE);
+    h.tab_search(h.rect("canvas").center(), "empty curve");
+    h.label("No matching nodes");
 }
 
 #[test]
@@ -853,13 +875,14 @@ fn layout_stacks_the_graph_above_properties_on_the_right() {
 fn edit_geometry_select_node_and_undo() {
     let mut h = Harness::new(vec2(1440., 920.));
     let before = h.knot();
-    h.drag(PointerButton::Primary, pos2(1320., 608.), pos2(1350., 608.));
+    let radius = pos2(1320., h.label("Radius").y);
+    h.drag(PointerButton::Primary, radius, radius + vec2(30., 0.));
     assert!(h.knot().radius > before.radius);
     h.click(pos2(1340., 24.));
     assert_eq!(h.knot(), before);
     h.click(pos2(1373., 24.));
     assert!(h.knot().radius > before.radius);
-    h.click(pos2(1411., 729.));
+    h.click(pos2(1414., h.label("Turns (P)").y));
     assert_eq!(h.knot().p, before.p + 1);
     let transform = h.node(2).center();
     h.click(transform);

@@ -94,6 +94,13 @@ pub enum ProjectAction {
 }
 
 impl ProjectAction {
+    pub fn startup(argument: std::ffi::OsString) -> Option<Self> {
+        let path = PathBuf::from(argument);
+        let ext = path.extension()?;
+        (ext.eq_ignore_ascii_case("uv") || ext.eq_ignore_ascii_case("uv3d"))
+            .then_some(Self::OpenPath(path))
+    }
+
     pub fn shortcut(ui: &Ui) -> Option<Self> {
         if !ui.is_enabled() || Popup::is_any_open(ui.ctx()) {
             return None;

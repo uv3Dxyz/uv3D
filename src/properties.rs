@@ -1,5 +1,6 @@
 mod attributes;
 mod bone_deform;
+mod weights;
 pub(crate) use attributes::value_popup;
 mod curve;
 mod modeling;
@@ -121,7 +122,15 @@ pub fn show(
             .max_rect(body),
     );
     child.set_clip_rect(body);
-    child.spacing_mut().item_spacing.y = 4.;
+    // Compact the property inspector without shrinking viewport or menu controls.
+    let spacing = child.spacing_mut();
+    spacing.item_spacing.y = 2.;
+    spacing.interact_size.y = 21.;
+    spacing.button_padding.y = 2.;
+    let style = child.style_mut();
+    style
+        .text_styles
+        .insert(TextStyle::Button, FontId::proportional(13.));
     ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(&mut child, |ui| {
@@ -132,17 +141,17 @@ pub fn show(
                 None
             };
             let (icon, color, category) = current_node.kind.style();
-            let row = line(ui, 48.);
-            let at = row.left_center() + vec2(32., 2.);
+            let row = line(ui, 35.);
+            let at = row.left_center() + vec2(26., 0.);
             ui.painter().rect_filled(
-                Rect::from_center_size(at, Vec2::splat(32.)),
+                Rect::from_center_size(at, Vec2::splat(25.)),
                 6,
                 color.gamma_multiply(0.14),
             );
-            icon.draw(ui.painter(), at, 21., color);
+            icon.draw(ui.painter(), at, 18., color);
             let tag = right(
                 ui.painter(),
-                row.right_center() + vec2(-18., 2.),
+                row.right_center() + vec2(-14., 0.),
                 category,
                 13.,
                 MUTED,
@@ -156,15 +165,15 @@ pub fn show(
                 .map(|(_, draft)| draft.clone())
                 .unwrap_or_else(|| current_node.name.clone());
             let field = Rect::from_min_max(
-                pos2(at.x + 24., at.y - 14.),
-                pos2(tag.left() - 8., at.y + 14.),
+                pos2(at.x + 19., at.y - 12.),
+                pos2(tag.left() - 8., at.y + 12.),
             );
             let response = ui
                 .place(
                     field,
                     TextEdit::singleline(&mut name)
                         .id(name_id)
-                        .font(FontId::proportional(16.))
+                        .font(FontId::proportional(15.))
                         .text_color(TEXT)
                         .frame(Frame::NONE)
                         .align(Align2::LEFT_CENTER)
@@ -206,7 +215,6 @@ pub fn show(
                 Kind::Mesh(data) => section(ui,"Mesh data",|ui| {
                     let Some(data)=data else {
                         ui.label("Empty mesh");
-                        ui.weak("Select this Mesh and the nodes to bake, then click Bake in the node editor or press Ctrl+B there.");
                         return;
                     };
                     let mesh=&data.geometry;
@@ -220,7 +228,7 @@ pub fn show(
                         let field=property(ui,title);
                         right(ui.painter(),field.right_center(),count,14.,TEXT);
                     }
-                    ui.weak("Baked mesh stored in this project. Changes to the original nodes leave it unchanged.");
+                    ui.weak("Mesh data is stored in this project.");
                 }),
                 Kind::Curve(_) | Kind::Spline(_) => splines::show(ui,&mut fields,graph,objects,current),
                 Kind::CurvePrimitive(p) => splines::primitive(ui, &mut fields, p),
@@ -282,7 +290,8 @@ pub fn show(
                         );
                     });
                 }
-                Kind::BoneDeform(_) => bone_deform::show(ui,graph,current),
+                Kind::BoneDeform(_) => bone_deform::show(ui,&mut fields,graph,current),
+                Kind::BlendShape(_) => weights::show(ui, &mut fields, graph, current),
                 Kind::AutomaticWeights => bone_deform::automatic(ui,graph,objects,current),
                 Kind::Transform(t) | Kind::Bone(t) => {
                     let mut preview = objects.preview_transform(current);
@@ -497,12 +506,12 @@ pub fn show(
                 | Kind::CorrectiveSmooth(_)
                 | Kind::BridgeEdgeLoops(_)
                 | Kind::Merge(_) => modeling::properties(ui, graph, current, objects, &mut fields),
-                Kind::CurveToMesh { .. } | Kind::MeshToCurve => conversion_properties(ui, graph, current),
+                Kind::CurveToMesh { .. } | Kind::ExtrudeCurve { .. } | Kind::MeshToCurve => conversion_properties(ui, graph, current, &mut fields),
                 Kind::JoinMesh | Kind::JoinCurve => {
                     let curves = matches!(node.kind, Kind::JoinCurve);
                     let inputs = node.inputs.iter().flatten().count();
+                    let scene = graph.evaluate_node(current);
                     section(ui, if curves { "Joined curves" } else { "Joined mesh" }, |ui| {
-                        let scene = graph.evaluate_node(current);
                         if !scene.parts.is_empty() || (curves && inputs > 0) {
                             let (v, t) = scene.counts();
                             for (name, value) in [
@@ -515,7 +524,7 @@ pub fn show(
                                 right(ui.painter(), field.right_center(), value, 14., TEXT);
                             }
                         } else {
-                            let row = line(ui, 32.);
+                            let row = line(ui, 23.);
                             label(
                                 ui.painter(),
                                 row.left_center() + vec2(18., 0.),
@@ -525,10 +534,13 @@ pub fn show(
                             );
                         }
                     });
+                    if curves {
+                        splines::branches(ui, &mut fields, graph, objects, current, &scene);
+                    }
                 }
             }
             fields.finish(ui);
-            baked_properties(ui,graph,objects,current);
+            embedded_properties(ui,graph,objects,current);
             if filter {
                 section(ui, "Result", |ui| match graph.filter_output(current) {
                     Ok(crate::graph::FilterOutput::Constant(value)) => {
@@ -611,7 +623,7 @@ pub fn show(
                     ui.ctx().request_repaint();
                 }
                 if !found {
-                    let row = line(ui, 30.);
+                    let row = line(ui, 23.);
                     label(
                         ui.painter(),
                         row.left_center() + vec2(18., 0.),
@@ -624,12 +636,35 @@ pub fn show(
         });
 }
 
-fn conversion_properties(ui: &mut Ui, graph: &mut Graph, id: NodeId) {
+fn conversion_properties(ui: &mut Ui, graph: &mut Graph, id: NodeId, fields: &mut Parameters) {
+    use crate::modeling::Direction;
     let node = graph.get_mut(id).unwrap();
-    let connected = node.inputs[1].is_some();
+    let connected = node.inputs.get(1).is_some_and(Option::is_some);
     let to_curve = matches!(node.kind, Kind::MeshToCurve);
     section(ui, node.kind.name(), |ui| {
-        let hint = if let Kind::CurveToMesh { fill_caps } = &mut node.kind {
+        let hint = if let Kind::ExtrudeCurve {
+            distance,
+            direction,
+            fill_caps,
+        } = &mut node.kind
+        {
+            fields.distance(ui, "Distance", distance, 0.5, -10000.0..=10000.);
+            filter_choice(
+                ui,
+                "Direction",
+                direction,
+                &[Direction::Normal, Direction::X, Direction::Y, Direction::Z],
+                |d| {
+                    if d == Direction::Normal {
+                        "Auto"
+                    } else {
+                        d.name()
+                    }
+                },
+            );
+            property_toggle(ui, "Fill Caps", fill_caps, false);
+            "Auto extrudes perpendicular to the curve plane. Fill Caps closes both ends of a cyclic path."
+        } else if let Kind::CurveToMesh { fill_caps } = &mut node.kind {
             property_toggle(ui, "Fill Caps", fill_caps, false);
             if connected {
                 "A cyclic profile can cap both ends of an open path."
@@ -695,7 +730,7 @@ fn property_toggle(ui: &mut Ui, label: &str, value: &mut bool, default: bool) {
     if hit(ui, field, label).clicked() {
         *value = !*value;
     }
-    let toggle = Rect::from_center_size(field.left_center() + vec2(17., 0.), vec2(34., 19.));
+    let toggle = Rect::from_center_size(field.left_center() + vec2(17., 0.), vec2(32., 17.));
     ui.painter()
         .rect_filled(toggle, 10, if *value { PURPLE } else { HOVER });
     ui.painter().circle_filled(
@@ -961,7 +996,7 @@ fn file_properties(ui: &mut Ui, graph: &mut Graph, id: NodeId, objects: &mut Obj
     });
 }
 
-fn baked_properties(ui: &mut Ui, graph: &mut Graph, objects: &mut Objects, id: NodeId) {
+fn embedded_properties(ui: &mut Ui, graph: &mut Graph, objects: &mut Objects, id: NodeId) {
     let node = graph.get(id).unwrap();
     let mut materials = Vec::new();
     match &node.kind {
@@ -977,7 +1012,7 @@ fn baked_properties(ui: &mut Ui, graph: &mut Graph, objects: &mut Objects, id: N
         _ => return,
     }
     if !materials.is_empty() {
-        section(ui, "Baked materials", |ui| {
+        section(ui, "Materials", |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.add_space(12.);
                 for (i, m) in materials.iter().enumerate() {
@@ -995,12 +1030,12 @@ fn baked_properties(ui: &mut Ui, graph: &mut Graph, objects: &mut Objects, id: N
             });
         });
     }
-    if node.baked.is_empty() {
+    if node.embedded.is_empty() {
         return;
     }
     let mut expose = None;
-    section(ui, "Baked attributes", |ui| {
-        for field in &node.baked {
+    section(ui, "Attributes", |ui| {
+        for field in &node.embedded {
             let rect = property(ui, &graph.field_label(field.id));
             let ty = field.data.data_type.name();
             if ui
@@ -1341,7 +1376,7 @@ fn line(ui: &mut Ui, height: f32) -> Rect {
 }
 
 fn section(ui: &mut Ui, name: &str, body: impl FnOnce(&mut Ui)) {
-    let r = line(ui, 25.);
+    let r = line(ui, 21.);
     let response = hit(ui, r, name);
     let id = response.id;
     let mut expanded = ui.data_mut(|d| *d.get_temp_mut_or(id, true));
@@ -1352,32 +1387,32 @@ fn section(ui: &mut Ui, name: &str, body: impl FnOnce(&mut Ui)) {
     let p = ui.painter();
     p.hline(r.x_range(), r.top(), Stroke::new(1., LINE));
     let arrow = if expanded { Icon::Down } else { Icon::Right };
-    arrow.draw(p, r.left_center() + vec2(21., 2.), 15., MUTED);
+    arrow.draw(p, r.left_center() + vec2(16., 1.), 14., MUTED);
     label(
         p,
-        r.left_center() + vec2(39., 2.),
+        r.left_center() + vec2(31., 1.),
         name,
-        14.5,
+        13.5,
         if response.hovered() { PURPLE } else { TEXT },
     );
     if expanded {
         ui.push_id(name, body);
-        ui.add_space(5.);
+        ui.add_space(2.);
     }
 }
 
 fn property(ui: &mut Ui, title: &str) -> Rect {
-    let row = line(ui, 25.);
+    let row = line(ui, 21.);
     label(
         ui.painter(),
-        row.left_center() + vec2(19., 0.),
+        row.left_center() + vec2(14., 0.),
         title,
-        14.,
+        13.5,
         LABEL,
     );
     Rect::from_min_max(
         row.min + vec2((row.width() * 0.43).max(125.), 0.),
-        row.max - vec2(18., 0.),
+        row.max - vec2(14., 0.),
     )
 }
 

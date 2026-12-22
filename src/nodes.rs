@@ -23,6 +23,7 @@ impl Kind {
             Self::Transform(_) => (Icon::Move, BLUE, "Geometry modifier"),
             Self::Bone(_) => (Icon::Bone, BLUE, "Rigging"),
             Self::BoneDeform(_) => (Icon::Bone, MINT, "Mesh deformation"),
+            Self::BlendShape(_) => (Icon::BlendShape, MINT, "Mesh deformation"),
             Self::AutomaticWeights => (Icon::Bone, MASK, "Rigging"),
             Self::Material(_) => (Icon::Material, PINK, "Surface shading"),
             Self::Curve(_) => (Icon::Spline, MINT, "Curve"),
@@ -37,6 +38,7 @@ impl Kind {
             Self::JoinMesh => (Icon::Join, MINT, "Geometry modifier"),
             Self::JoinCurve => (Icon::Join, MINT, "Curve modifier"),
             Self::CurveToMesh { .. } => (Icon::GridFill, MINT, "Conversion"),
+            Self::ExtrudeCurve { .. } => (Icon::Extrude, MINT, "Conversion"),
             Self::MeshToCurve => (Icon::Spline, MINT, "Conversion"),
             Self::Subset => (Icon::Subset, MINT, "Geometry modifier"),
             Self::ApplySubset(_) => (Icon::ApplySubset, MINT, "Geometry modifier"),
@@ -207,6 +209,8 @@ fn group_socket_menu(
         ui.set_max_width(320.);
         ui.strong(if node.attribute_group(socket) {
             "Disconnect attributes"
+        } else if matches!(node.kind, Kind::BlendShape(_)) {
+            "Disconnect blend shape"
         } else if node.bone_group() {
             "Disconnect bone"
         } else if matches!(node.kind, Kind::JoinCurve | Kind::Curve(_)) {
@@ -443,8 +447,6 @@ pub struct NodeEditor {
     #[serde(skip)]
     drag: Option<Socket>,
     #[serde(skip)]
-    bake_status: Option<(String, Color32, f64)>,
-    #[serde(skip)]
     cut: cut::WireCut,
     #[serde(skip)]
     drag_origin: Vec2,
@@ -495,44 +497,6 @@ impl NodeEditor {
 
     pub fn reveal(&mut self, id: NodeId) {
         self.reveal = Some(id);
-    }
-
-    pub fn bake(
-        &mut self,
-        ctx: &Context,
-        graph: &mut Graph,
-        selected: &mut Vec<NodeId>,
-        objects: &mut Objects,
-        curve: bool,
-    ) {
-        let result = if curve {
-            graph.bake_curve(selected)
-        } else {
-            graph.bake_mesh(selected)
-        };
-        let (message, color) = match result {
-            Ok(id) => {
-                let node = graph.get_mut(id).unwrap();
-                if !selected.contains(&id) {
-                    node.position = self.grid.snap(node.position.into());
-                }
-                let name = node.name.clone();
-                *selected = vec![id];
-                objects.preview_output = None;
-                objects.set_mode(graph, id, crate::viewport::Mode::Object);
-                self.reveal(id);
-                (format!("Baked to {name}   •   Original nodes kept"), MINT)
-            }
-            Err(error) => (error.to_owned(), PINK),
-        };
-        self.bake_status = Some((message, color, ctx.input(|i| i.time) + 4.));
-        ctx.request_repaint_after(std::time::Duration::from_secs(4));
-        ctx.request_repaint();
-    }
-
-    pub fn bake_feedback(&self, ui: &Ui) -> Option<(&str, Color32)> {
-        let (text, color, until) = self.bake_status.as_ref()?;
-        (ui.input(|i| i.time) < *until).then_some((text, *color))
     }
 
     pub fn duplicate(&mut self, graph: &mut Graph, selected: &mut Vec<NodeId>) {
@@ -698,8 +662,7 @@ impl NodeEditor {
                         .read_response(Id::unique(("node", node.id)))
                         .is_some_and(|r| r.secondary_clicked())
                 }));
-        if let Some((choice, interactive)) = self.menu.show(ui, head, body, context_click) {
-            let mut kind = choice.kind;
+        if let Some((mut kind, interactive)) = self.menu.show(ui, head, body, context_click) {
             if let Kind::Bone(t) = &mut kind
                 && selected
                     .iter()
@@ -744,8 +707,6 @@ impl NodeEditor {
                 let mask = objects.capture(&scene, id, false);
                 let selection = graph.add(Kind::Attribute(mask), Some(source));
                 graph.add(kind, Some(selection))
-            } else if choice.standalone {
-                graph.add(kind, None)
             } else {
                 graph.add_from_selection(kind, selected)
             };
@@ -757,25 +718,6 @@ impl NodeEditor {
                 let node = graph.get_mut(id).unwrap();
                 node.position = self.grid.snap(node.position.into());
             }
-        }
-        let curve = graph.prefer_curve(selected);
-        let bake = menu::bake_button(ui, head, curve);
-        let shortcut = !menu_open
-            && ui.rect_contains_pointer(body)
-            && !ui.ctx().egui_wants_keyboard_input()
-            && ui.input(|i| {
-                !i.pointer.any_down()
-                    && (pressed_once(i, Key::B, Modifiers::CTRL)
-                        || pressed_once(i, Key::B, Modifiers::COMMAND))
-            });
-        if ui.is_enabled()
-            && !already_placing
-            && !cutting
-            && self.drag.is_none()
-            && self.marquee.is_none()
-            && let Some(curve) = bake.or_else(|| shortcut.then_some(curve))
-        {
-            self.bake(ui.ctx(), graph, selected, objects, curve);
         }
         self.grid.show(ui, head);
         fit |= tool(
@@ -833,7 +775,7 @@ impl NodeEditor {
             }
         }
         self.place(ui, body, graph, selected);
-        if head.width() >= 505. {
+        if head.width() >= 410. {
             right(
                 ui.painter(),
                 head.right_center() - vec2(112., 0.),
@@ -1016,7 +958,7 @@ impl NodeEditor {
                 let attribute_group = input.is_some_and(|i| node.attribute_group(i));
                 let group = attribute_group
                     || input.is_some() && node.group_input()
-                    || node.bone_group() && input == Some(1);
+                    || node.second_group() && input == Some(1);
                 let wide = group || kind == Port::Attributes;
                 let extra_width = if wide { 9. * z.max(0.7) } else { 0. };
                 let hit_size = Vec2::splat(20. * z.max(0.5)) + vec2(extra_width, 0.);
@@ -1068,23 +1010,39 @@ impl NodeEditor {
                         ui.strong(graph.field_label(id));
                         ui.label("Click to preview weights. Drag to connect. Right-click to disconnect or remove the socket.");
                     });
+                } else if attribute_group && node.weight_group() {
+                    port.on_hover_ui(|ui| {
+                        let fields = graph.weight_fields(node);
+                        ui.strong(format!("Vertex Attributes · {} available", fields.len()));
+                        ui.label("Connect vertex weights or an attribute group. Pair them in Node Properties.");
+                        for field in fields.iter().take(8) {
+                            ui.label(graph.field_name(field.member));
+                        }
+                    });
+                } else if matches!(node.kind, Kind::BlendShape(_)) {
+                    port.on_hover_ui(|ui| match input {
+                        Some(0) => { ui.label("Deform · The base mesh at zero weight"); }
+                        Some(_) => {
+                            ui.strong(format!("Blend Shapes · {} connected", node.inputs.len() - 2));
+                            ui.label("Add meshes with matching vertex order. Adjust each weight and pair its vertex attribute in Node Properties.");
+                        }
+                        None => { ui.label("Deformed mesh"); }
+                    });
                 } else if node.bone_group() && kind != Port::Attributes {
                     port.on_hover_ui(|ui| match input {
-                        Some(0) if node.automatic_weights() => { ui.label("Mesh · Geometry to weight in the rest pose"); }
-                        Some(0) => { ui.label("Mesh · Geometry to deform"); }
-                        Some(1) => {
+                        Some(0) if node.automatic_weights() => {
+                            ui.label("Mesh · Geometry to weight in the rest pose");
+                        }
+                        Some(0) => {
+                            ui.label("Mesh · Geometry to deform");
+                        }
+                        Some(_) => {
                             ui.strong(format!("Bones · {} connected", node.bones().count()));
                             ui.label("Connect bone outputs. Right-click to disconnect a bone.");
                         }
-                        Some(_) => {
-                            let fields = graph.weight_fields(node);
-                            ui.strong(format!("Vertex Attributes · {} available", fields.len()));
-                            ui.label("Connect vertex weights or an attribute group. Pair them in Node Properties.");
-                            for field in fields.iter().take(8) {
-                                ui.label(graph.field_name(field.member));
-                            }
+                        None => {
+                            ui.label("Deformed mesh");
                         }
-                        None => { ui.label("Deformed mesh"); }
                     });
                 } else if attribute_group || kind == Port::Attributes {
                     port.on_hover_ui(|ui| {
@@ -1118,6 +1076,8 @@ impl NodeEditor {
                         (_, None) => "Attribute output",
                         (Kind::GetAttribute(_), _) => "Connect a modifier’s attributes output",
                         (Kind::AttributeMath(_), Some(0)) => "Attribute A",
+                        (Kind::Subdivision(_), Some(1)) => "Vertex Crease · Connect a Vertex Attribute. 0 smooths a vertex and 1 pins it in place.",
+                        (Kind::Subdivision(_), Some(2)) => "Edge Crease · Connect an Edge Attribute. 0 smooths an edge and 1 keeps it sharp at every level.",
                         (Kind::MeshToCurve, Some(1)) => "Selection · Edge Attribute from the input mesh. Leave empty to convert all edges.",
                         (Kind::AttributeMath(_), Some(_)) => "Attribute B",
                         (Kind::SaveAttribute(_), _) => "Attribute to save",
@@ -1147,6 +1107,12 @@ impl NodeEditor {
                         Some(0) => "Curve · Paths to convert",
                         Some(_) => "Profile Curve · Optional cross section swept along every path",
                         None => "Mesh output",
+                    });
+                } else if matches!(node.kind, Kind::ExtrudeCurve { .. }) {
+                    port.on_hover_text(if input.is_some() {
+                        "Curve · Open or closed paths to extrude"
+                    } else {
+                        "Mesh output"
                     });
                 } else if matches!(node.kind, Kind::MeshToCurve) {
                     port.on_hover_text(if input.is_some() {
@@ -1200,8 +1166,8 @@ impl NodeEditor {
                 }
                 let empty = if attribute_group {
                     node.attributes.is_empty()
-                } else if node.bone_group() && group {
-                    node.bones().next().is_none()
+                } else if node.second_group() && group {
+                    node.inputs[1].is_none()
                 } else if group {
                     node.inputs.iter().all(Option::is_none)
                 } else {

@@ -239,6 +239,8 @@ pub struct Mesh {
     pub edges: Arc<Vec<u32>>,
     // Edge indices without incident faces, for solid-view drawing and picking.
     pub loose: Arc<Vec<usize>>,
+    // Vertex-only parts have no triangle or edge draw to make them visible.
+    pub point_clouds: Vec<std::ops::Range<u32>>,
     pub highlights: Vec<u32>,
     pub edge_weights: Vec<f32>,
     pub edge_colors: Vec<[u8; 4]>,
@@ -266,6 +268,9 @@ impl Mesh {
     }
 
     fn update_vertex_normals(&mut self, changed: impl Fn(usize) -> bool) {
+        if self.indices.is_empty() {
+            return;
+        }
         let mut normals = vec![Vec3::ZERO; self.vertices.len()];
         for &[a, b, c] in self.indices.as_chunks::<3>().0 {
             if !changed(self.vertices[a as usize].part as usize) {
@@ -286,6 +291,10 @@ impl Mesh {
 
     fn obj(data: &ObjMesh) -> Self {
         let mut mesh = Self {
+            faces: Arc::new(Polygons::with_capacity(
+                data.topology.faces.len(),
+                data.topology.triangles as usize,
+            )),
             vertices: Vec::with_capacity(data.topology.vertices as usize),
             indices: Arc::new(Vec::with_capacity(data.topology.triangles as usize * 3)),
             edges: Arc::new(Vec::with_capacity(data.topology.edges.len() * 2)),
@@ -307,6 +316,9 @@ impl Mesh {
                 preview: [0; 4],
             });
         }
+        if data.topology.edges.is_empty() && data.topology.vertices > 0 {
+            mesh.point_clouds.push(0..data.topology.vertices);
+        }
         Arc::make_mut(&mut mesh.edges).extend(data.topology.edges.iter().flatten().copied());
         let indices = Arc::make_mut(&mut mesh.indices);
         let faces = Arc::make_mut(&mut mesh.faces);
@@ -316,6 +328,17 @@ impl Mesh {
         }
         mesh.update_vertex_normals(|_| true);
         mesh
+    }
+
+    // Position-only edits (e.g. sliding a cut) keep the same polygon and
+    // edge buffers. Ngons can need new triangles even with unchanged faces.
+    pub(crate) fn update_positions(&mut self, positions: &[[f32; 3]]) {
+        debug_assert_eq!(positions.len(), self.vertices.len());
+        for (v, &p) in self.vertices.iter_mut().zip(positions) {
+            v.position = p;
+            v.normal = [0., 0., 1.];
+        }
+        self.recompute_normals(|_| true);
     }
 
     pub fn center(&self, indices: impl AsRef<[usize]>) -> Vec3 {
@@ -384,6 +407,11 @@ impl Mesh {
                 v.material_part = v.part;
             }
             result.vertices.append(&mut mesh.vertices);
+            result.point_clouds.extend(
+                mesh.point_clouds
+                    .iter()
+                    .map(|r| r.start + offset..r.end + offset),
+            );
             Arc::make_mut(&mut result.faces).append(&mesh.faces, offset);
             Arc::make_mut(&mut result.indices).extend(mesh.indices.iter().map(|i| i + offset));
             let edge_start = result.edges.len() / 2;

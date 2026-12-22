@@ -148,6 +148,18 @@ fn loose(parts: &[Part]) -> Vec<[u32; 2]> {
     edges
 }
 
+pub(super) fn matching_topology(
+    source: &Mesh,
+    base: &[Part],
+    mesh: &Mesh,
+    target: &[Part],
+) -> bool {
+    source.vertices.len() == mesh.vertices.len()
+        && source.faces.len() == mesh.faces.len()
+        && loose(base) == loose(target)
+        && (faces(source).eq(faces(mesh)) || canonical_faces(source) == canonical_faces(mesh))
+}
+
 pub(super) fn world(mesh: &Mesh, parts: &[Part]) -> ResultOf<Vec<Vec3>> {
     mesh.vertices
         .iter()
@@ -221,15 +233,10 @@ impl Cache {
             self.target_mesh = evaluated(target);
             let source = &self.source_mesh;
             let mesh = &self.target_mesh;
-            self.topology = if source.vertices.len() != mesh.vertices.len()
-                || source.faces.len() != mesh.faces.len()
-                || loose(&self.source) != loose(target)
-                || (!faces(source).eq(faces(mesh))
-                    && canonical_faces(source) != canonical_faces(mesh))
-            {
-                Err(TOPOLOGY)
-            } else {
+            self.topology = if matching_topology(source, &self.source, mesh, target) {
                 Ok(())
+            } else {
+                Err(TOPOLOGY)
             };
         }
         self.target = target.to_vec();

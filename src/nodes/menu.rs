@@ -15,74 +15,14 @@ pub(super) struct NodeMenu {
     at: Option<Pos2>,
 }
 
-#[derive(Clone)]
-pub(super) struct NodeChoice {
-    pub kind: Kind,
-    pub standalone: bool,
-}
-
-impl NodeChoice {
-    fn name(&self) -> &'static str {
-        if self.standalone {
-            "Empty Curve"
-        } else {
-            self.kind.name()
-        }
-    }
-}
-
 fn add_width(head: Rect) -> f32 {
-    if head.width() >= 390. {
+    if head.width() >= 360. {
         88.
-    } else if head.width() >= 340. {
+    } else if head.width() >= 312. {
         46.
     } else {
         28.
     }
-}
-
-pub(super) fn bake_button(ui: &Ui, head: Rect, curve: bool) -> Option<bool> {
-    let width = if head.width() >= 425. { 72. } else { 28. };
-    let rect = Rect::from_center_size(
-        head.left_center() + vec2(160. + add_width(head) + width * 0.5, 0.),
-        vec2(width, 28.),
-    );
-    let button = hit(ui, rect, "bake selection").on_hover_ui(|ui| {
-        ui.strong(if curve { "Bake to Curve  (Ctrl+B)" } else { "Bake to Mesh  (Ctrl+B)" });
-        ui.label("Combine selected outputs, materials and attributes. Include an empty destination to fill it.");
-        ui.weak("Original branches are kept and hidden.");
-    });
-    let color = highlight(ui.painter(), &button, false);
-    Icon::Save.draw(ui.painter(), rect.left_center() + vec2(14., 0.), 16., color);
-    if width > 28. {
-        label(
-            ui.painter(),
-            rect.left_center() + vec2(28., 0.),
-            "Bake",
-            14.,
-            color,
-        );
-    }
-    let mut choice = button.clicked().then_some(curve);
-    if head.width() >= 450. {
-        let arrow = hit(
-            ui,
-            Rect::from_center_size(rect.right_center() + vec2(11., 0.), vec2(22., 28.)),
-            "bake options",
-        )
-        .on_hover_text("Choose bake destination");
-        let color = highlight(ui.painter(), &arrow, false);
-        Icon::Down.draw(ui.painter(), arrow.rect.center(), 14., color);
-        Popup::menu(&arrow).show(|ui| {
-            for (target, name) in [(false, "Bake to Mesh"), (true, "Bake to Curve")] {
-                if ui.button(name).clicked() {
-                    choice = Some(target);
-                    ui.close();
-                }
-            }
-        });
-    }
-    choice
 }
 
 impl NodeMenu {
@@ -92,7 +32,7 @@ impl NodeMenu {
         head: Rect,
         body: Rect,
         context_click: bool,
-    ) -> Option<(NodeChoice, bool)> {
+    ) -> Option<(Kind, bool)> {
         divider(ui.painter(), head.left() + 148., head.center().y);
         let width = add_width(head);
         let add = hit(
@@ -164,7 +104,7 @@ impl NodeMenu {
             .map(|kind| (kind, self.at.is_some()))
     }
 
-    fn search(&mut self, ui: &mut Ui, opening: bool) -> Option<NodeChoice> {
+    fn search(&mut self, ui: &mut Ui, opening: bool) -> Option<Kind> {
         let wide = ui.ctx().content_rect().width() >= 920.;
         ui.set_width(if wide { 596. } else { 292. });
         let field = ui.make_persistent_id("node search");
@@ -208,6 +148,7 @@ impl NodeMenu {
             Kind::Transform(Default::default()),
             Kind::Bone(Default::default()),
             Kind::BoneDeform(Default::default()),
+            Kind::BlendShape(Default::default()),
             Kind::AutomaticWeights,
             Kind::JoinMesh,
             Kind::JoinCurve,
@@ -224,6 +165,7 @@ impl NodeMenu {
             Kind::Subdivision(Default::default()),
             Kind::LoopCut(Default::default()),
             Kind::Extrude(Default::default()),
+            Kind::EXTRUDE_CURVE,
             Kind::Inset(Default::default()),
             Kind::Bevel(Default::default()),
             Kind::Delete(Default::default()),
@@ -260,21 +202,22 @@ impl NodeMenu {
         .chain(Element::ALL.map(Kind::save))
         .chain(Element::ALL.map(Kind::load))
         .chain([Kind::Source(Primitive::Obj(None)), Kind::SaveObj(None)])
-        .map(|kind| NodeChoice {
-            kind,
-            standalone: false,
-        })
-        .chain([NodeChoice {
-            kind: Kind::Curve(Default::default()),
-            standalone: true,
-        }])
         .filter(|item| {
             let name = item
                 .name()
                 .to_lowercase()
                 .replace('é', "e")
                 .replace('-', "");
-            (matches!(item.kind, Kind::Mesh(None)) && "emptymesh".contains(&query))
+            (matches!(item, Kind::Mesh(None)) && "emptymesh".contains(&query))
+                || (matches!(item, Kind::BlendShape(_))
+                    && [
+                        "blendshapedeformer",
+                        "blendshapes",
+                        "shapekeys",
+                        "morphtargets",
+                    ]
+                    .iter()
+                    .any(|name| name.starts_with(&query)))
                 || name.replace(' ', "").contains(&query)
                 || self
                     .query
@@ -327,7 +270,7 @@ impl NodeMenu {
                         self.index = index;
                     }
                     let p = ui.painter();
-                    let (icon, accent, category) = item.kind.style();
+                    let (icon, accent, category) = item.style();
                     highlight(p, &row, self.index == index);
                     icon.draw(p, r.left_center() + vec2(17., 0.), 17., accent);
                     label(p, r.left_center() + vec2(34., 0.), item.name(), 14., TEXT);

@@ -31,6 +31,23 @@ pub struct Curve {
     pub factor: f32,
 }
 
+struct Segment {
+    a: Point,
+    b: Point,
+    start: f32,
+    end: f32,
+}
+
+impl Segment {
+    fn sample(&self, x: f32) -> f32 {
+        let dx = self.b.x - self.a.x;
+        let t = (x - self.a.x) / dx;
+        let u = 1. - t;
+        let correction = u * self.start - t * self.end;
+        (self.a.y + (self.b.y - self.a.y) * t + dx * t * u * correction).clamp(0., 1.)
+    }
+}
+
 impl Default for Curve {
     fn default() -> Self {
         Self {
@@ -84,18 +101,34 @@ impl Curve {
 
     // Cubic Hermite segments. Vector handles use the segment slope,
     // giving an exact straight line when both ends are vector handles.
+    fn segment(&self, i: usize) -> Segment {
+        let (a, b) = (self.points[i - 1], self.points[i]);
+        let slope = (b.y - a.y) / (b.x - a.x);
+        Segment {
+            a,
+            b,
+            start: self.slope(i - 1, slope) - slope,
+            end: self.slope(i, slope) - slope,
+        }
+    }
+
     pub fn sample(&self, x: f32) -> f32 {
         let x = x.clamp(0., 1.);
-        let i = self.points.partition_point(|p| p.x < x).max(1);
-        let (a, b) = (self.points[i - 1], self.points[i]);
-        let dx = b.x - a.x;
-        let slope = (b.y - a.y) / dx;
-        let t = (x - a.x) / dx;
-        let u = 1. - t;
-        let correction =
-            u * (self.slope(i - 1, slope) - slope) - t * (self.slope(i, slope) - slope);
-        let y = a.y + (b.y - a.y) * t + dx * t * u * correction;
-        y.clamp(0., 1.)
+        self.segment(self.points.partition_point(|p| p.x < x).max(1))
+            .sample(x)
+    }
+
+    // Neighboring vertices often use the same interval. Reuse its slopes
+    // and only search again when a value crosses an interval boundary.
+    pub fn apply_slice(&self, values: &mut [f32]) {
+        let mut segment = self.segment(1);
+        for value in values {
+            let x = value.clamp(0., 1.);
+            if x > segment.b.x || (x <= segment.a.x && segment.a.x != 0.) {
+                segment = self.segment(self.points.partition_point(|p| p.x < x).max(1));
+            }
+            *value = (*value + self.factor * (segment.sample(x) - *value)).clamp(0., 1.);
+        }
     }
 
     pub fn apply(&self, x: f32) -> f32 {

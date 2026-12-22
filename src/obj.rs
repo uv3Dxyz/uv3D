@@ -10,7 +10,6 @@ use glam::Vec3;
 use serde::{Deserialize, Serialize};
 use std::{
     cmp::Ordering,
-    collections::HashSet,
     io::Write,
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
@@ -62,6 +61,33 @@ struct Faces {
     loose: Vec<[u32; 2]>,
 }
 
+// Most vertices in a grid have only two higher-numbered neighbors. Keep
+// those lookups local and use a hash set only for high-valence vertices.
+// The first encounter still defines edge order and orientation for masks.
+struct SeenEdges {
+    neighbors: Vec<[u32; 4]>,
+    overflow: ahash::HashSet<[u32; 2]>,
+}
+
+impl SeenEdges {
+    fn insert(&mut self, a: u32, b: u32) -> bool {
+        let (lo, hi) = (a.min(b), a.max(b));
+        if let Some(row) = self.neighbors.get_mut(lo as usize) {
+            for entry in row {
+                if *entry == hi {
+                    return false;
+                }
+                // Zero cannot be the higher endpoint of a valid edge.
+                if *entry == 0 {
+                    *entry = hi;
+                    return true;
+                }
+            }
+        }
+        self.overflow.insert([lo, hi])
+    }
+}
+
 impl TryFrom<Faces> for ObjTopology {
     type Error = &'static str;
     fn try_from(data: Faces) -> Result<Self, Self::Error> {
@@ -80,9 +106,12 @@ impl TryFrom<Faces> for ObjTopology {
         {
             return Err("OBJ exceeds the viewport buffer size.");
         }
-        let mut edges = Vec::with_capacity(faces.len() * 2);
-        let mut seen =
-            HashSet::with_capacity_and_hasher(faces.len() * 2, ahash::RandomState::new());
+        let estimate = faces.len() * 2 + lines.len();
+        let mut edges = Vec::with_capacity(estimate);
+        let mut seen = SeenEdges {
+            neighbors: vec![[0; 4]; (vertices as usize).min(estimate)],
+            overflow: Default::default(),
+        };
         let mut triangles = 0usize;
         let mut unique = ahash::HashSet::default();
         for face in &mut faces {
@@ -104,7 +133,7 @@ impl TryFrom<Faces> for ObjTopology {
                     return Err("Repeated OBJ face vertex.");
                 }
                 let v = face[(i + 1) % face.len()];
-                if seen.insert([u.min(v), u.max(v)]) {
+                if seen.insert(u, v) {
                     edges.push([u, v]);
                 }
             }
@@ -122,7 +151,7 @@ impl TryFrom<Faces> for ObjTopology {
             if a >= vertices || b >= vertices || a == b {
                 return Err("Invalid loose edge indices.");
             }
-            if seen.insert([a.min(b), a.max(b)]) {
+            if seen.insert(a, b) {
                 edges.push([a, b]);
                 loose.push([a, b]);
             }
@@ -382,6 +411,11 @@ fn read_obj(path: &Path) -> Result<ObjMesh, String> {
                     if corners.len() < 3 {
                         return Err("A face needs at least three corners.");
                     }
+                    // Repeated final indices were padding only in legacy
+                    // project files. They are invalid in an OBJ polygon.
+                    if corners.len() == 4 && corners[2].vertex == corners[3].vertex {
+                        return Err("Repeated OBJ face vertex.");
+                    }
                     if !uv_faces.is_empty() || corners.iter().any(|c| c.uv.is_some()) {
                         for face in &faces[uv_faces.len()..] {
                             uv_faces.push(smallvec::smallvec![None; face.len()]);
@@ -472,12 +506,9 @@ fn write_obj(scene: &Scene, path: &Path) -> Result<(), String> {
             }
             let reverse = r.part.model.determinant() < 0.;
             for face in 0..r.len(Element::Face) {
-                let corners = match &mesh {
-                    Some(mesh) => r.vertices(mesh, Element::Face, face),
-                    None => obj.unwrap().topology.faces[face]
-                        .iter()
-                        .map(|&v| r.first + v as usize)
-                        .collect(),
+                let (corners, base) = match &mesh {
+                    Some(mesh) => (mesh.faces.get(r.face + face), 1),
+                    None => (obj.unwrap().topology.faces[face].as_slice(), r.first + 1),
                 };
                 let tex = obj.and_then(|m| m.uv_faces.get(face));
                 let count = corners.len();
@@ -485,7 +516,11 @@ fn write_obj(scene: &Scene, path: &Path) -> Result<(), String> {
                 for j in 0..count {
                     let k = if reverse { (count - j) % count } else { j };
                     out.write_all(b" ")?;
-                    out.write_all(itoa::Buffer::new().format(corners[k] + 1).as_bytes())?;
+                    out.write_all(
+                        itoa::Buffer::new()
+                            .format(corners[k] as usize + base)
+                            .as_bytes(),
+                    )?;
                     if let Some(t) = tex.and_then(|t| t[k]) {
                         out.write_all(b"/")?;
                         out.write_all(

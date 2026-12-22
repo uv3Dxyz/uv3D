@@ -8,6 +8,70 @@ use glam::Vec3;
 use std::sync::Arc;
 
 #[test]
+fn extrude_curve_builds_walls_and_optional_caps_from_the_editor() {
+    let mut h = transforms::cube();
+    let path = square(&mut h.studio.graph, true);
+    h.studio.selected = vec![path];
+    h.frame(vec![]);
+    let id = h.add("Extrude Curve");
+    h.frame(vec![]);
+    assert_eq!(h.studio.graph.get(id).unwrap().inputs, [Some(path)]);
+    assert!(!h.studio.graph.is_curve(id));
+    let mesh = result(&h.studio.graph, id);
+    assert_eq!(mesh.positions.len(), 8);
+    assert_eq!(mesh.positions[1], [-1., -1., 0.5]);
+    assert_eq!(mesh.topology.faces.len(), 4);
+    h.click(pos2(1280., h.label("Fill Caps").y));
+    let g = roundtrip(&h.studio.graph);
+    let closed = result(&g, id);
+    assert_eq!(closed.topology.faces.len(), 6);
+    assert_eq!(closed.topology.edges.len(), 12);
+    h.key(Key::Z, Modifiers::COMMAND);
+    assert_eq!(result(&h.studio.graph, id).topology.faces.len(), 4);
+}
+
+#[test]
+fn extrude_curve_samples_an_edited_path_and_shares_branch_edges() {
+    use crate::geometry::splines::Curve;
+    use crate::graph::{BranchPosition, SplineBranch};
+    let mut g = Graph::empty();
+    let mut c = Curve::default();
+    c.add(SplineType::Nurbs);
+    c.push(Spline::polyline([[0., 0., 0.], [1., 0., 2.]], false));
+    let src = g.add(Kind::Curve(c), None);
+    let before = g.evaluate_node(src);
+    let key = &before.parts[0].key;
+    let point = g.expose_knot(key, 0.625).unwrap();
+    g.get_mut(src).unwrap().branches.push(SplineBranch {
+        parent: key.into(),
+        child: (&before.parts[1].key).into(),
+        position: BranchPosition::Point(point),
+        end: false,
+    });
+    let id = g.add(
+        Kind::ExtrudeCurve {
+            direction: crate::modeling::Direction::Y,
+            distance: -2.,
+            fill_caps: true,
+        },
+        Some(src),
+    );
+    let mesh = result(&g, id);
+    assert_eq!(mesh.positions.len(), 100);
+    assert_eq!(mesh.topology.faces.len(), 49);
+    assert_eq!(mesh.positions[1][1], -2.);
+    assert_eq!(
+        mesh.topology
+            .faces
+            .iter()
+            .filter(|f| f.contains(&32) && f.contains(&33))
+            .count(),
+        3
+    );
+    roundtrip(&g);
+}
+
+#[test]
 fn adding_mesh_to_curve_in_edit_mode_captures_edges_and_undo_restores_the_mesh() {
     let mut h = transforms::cube();
     let src = h.studio.selected[0];
@@ -74,38 +138,6 @@ fn editor_adds_both_nodes_and_can_toggle_undo_and_save_fill_caps() {
     loaded.load_project(&path).unwrap();
     assert_eq!(loaded.graph, h.studio.graph);
     assert_eq!(result(&loaded.graph, converted).topology.faces.len(), 6);
-}
-
-#[test]
-fn baking_remaps_both_profile_and_path_attributes_to_sweep_geometry() {
-    let mut g = Graph::empty();
-    let path = poly(&mut g, &[[0., 0., 0.], [0., 0., 3.]], false);
-    splines::curve_field(&mut g, path, CurveDomain::Point, 0.5);
-    splines::curve_field(&mut g, path, CurveDomain::Spline, 0.7);
-    let profile = square(&mut g, true);
-    let attr = splines::curve_field(&mut g, profile, CurveDomain::Point, 0.9);
-    g.get_mut(attr).unwrap().attribute_name = "Profile".into();
-    let n = g.add_from_selection(Kind::CurveToMesh { fill_caps: true }, &[path, profile]);
-    let mesh = g.bake_mesh(&[n]).unwrap();
-    g.remove(&[n, path, profile]);
-    let mut g = roundtrip(&g);
-    assert_eq!(g.attribute_members(mesh).len(), 3);
-    for member in g.attribute_members(mesh) {
-        let out = g.expose(mesh, member).unwrap();
-        let weights = g.evaluated_attribute(out).unwrap();
-        let part = weights.parts.values().next().unwrap();
-        match g.field_label(out).as_str() {
-            "Density · Vertex" => assert_eq!(
-                part.entries().collect::<Vec<_>>(),
-                [(0, 0.5), (1, 0.5), (2, 0.5), (3, 0.5)]
-            ),
-            "Profile · Vertex" => {
-                assert_eq!(part.entries().collect::<Vec<_>>(), [(0, 0.9), (4, 0.9)])
-            }
-            "Density · Face" => assert_eq!(part.entries().filter(|&(_, w)| w == 0.7).count(), 6),
-            _ => panic!(),
-        }
-    }
 }
 
 #[test]
@@ -301,8 +333,6 @@ fn wire_matches_sampled_splines_and_all_joined_profiles_are_swept() {
     );
     let mut keys = std::collections::BTreeSet::new();
     assert!(pairs.parts.iter().all(|p| keys.insert(p.key.clone())));
-    let baked = g.bake_mesh(&[n]).unwrap();
-    assert_eq!(g.evaluate_node(baked).counts(), pairs.counts());
     roundtrip(&g);
 }
 
@@ -362,12 +392,6 @@ fn mesh_paths_split_at_junctions_preserve_cycles_and_use_nonzero_edge_weights() 
     let out = g.evaluate_node(wires);
     let mesh = MeshCache::default().update(&out, None);
     assert_eq!(mesh.edges.len(), 16);
-    assert!(g.prefer_curve(&[src, field, n]));
-    assert!(!g.prefer_curve(&[src, field, n, wires]));
-    let baked = g.bake_curve(&[src, field, n]).unwrap();
-    let pin = g.expose(baked, g.attribute_members(baked)[0]).unwrap();
-    assert_eq!(g.curve_field_domain(pin), Some(CurveDomain::Point));
-    assert!(g.evaluated_attribute(pin).unwrap().count() > 0);
     roundtrip(&g);
 }
 

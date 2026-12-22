@@ -3,8 +3,8 @@
 use crate::{
     geometry::Primitive,
     graph::{
-        Attribute, AttributeSettings, AttributeType, Element, Graph, Kind, LoadedAttribute, NodeId,
-        Part, Scene, Value,
+        Attribute, AttributeSettings, AttributeType, Element, Graph, Island, Kind, LoadedAttribute,
+        NodeId, Part, Scene, Value,
     },
     viewport::{FieldChanges, MeshCache, ranges},
 };
@@ -36,6 +36,9 @@ struct FilePart {
     values: Vec<(u32, Value)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     island_offsets: Vec<[f32; 3]>,
+    // Proportional regions can touch or span disconnected components.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    island_vertices: Vec<Arc<[u32]>>,
 }
 
 #[derive(PartialEq, Serialize, Deserialize)]
@@ -80,6 +83,7 @@ impl From<Attribute> for AttributeFile {
                 },
                 values: part.typed_entries().collect(),
                 island_offsets: part.islands.iter().map(|g| g.offset.to_array()).collect(),
+                island_vertices: part.islands.iter().map(|g| g.vertices.clone()).collect(),
             })
             .collect();
         Self {
@@ -137,12 +141,16 @@ impl AttributeFile {
                 topology: (&part.shape).into(),
                 values: Vec::new(),
                 island_offsets: Vec::new(),
+                island_vertices: Vec::new(),
             };
             if let Some(values) = data.parts.get(&part.key) {
                 file_part.values.extend(values.typed_entries());
                 file_part
                     .island_offsets
                     .extend(values.islands.iter().map(|g| g.offset.to_array()));
+                file_part
+                    .island_vertices
+                    .extend(values.islands.iter().map(|g| g.vertices.clone()));
             }
             parts.push(file_part);
         }
@@ -228,6 +236,32 @@ impl AttributeFile {
         };
         data.write_values(scene, &mesh, id, changes);
         for (part, saved) in scene.parts.iter().zip(self.parts) {
+            if !saved.island_vertices.is_empty() {
+                let part = data
+                    .parts
+                    .get_mut(&part.key)
+                    .ok_or("Missing individual origin vertices.")?;
+                let mut vertices = Vec::with_capacity(part.vertices.len());
+                for group in &saved.island_vertices {
+                    if group.is_empty() || group.windows(2).any(|p| p[0] >= p[1]) {
+                        return Err("Invalid individual origin group.".into());
+                    }
+                    vertices.extend_from_slice(group);
+                }
+                vertices.sort_unstable();
+                if data.individual_pivot.is_none() || vertices.as_slice() != part.vertices.as_ref()
+                {
+                    return Err("Individual origins must partition the affected vertices.".into());
+                }
+                part.islands = saved
+                    .island_vertices
+                    .into_iter()
+                    .map(|vertices| Island {
+                        vertices,
+                        offset: Default::default(),
+                    })
+                    .collect();
+            }
             let groups = data
                 .parts
                 .get_mut(&part.key)
@@ -322,6 +356,7 @@ impl Attribute {
             stored.individual_pivot = None;
             for part in &mut stored.parts {
                 part.island_offsets.clear();
+                part.island_vertices.clear();
             }
         }
         if let Ok(updated) = Self::try_from(stored) {

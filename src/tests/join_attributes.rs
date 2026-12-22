@@ -92,7 +92,7 @@ fn disconnecting_one_of_two_parallel_group_wires_keeps_the_other() {
     let g = &mut h.studio.graph;
     let a = named(g, cube, Face, 0.5);
     let sub = g.add(Kind::Subdivision(Default::default()), Some(cube));
-    assert!(g.connect(a, sub, 1));
+    assert!(g.connect(a, sub, 3));
     let join = g.add(Kind::JoinMesh, None);
     assert!(g.connect(sub, join, 1));
     let pin = g.expose(join, a).unwrap();
@@ -101,8 +101,8 @@ fn disconnecting_one_of_two_parallel_group_wires_keeps_the_other() {
     h.studio.editor.reset_view();
     h.frame(vec![]);
     let rect = h.node(sub);
-    let third = vec2(rect.width() / 3., 0.);
-    let attrs = rect.right_bottom() - third;
+    let offset = vec2(rect.width() / 5., 0.);
+    let attrs = rect.right_bottom() - offset;
     h.drag(PointerButton::Secondary, attrs, attrs);
     h.click(h.label("Join Mesh · Attributes"));
     let node = h.studio.graph.get(join).unwrap();
@@ -110,7 +110,7 @@ fn disconnecting_one_of_two_parallel_group_wires_keeps_the_other() {
     assert_eq!(node.inputs, [Some(sub), None]);
     h.key(Key::Z, Modifiers::COMMAND);
     assert_eq!(values(&h.studio.graph, pin), [0.5]);
-    let mesh = rect.left_bottom() + third;
+    let mesh = rect.left_bottom() + offset;
     h.drag(PointerButton::Secondary, mesh, mesh);
     h.click(h.label("Join Mesh · Mesh"));
     let node = h.studio.graph.get(join).unwrap();
@@ -134,7 +134,7 @@ fn nested_join_routes_groups_and_pins_and_preserves_wires_across_save_and_duplic
     let pin = g.expose(join, a).unwrap();
     assert_eq!(values(&g, pin), [0.25, 0., 0.75]);
     let sub = g.add(Kind::Subdivision(Default::default()), Some(join));
-    assert!(g.connect(pin, sub, 1));
+    assert!(g.connect(pin, sub, 3));
     let mapped = g.expose(sub, pin).unwrap();
     assert_eq!(values(&g, mapped), [0.25, 0., 0.75]);
     let transform = g.add(Kind::Transform(Default::default()), Some(sub));

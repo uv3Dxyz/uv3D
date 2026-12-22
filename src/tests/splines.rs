@@ -6,6 +6,10 @@ use crate::{
 use glam::Vec3;
 use std::sync::Arc;
 
+mod bezier;
+mod branches;
+mod knots;
+
 pub(super) fn curve_field(
     g: &mut Graph,
     source: NodeId,
@@ -123,6 +127,27 @@ fn mixed_curve_nested_groups_local_slots_and_typed_wires() {
     g.validate().unwrap();
     let decoded: Graph = serde_json::from_str(&serde_json::to_string(&g).unwrap()).unwrap();
     assert_eq!(decoded, g);
+}
+
+#[test]
+fn cached_control_cage_tracks_moves_and_shares_connectivity() {
+    let mut g = Graph::empty();
+    let id = g.add(Kind::spline(SplineType::Bezier), None);
+    let first = conversion::result(&g, id);
+    assert!(Arc::ptr_eq(&first, &conversion::result(&g, id)));
+    let Kind::Spline(s) = &mut g.get_mut(id).unwrap().kind else {
+        unreachable!()
+    };
+    Arc::make_mut(s).points[0].right[0] += 1.;
+    assert!(Arc::ptr_eq(&first, &conversion::result(&g, id)));
+    let Kind::Spline(s) = &mut g.get_mut(id).unwrap().kind else {
+        unreachable!()
+    };
+    Arc::make_mut(s).points[0].position[2] += 1.;
+    let moved = conversion::result(&g, id);
+    assert!(Arc::ptr_eq(&first.topology, &moved.topology));
+    assert_eq!(moved.positions[0][2], first.positions[0][2] + 1.);
+    assert!(Arc::ptr_eq(&moved, &conversion::result(&g, id)));
 }
 
 #[test]

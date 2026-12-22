@@ -376,15 +376,15 @@ fn transfer_output_can_feed_one_mask_or_save_input_and_undo_the_socket() {
     let a = attribute(g, cube, Vertex, &[(0, 0.3)]);
     let b = attribute(g, cube, Face, &[(0, 0.7)]);
     let sub = g.add(subdivide(Method::Simple, 1), Some(cube));
-    assert!(g.connect(a, sub, 1));
-    assert!(g.connect(b, sub, 1));
+    assert!(g.connect(a, sub, 3));
+    assert!(g.connect(b, sub, 3));
     let target = g.add(Kind::PokeFaces(Default::default()), Some(sub));
     g.get_mut(sub).unwrap().position = [0., 160.];
     g.get_mut(target).unwrap().position = [0., 260.];
     h.studio.editor.reset_view();
     h.frame(vec![]);
     let before = h.studio.graph.clone();
-    let attr = h.node(sub).right_bottom() - vec2(h.node(sub).width() / 3., 0.);
+    let attr = h.node(sub).right_bottom() - vec2(h.node(sub).width() / 5., 0.);
     h.drag(PointerButton::Primary, attr, h.node(target).center_top());
     let g = &mut h.studio.graph;
     let reader = g.get(target).unwrap().inputs[1].unwrap();

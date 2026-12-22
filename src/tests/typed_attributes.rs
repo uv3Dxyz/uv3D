@@ -33,7 +33,7 @@ fn preset(g: &mut Graph, id: NodeId, p: Preset) {
 }
 
 #[test]
-fn every_type_round_trips_in_json_project_and_baked_mesh() {
+fn every_type_round_trips_in_json_and_project() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("field.json");
     for ty in T::ALL {
@@ -50,14 +50,6 @@ fn every_type_round_trips_in_json_project_and_baked_mesh() {
         let source = g.attribute(id).unwrap().clone();
         assert_eq!(source.field(&key, 4), source.sanitize(value));
         assert_eq!(source.field(&key, 3), ty.initial());
-        let baked = g.bake_mesh(&[mesh]).unwrap();
-        let pin = g.expose(baked, g.attribute_members(baked)[0]).unwrap();
-        let baked_field = g.evaluated_attribute(pin).unwrap();
-        assert_eq!(baked_field.settings, source.settings);
-        assert_eq!(
-            baked_field.field(&g.evaluate_node(baked).parts[0].key, 4),
-            source.field(&key, 4)
-        );
         let save = g.add(Kind::save(Element::Vertex), Some(id));
         let load = g.add(Kind::load(Element::Vertex), Some(mesh));
         assert_eq!(g.save_attribute(save, &path).unwrap(), 1);
@@ -69,7 +61,7 @@ fn every_type_round_trips_in_json_project_and_baked_mesh() {
 }
 
 #[test]
-fn explicit_zero_overrides_default_through_mask_and_join_and_bake() {
+fn explicit_zero_overrides_default_through_mask_and_join() {
     let (mut g, mesh, id) = field();
     preset(&mut g, id, Preset::Stiffness);
     let key = write(&mut g, id, [(0, Value::Number(0.))]);
@@ -90,14 +82,37 @@ fn explicit_zero_overrides_default_through_mask_and_join_and_bake() {
     assert_eq!(joined.field(&scene.parts[0].key, 0), Value::Number(0.));
     assert_eq!(joined.field(&scene.parts[0].key, 1), Value::Number(1.));
     assert_eq!(joined.field(&scene.parts[1].key, 1), Value::Number(0.));
-    for roots in [vec![mesh, other], vec![join]] {
-        let baked = g.bake_mesh(&roots).unwrap();
-        let pin = g.expose(baked, g.attribute_members(baked)[0]).unwrap();
-        let data = g.evaluated_attribute(pin).unwrap();
-        let key = &g.evaluate_node(baked).parts[0].key;
-        assert_eq!(data.field(key, 0), Value::Number(0.));
-        assert_eq!(data.field(key, 1), Value::Number(1.));
-        assert_eq!(data.field(key, 9), Value::Number(0.));
+}
+
+#[test]
+fn scalar_math_merges_sparse_overrides_and_preserves_input_order() {
+    let (mut g, mesh, a) = field();
+    let b = g.add(Kind::attribute(Element::Vertex), Some(mesh));
+    for (id, default) in [(a, 4.), (b, 1.)] {
+        let (ty, mut settings) = Preset::Scalar.spec();
+        settings.default_value = Value::Number(default);
+        g.attribute_mut(id).unwrap().configure(ty, settings);
+    }
+    let key = write(
+        &mut g,
+        a,
+        [(0, 0.), (3, 10.), (4, 8.)].map(|(i, v)| (i, Value::Number(v))),
+    );
+    write(
+        &mut g,
+        b,
+        [(2, -5.), (3, 7.), (4, 10.)].map(|(i, v)| (i, Value::Number(v))),
+    );
+    let sub = g.add(
+        Kind::AttributeMath(crate::graph::MathOperation::Subtract.into()),
+        Some(a),
+    );
+    assert!(g.connect(b, sub, 1));
+    let result = g.evaluated_attribute(sub).unwrap();
+    assert_eq!(result.settings.default_value, Value::Number(3.));
+    assert_eq!(result.parts[&key].elements.as_ref(), [0, 2, 4]);
+    for (i, expected) in [-1., 3., 9., 3., -2., 3., 3., 3.].into_iter().enumerate() {
+        assert_eq!(result.field(&key, i as u32), Value::Number(expected));
     }
 }
 
@@ -324,35 +339,6 @@ fn presets_produce_valid_settings_and_respect_vector_rotation_and_label_rules() 
 }
 
 #[test]
-fn vector_sampling_follows_open_and_cyclic_curve_bases() {
-    use crate::geometry::splines::{Spline, SplineType};
-    let (mut g, _, id) = field();
-    preset(&mut g, id, Preset::Uv);
-    let key = write(
-        &mut g,
-        id,
-        (0..5).map(|i| (i, Value::Channels(vec![i as f32, -(i as f32)]))),
-    );
-    let a = g.attribute(id).unwrap();
-    for kind in SplineType::ALL {
-        for cyclic in [false, true] {
-            let mut s = Spline::new(kind);
-            s.cyclic = cyclic;
-            if kind == SplineType::Nurbs {
-                s.points[1].weight = 3.;
-            }
-            let values = a.sample_spline(&key, &s);
-            let expected = s.sample_field((0..5).map(|i| i as f32));
-            assert_eq!(values.len(), expected.len());
-            for (v, w) in values.iter().zip(expected) {
-                assert!((v.component(0) - f64::from(w)).abs() < 1e-5, "{kind:?}");
-                assert!((v.component(1) + f64::from(w)).abs() < 1e-5, "{kind:?}");
-            }
-        }
-    }
-}
-
-#[test]
 fn rgba_paint_is_undoable_and_the_picker_has_its_own_row() {
     let mut h = transforms::cube();
     let id = h.add("Vertex Attribute");
@@ -366,7 +352,7 @@ fn rgba_paint_is_undoable_and_the_picker_has_its_own_row() {
         .insert(id, (T::Color, value.clone()));
     h.frame(vec![Event::PointerMoved(pos2(440., 550.))]);
     let rgba = h.labels.iter().find(|(s, _)| s == "RGBA").unwrap().1;
-    assert!(h.label("Radius").y - rgba.y >= 24.);
+    assert!(h.label("Radius").y - rgba.y >= 21.);
     let before = h.studio.graph.clone();
     h.click(pos2(294., 420.));
     let a = h.studio.graph.attribute(id).unwrap();

@@ -131,6 +131,136 @@ fn pairing_panel_and_both_group_sockets_work_in_the_editor() {
 }
 
 #[test]
+fn weight_buttons_and_undo_work_on_paired_bones_at_both_panel_widths() {
+    let mut h = transforms::cube();
+    let mesh = h.studio.selected[0];
+    let g = &mut h.studio.graph;
+    let rest = points(&g.evaluate_node(mesh));
+    let a = bone(g, "Bend", [4., 0., 0.]);
+    let b = bone(g, "Lift", [0., 2., 0.]);
+    let x = weights(g, mesh, "Bend", &[(0, 0.25), (1, 0.25)]);
+    let y = weights(g, mesh, "Lift", &[(0, 0.75)]);
+    let skin = g.add_from_selection(modifier(), &[mesh, a, b, x, y]);
+    h.studio.selected = vec![skin];
+    h.frame(vec![]);
+    h.frame(vec![]);
+    h.click(h.label("Pair by Name"));
+    h.label("2 / 2 paired");
+    let row = |name| h.labels.iter().find(|(t, _)| t == name).unwrap().1;
+    let mute = row("Mute");
+    let solo = row("Solo");
+    let at = pos2(h.label("Weight").x, mute.y);
+    h.frame(vec![Event::PointerMoved(at), Event::Paste("1/2".into())]);
+    let result = |h: &Harness| points(&h.studio.graph.evaluate_node(skin));
+    close(result(&h)[0], rest[0] + Vec3::new(0.5, 1.5, 0.));
+    close(result(&h)[1], rest[1] + 2. * Vec3::X);
+    h.click(mute);
+    close(result(&h)[0], rest[0] + 1.5 * Vec3::Y);
+    close(result(&h)[1], rest[1]);
+    h.click(solo);
+    close(result(&h)[0], rest[0] + 0.5 * Vec3::X);
+    close(result(&h)[1], rest[1] + 2. * Vec3::X);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bone-mix.uv");
+    h.studio.save_project(&path).unwrap();
+    let mut restored = Studio::default();
+    restored.load_project(&path).unwrap();
+    assert_eq!(h.studio.graph, restored.graph);
+    assert_eq!(points(&restored.graph.evaluate_node(skin)), result(&h));
+    h.click(h.label("Solo"));
+    assert_eq!(bindings(&h.studio.graph, skin).mix.solo, Some(b));
+    close(result(&h)[0], rest[0] + 1.5 * Vec3::Y);
+    h.key(Key::Z, Modifiers::COMMAND);
+    assert_eq!(bindings(&h.studio.graph, skin).mix.solo, Some(a));
+    h.key(Key::Y, Modifiers::COMMAND);
+    h.click(h.label("Solo"));
+    assert_eq!(bindings(&h.studio.graph, skin).mix.solo, None);
+    close(result(&h)[1], rest[1]);
+    h.click(mute);
+    h.frame(vec![Event::PointerMoved(at)]);
+    h.key(Key::Backspace, Modifiers::NONE);
+    close(result(&h)[1], rest[1] + 4. * Vec3::X);
+    assert!(bindings(&h.studio.graph, skin).mix.weights.is_empty());
+    h.studio.sidebar_width = Some(310.);
+    h.frame(vec![]);
+    h.frame(vec![]);
+    h.click(h.label("M"));
+    close(result(&h)[0], rest[0] + Vec3::X);
+    h.click(h.label("S"));
+    close(result(&h)[0], rest[0] + 1.5 * Vec3::Y);
+    assert_eq!(bindings(&h.studio.graph, skin).pairs[&b].wire, y);
+}
+
+#[test]
+fn bone_mix_survives_copy_and_rename_and_prunes_disconnected_bones() {
+    let mut g = Graph::empty();
+    let mesh = g.add(Kind::Source(Primitive::CUBE), None);
+    let a = bone(&mut g, "A", [2., 0., 0.]);
+    let b = bone(&mut g, "B", [0., 4., 0.]);
+    let group = g.add_from_selection(Kind::AutomaticWeights, &[mesh, a, b]);
+    let id = g.add(modifier(), Some(group));
+    g.pair_by_name(id);
+    let mix = g.get_mut(id).unwrap().kind.target_mix_mut().unwrap();
+    mix.weights.insert(a, 0.25);
+    mix.muted.insert(b);
+    mix.solo = Some(a);
+    g.rename(a, "Root");
+    let [copy, ca, cb, _]: [NodeId; 4] = g.duplicate(&[id, a, b, group]).try_into().unwrap();
+    let copied = &bindings(&g, copy).mix;
+    assert_eq!(copied.weights[&ca], 0.25);
+    assert_eq!(copied.solo, Some(ca));
+    assert_eq!(copied.muted, [cb].into());
+    assert_eq!(points(&g.evaluate_node(id)), points(&g.evaluate_node(copy)));
+    g.disconnect(id, 1);
+    assert_eq!(points(&g.evaluate_node(id)), points(&g.evaluate_node(mesh)));
+    let mix = &bindings(&g, id).mix;
+    assert!(mix.solo.is_none() && mix.weights.is_empty());
+    assert!(mix.muted.contains(&b));
+    g.remove(&[b]);
+    assert!(bindings(&g, id).mix.muted.is_empty());
+    g.validate().unwrap();
+    g.get_mut(copy)
+        .unwrap()
+        .kind
+        .target_mix_mut()
+        .unwrap()
+        .weights
+        .insert(ca, 1.1);
+    assert!(g.validate().is_err());
+}
+
+#[test]
+fn fractional_rotation_with_preserve_volume_blends_against_rest() {
+    let mut g = Graph::empty();
+    let mesh = g.add(Kind::Source(Primitive::CUBE), None);
+    let rest = points(&g.evaluate_node(mesh));
+    let a = bone(&mut g, "Bend", [0.; 3]);
+    let Kind::Bone(t) = &mut g.get_mut(a).unwrap().kind else {
+        unreachable!()
+    };
+    t.rotation[2] = 90.;
+    let mask = weights(&mut g, mesh, "Bend", &[(0, 0.3)]);
+    let id = g.add_from_selection(modifier(), &[mesh, a, mask]);
+    g.pair_by_name(id);
+    let Kind::BoneDeform(s) = &mut g.get_mut(id).unwrap().kind else {
+        unreachable!()
+    };
+    s.preserve_volume = true;
+    s.mix.weights.insert(a, 0.5);
+    let result = points(&g.evaluate_node(id));
+    close(
+        result[0],
+        glam::Quat::from_rotation_z(std::f32::consts::FRAC_PI_4) * rest[0],
+    );
+    assert_eq!(result[1..], rest[1..]);
+    let Kind::BoneDeform(s) = &mut g.get_mut(id).unwrap().kind else {
+        unreachable!()
+    };
+    s.mix.weights.insert(a, 0.);
+    assert_eq!(points(&g.evaluate_node(id)), rest);
+}
+
+#[test]
 fn shared_vertices_use_normalized_weights_from_one_input_pose() {
     let mut g = Graph::empty();
     let cube = g.add(Kind::Source(Primitive::CUBE), None);
@@ -223,6 +353,23 @@ fn pivot_and_unpaired_parent_are_evaluated_in_rest_pose_and_modal_preview() {
     assert_eq!(p[1..], base[1..]);
     g.get_mut(root).unwrap().kind = Kind::Bone(moved);
     close(points(&g.evaluate_node(id))[0], p[0] + Vec3::Z * 2.);
+    // Muting a parent's own binding doesn't break its child's pose chain.
+    g.rename(root, "Root");
+    let other = weights(&mut g, mesh, "Root", &[(1, 1.)]);
+    assert!(g.connect(root, id, 1) && g.connect(other, id, 2));
+    g.pair_by_name(id);
+    assert_eq!(bindings(&g, id).pairs.len(), 2);
+    close(points(&g.evaluate_node(id))[1], base[1] + Vec3::Z * 2.);
+    g.get_mut(id)
+        .unwrap()
+        .kind
+        .target_mix_mut()
+        .unwrap()
+        .muted
+        .insert(root);
+    let muted = points(&g.evaluate_node(id));
+    close(muted[0], p[0] + Vec3::Z * 2.);
+    close(muted[1], base[1]);
 }
 
 #[test]
@@ -288,7 +435,7 @@ fn group_sockets_validate_types_and_disconnect_specific_bones_and_fields() {
 }
 
 #[test]
-fn join_and_baked_groups_supply_vertex_fields_without_losing_materials_or_other_domains() {
+fn joined_groups_supply_vertex_fields_and_exclude_other_domains() {
     let mut g = Graph::empty();
     let first = g.add(Kind::Source(Primitive::CUBE), None);
     let second = g.add(Kind::Source(Primitive::CUBE), None);
@@ -308,13 +455,7 @@ fn join_and_baked_groups_supply_vertex_fields_without_losing_materials_or_other_
     let p = points(&g.evaluate_node(id));
     close(p[0], base[0] + Vec3::X);
     close(p[11], base[11] + Vec3::X);
-    let baked = g.bake_mesh(&[id]).unwrap();
-    assert_eq!(g.attribute_members(baked).len(), 2);
-    let other = g.add_from_selection(modifier(), &[baked, b]);
-    g.pair_by_name(other);
-    let twice = points(&g.evaluate_node(other));
-    close(twice[0], base[0] + Vec3::X * 2.);
-    close(twice[11], base[11] + Vec3::X * 2.);
+    assert_eq!(g.attribute_members(join).len(), 2);
     let face_pin = g.expose(join, face).unwrap();
     assert!(!g.connect(face_pin, id, 2));
     let pin = g.expose(join, wa).unwrap();
@@ -362,7 +503,7 @@ fn transferred_weight_changes_invalidate_the_group_cache_and_bone_scale_is_live(
     // Float weights retain sub-threshold contributions after subdivision.
     let weight = weights(&mut g, input, "Stretch", &[(0, 0.75)]);
     let op = g.add(Kind::Subdivision(Default::default()), Some(input));
-    assert!(g.connect(weight, op, 1));
+    assert!(g.connect(weight, op, 3));
     let material = Material {
         color: [56, 126, 221],
         ..Default::default()

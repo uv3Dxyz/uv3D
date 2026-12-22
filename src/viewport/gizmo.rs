@@ -1,6 +1,7 @@
 use super::{
     operation::{Constraint, Frame as TransformFrame, NAMES, Operation, Tool},
     pick::View,
+    selection::ViewportTool,
 };
 use crate::{graph::Orientation, ui::*};
 use eframe::egui::*;
@@ -15,21 +16,14 @@ const COLORS: [Color32; 3] = [
 const SHADOW: Color32 = Color32::from_black_alpha(155);
 const HOT: Color32 = Color32::from_rgb(255, 224, 123);
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Default, serde::Deserialize)]
 pub struct Gizmo {
-    tool: Option<Tool>,
+    // Older projects saved the gizmo independently of the selection tool.
+    #[serde(rename = "tool")]
+    pub(super) legacy: Option<Tool>,
     // Use the handles from the last rendered frame for hit testing.
     #[serde(skip)]
     handles: Option<Handles>,
-}
-
-impl Default for Gizmo {
-    fn default() -> Self {
-        Self {
-            tool: Some(Tool::Move),
-            handles: None,
-        }
-    }
 }
 
 struct Handles {
@@ -201,7 +195,7 @@ impl Handles {
 }
 
 impl Gizmo {
-    pub fn toolbar(&mut self, ui: &Ui, start: Pos2, enabled: bool, pivot_edit: bool) -> bool {
+    pub fn toolbar(&mut self, ui: &Ui, start: Pos2, selected: &mut ViewportTool, pivot_edit: bool) {
         let height = if pivot_edit { 71. } else { 103. };
         ui.painter().rect_filled(
             Rect::from_center_size(start + vec2(0., (height - 39.) / 2.), vec2(37., height)),
@@ -219,19 +213,20 @@ impl Gizmo {
             if pivot_edit && mode == Tool::Scale {
                 continue;
             }
-            let active = enabled && self.tool == Some(mode);
+            let active = *selected == ViewportTool::Gizmo(mode);
             if tool(ui, start + vec2(0., i as f32 * 32.), icon, help, active).clicked() {
-                self.tool = (!active).then_some(mode);
+                *selected = if active {
+                    ViewportTool::Box
+                } else {
+                    ViewportTool::Gizmo(mode)
+                };
                 self.handles = None;
                 ui.ctx().request_repaint();
-                return true;
             }
         }
-        false
     }
 
-    pub fn pick(&self, pos: Pos2) -> Option<(Tool, Constraint)> {
-        let mode = self.tool?;
+    pub fn pick(&self, pos: Pos2, mode: Tool) -> Option<(Tool, Constraint)> {
         Some((mode, self.handles.as_ref()?.pick(pos, mode)?))
     }
 
@@ -241,7 +236,7 @@ impl Gizmo {
         view: &View,
         frame: Option<&TransformFrame>,
         orientation: Orientation,
-        enabled: bool,
+        active: Option<Tool>,
         op: Option<&Operation>,
     ) {
         self.handles = None;
@@ -249,6 +244,11 @@ impl Gizmo {
             let base = Vec3::from(op.transform.pivot);
             let position = base + op.basis() * Vec3::from(op.transform.translation);
             let at = view.screen(position);
+            if let Some(influence) = &op.influence {
+                influence
+                    .settings
+                    .draw(p, view, position, op.mask.is_some());
+            }
             if op.constraint != Constraint::Free {
                 for (i, &color) in COLORS.iter().enumerate() {
                     if op.constraint.allows(i) {
@@ -289,10 +289,7 @@ impl Gizmo {
             if frame.pivot_edit {
                 draw_pivot(p, view, frame.pivot, frame.local);
             }
-            let Some(tool) = self
-                .tool
-                .filter(|&t| enabled && !(frame.pivot_edit && t == Tool::Scale))
-            else {
+            let Some(tool) = active.filter(|&t| !(frame.pivot_edit && t == Tool::Scale)) else {
                 return;
             };
             let handles = Handles::new(view, frame.pivot, orientation.basis(frame.local), tool);

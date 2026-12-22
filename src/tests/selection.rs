@@ -2,6 +2,50 @@ use super::*;
 
 mod linked;
 
+#[test]
+fn hiding_vertices_keeps_edge_preview_colors_and_weights() {
+    let mut mesh = crate::geometry::Mesh::join(&[Primitive::CUBE]);
+    mesh.hidden.vertices = vec![true];
+    mesh.highlights = vec![1, 3];
+    mesh.edge_weights = vec![0.4];
+    mesh.edge_colors = vec![[12, 34, 56, 255]];
+    let visible = mesh.visible_copy();
+    assert_eq!(visible.highlights, [0, 2]);
+    assert_eq!(visible.edge_colors, mesh.edge_colors);
+    assert_eq!(visible.edge_weights, mesh.edge_weights);
+}
+
+#[test]
+fn left_toolbar_switches_between_gizmos_and_selection_tools() {
+    let mut h = transforms::cube();
+    assert!(h.studio.objects.selection.gizmo().is_some());
+    let graph = h.studio.graph.clone();
+    h.click(pos2(30., 326.)); // Box
+    assert!(h.studio.objects.selection.gizmo().is_none());
+    h.drag(PointerButton::Primary, pos2(548., 535.), pos2(605., 542.));
+    assert_eq!(h.studio.graph, graph);
+    for (y, key) in [
+        (184., Key::T),
+        (216., Key::C),
+        (248., Key::L),
+        (184., Key::B),
+    ] {
+        h.click(pos2(30., y));
+        assert!(h.studio.objects.selection.gizmo().is_some());
+        h.frame(vec![Event::PointerMoved(pos2(320., 400.))]);
+        h.key(key, Modifiers::NONE);
+        assert!(h.studio.objects.selection.gizmo().is_none());
+    }
+    h.studio.selected = vec![graph.nodes[0].id];
+    h.key(Key::Tab, Modifiers::NONE);
+    h.click(pos2(294., 420.));
+    assert_eq!(h.studio.objects.count(), 1);
+    // Dragging directly over the selected control still begins a rectangle.
+    h.drag(PointerButton::Primary, pos2(290., 416.), pos2(625., 480.));
+    assert_eq!(h.studio.graph, graph);
+    assert!(h.studio.objects.count() >= 2);
+}
+
 fn gesture(h: &mut Harness, path: &[Pos2]) {
     h.pointer_button(PointerButton::Primary, path[0], true);
     for &pos in &path[1..] {

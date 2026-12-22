@@ -1,5 +1,6 @@
 use super::{
     pick::View,
+    proportional::{Influence, Proportional},
     snap::{SnapState, Snapping},
 };
 use crate::geometry::Mesh;
@@ -60,9 +61,13 @@ pub struct Settings {
     pub orientation: Orientation,
     pub pivot: Pivot,
     pub cursor: Vec3,
+    #[serde(default)]
+    pub proportional: Proportional,
 }
 
+#[derive(Clone, Copy)]
 pub struct Target {
+    pub influence: Option<f32>,
     pub id: NodeId,
     pub origin: Vec3,
     pub rotation: Quat,
@@ -70,6 +75,7 @@ pub struct Target {
     pub node: Option<NodeTransform>,
 }
 
+#[derive(Clone, Copy)]
 pub struct NodeTransform {
     // The node being updated may be downstream of the active owner.
     pub id: NodeId,
@@ -304,11 +310,13 @@ impl Numbers {
 }
 
 pub struct Operation {
+    pub(super) bezier: Option<super::bezier::Handle>,
     pub frame: Frame,
     pub snap: SnapState,
     settings: Settings,
     orientation: Orientation,
     pub mask: Option<Attribute>,
+    pub(super) influence: Option<Box<Influence>>,
     pub transform: Transform,
     pub tool: Tool,
     start: Pos2,
@@ -331,11 +339,13 @@ impl Operation {
         drag: bool,
     ) -> Self {
         Self {
+            bezier: None,
             frame,
             snap: SnapState::new(mesh, start),
             settings,
             orientation: settings.orientation,
             mask,
+            influence: None,
             transform: Transform::default(),
             tool,
             start,
@@ -358,6 +368,11 @@ impl Operation {
 
     pub fn for_target(&self, target: &Target) -> Transform {
         let mut t = self.transform;
+        if let Some(weight) = target.influence {
+            t.translation = t.translation.map(|v| v * weight);
+            t.rotation = t.rotation.map(|v| v * weight);
+            t.scale = t.scale.map(|v| 1. + (v - 1.) * weight);
+        }
         if self.settings.pivot == Pivot::Individual && self.mask.is_none() {
             t.pivot = target.origin.into();
         }
@@ -381,12 +396,22 @@ impl Operation {
         }
     }
 
-    pub fn input(&mut self, events: &[Event], starting: bool) {
+    pub fn input(&mut self, events: &[Event], starting: bool, options: &mut Proportional) {
         // Native input sends both a physical keystroke and text. Keep the
         // opening transform shortcut and axis keys out of the expression.
         let mut opening = starting && !self.drag;
         let text_input = events.iter().any(|e| matches!(e, Event::Text(_)));
         for event in events {
+            // Let O complete function names such as cos, round and floor.
+            let in_function = self.numbers.fields[self.numbers.index]
+                .ends_with(|c: char| c.is_ascii_alphabetic());
+            if !starting
+                && !in_function
+                && matches!(event, Event::Key { key: Key::O, .. })
+                && self.supports_proportional()
+            {
+                options.shortcut(event, self.mask.is_some());
+            }
             match event {
                 Event::Text(text) => {
                     let is_tool = opening
@@ -397,7 +422,10 @@ impl Operation {
                                 | (Tool::Scale, "s" | "S")
                         );
                     opening = false;
-                    if !is_tool && !matches!(text.as_str(), "x" | "X" | "y" | "Y" | "z" | "Z") {
+                    if !is_tool
+                        && !matches!(text.as_str(), "x" | "X" | "y" | "Y" | "z" | "Z")
+                        && (in_function || !text.eq_ignore_ascii_case("o"))
+                    {
                         self.numbers.push(text);
                     }
                 }
@@ -574,6 +602,11 @@ impl Operation {
             }
         }
         self.transform = t;
+        if let Some(handle) = &self.bezier {
+            handle.preview(scene, t, basis);
+            Scene::resolve_branches(&mut scene.parts);
+            return;
+        }
         // Override only the affected nodes. Applying a second layer here
         // would double-weight masks and skip downstream consumers.
         let preview: Vec<_> = self
@@ -599,6 +632,7 @@ impl Operation {
                 part.transform(t, self.mask.as_ref(), 0);
             }
         }
+        Scene::resolve_branches(&mut scene.parts);
     }
 
     pub fn readout(&self) -> String {
@@ -667,6 +701,9 @@ impl Operation {
                 self.tool.limit(),
                 self.tool.limit()
             );
+        }
+        if self.influence.is_some() {
+            return "Wheel  Radius   •   Shift+O  Falloff   •   O  Disable   •   X Y Z  Lock   •   Ctrl  Invert snapping   •   Esc  Cancel".to_owned();
         }
         if self.drag {
             return "Release to confirm     •     Ctrl  Invert snapping     •     Esc  Cancel"

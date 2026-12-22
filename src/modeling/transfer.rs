@@ -38,6 +38,7 @@ pub(super) struct Transfer {
     faces: Vec<(u32, u32)>,
     pub(super) extra_faces: Vec<(u32, u32)>,
     pub(super) levels: Vec<Arc<ObjMesh>>,
+    pub(super) creases: Vec<subdivision::Creases>,
 }
 
 impl OutputMesh {
@@ -176,8 +177,15 @@ impl Generated {
         mut input: Vec<T>,
     ) -> Vec<T> {
         if let Kind::Subdivision(settings) = kind {
-            for step in self.transfer.levels.iter().chain([&self.mesh]) {
-                input = subdivision::interpolate(&mesh, step, settings.method, domain, &input);
+            for (level, step) in self.transfer.levels.iter().chain([&self.mesh]).enumerate() {
+                input = subdivision::interpolate(
+                    &mesh,
+                    step,
+                    settings.method,
+                    domain,
+                    &input,
+                    self.transfer.creases.get(level),
+                );
                 if !Arc::ptr_eq(step, &self.mesh) {
                     mesh = Arc::new(Mesh::join(&[Primitive::Obj(Some(step.clone()))]));
                 }

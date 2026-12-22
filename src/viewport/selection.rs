@@ -1,6 +1,7 @@
 //! Selection gestures keep the original projection and selection until release.
 use super::{
     elements::{Edit, Selection},
+    operation::Tool,
     paint::over_canvas,
     pick::Picker,
     topology::Step,
@@ -56,26 +57,32 @@ impl Step {
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
-pub enum SelectTool {
+#[derive(Clone, Copy, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+pub enum ViewportTool {
+    Gizmo(Tool),
+    Expose,
     Tweak,
-    #[default]
     Box,
     Circle,
     Lasso,
 }
 
-const TOOLS: [(SelectTool, Icon, Key, &str); 4] = [
-    (SelectTool::Tweak, Icon::Tweak, Key::T, "Tweak  (T)"),
-    (SelectTool::Box, Icon::SelectBox, Key::B, "Select Box  (B)"),
+const TOOLS: [(ViewportTool, Icon, Key, &str); 4] = [
+    (ViewportTool::Tweak, Icon::Tweak, Key::T, "Tweak  (T)"),
     (
-        SelectTool::Circle,
+        ViewportTool::Box,
+        Icon::SelectBox,
+        Key::B,
+        "Select Box  (B)",
+    ),
+    (
+        ViewportTool::Circle,
         Icon::SelectCircle,
         Key::C,
         "Select Circle  (C)",
     ),
     (
-        SelectTool::Lasso,
+        ViewportTool::Lasso,
         Icon::SelectLasso,
         Key::L,
         "Select Lasso  (L)",
@@ -84,7 +91,7 @@ const TOOLS: [(SelectTool, Icon, Key, &str); 4] = [
 
 #[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SelectionTools {
-    pub active: SelectTool,
+    pub active: ViewportTool,
     pub radius: f32,
     #[serde(default)]
     pub xray: bool,
@@ -93,7 +100,7 @@ pub struct SelectionTools {
 impl Default for SelectionTools {
     fn default() -> Self {
         Self {
-            active: SelectTool::Box,
+            active: ViewportTool::Gizmo(Tool::Move),
             radius: 32.,
             xray: false,
         }
@@ -103,26 +110,32 @@ impl Default for SelectionTools {
 impl SelectionTools {
     pub fn hint(self) -> Option<&'static str> {
         match self.active {
-            SelectTool::Circle => Some(
+            ViewportTool::Circle => Some(
                 "Select Circle    •    Drag  Select    •    [  ]  Radius    •    Shift + Drag  Add    •    Ctrl + Drag  Subtract    •    B  Box",
             ),
-            SelectTool::Lasso => Some(
+            ViewportTool::Lasso => Some(
                 "Select Lasso    •    Drag  Trace outline    •    Shift + Drag  Add    •    Ctrl + Drag  Subtract    •    B  Box",
             ),
-            SelectTool::Tweak => Some(
+            ViewportTool::Tweak => Some(
                 "Tweak    •    Click  Select    •    Shift + Click  Toggle    •    Drag  Move    •    B  Box",
             ),
-            SelectTool::Box => None,
+            ViewportTool::Expose => Some(
+                "Expose Knots    •    Click anywhere on the curve to create a movable corner    •    Esc  Cancel",
+            ),
+            ViewportTool::Box | ViewportTool::Gizmo(_) => None,
         }
     }
 
-    pub fn uses_gizmo(self) -> bool {
-        matches!(self.active, SelectTool::Box | SelectTool::Tweak)
+    pub fn gizmo(self) -> Option<Tool> {
+        match self.active {
+            ViewportTool::Gizmo(tool) => Some(tool),
+            _ => None,
+        }
     }
 
     pub fn shortcuts(&mut self, ctx: &Context, editing: bool) {
         for (tool, _, key, _) in TOOLS {
-            if editing && tool == SelectTool::Lasso {
+            if editing && tool == ViewportTool::Lasso {
                 continue;
             }
             if ctx.input(|i| ui::pressed_once(i, key, Modifiers::NONE)) {
@@ -130,7 +143,7 @@ impl SelectionTools {
                 ctx.request_repaint();
             }
         }
-        if self.active == SelectTool::Circle {
+        if self.active == ViewportTool::Circle {
             let steps = ctx.input(|i| {
                 i.num_presses(Key::CloseBracket) as f32 - i.num_presses(Key::OpenBracket) as f32
             });
@@ -146,7 +159,7 @@ impl SelectionTools {
             BAR,
         );
         for (i, (tool, icon, _, name)) in TOOLS.into_iter().enumerate() {
-            let name = if editing && tool == SelectTool::Lasso {
+            let name = if editing && tool == ViewportTool::Lasso {
                 "Select Lasso  (Shift+L)"
             } else {
                 name
@@ -156,7 +169,7 @@ impl SelectionTools {
                 self.active = tool;
                 ui.ctx().request_repaint();
             }
-            if self.active == SelectTool::Circle && tool == self.active {
+            if self.active == ViewportTool::Circle && tool == self.active {
                 let area = Rect::from_center_size(at + vec2(58., 0.), vec2(68., 26.));
                 ui::numeric_shortcuts(
                     ui,
@@ -180,7 +193,7 @@ impl SelectionTools {
     }
 
     pub fn cursor(&self, p: &Painter, response: &Response, dragging: bool) {
-        if self.active != SelectTool::Circle || !(dragging || over_canvas(response)) {
+        if self.active != ViewportTool::Circle || !(dragging || over_canvas(response)) {
             return;
         }
         if let Some(pos) = response.ctx.pointer_interact_pos() {
@@ -300,17 +313,19 @@ impl Gesture {
         edit: Option<(NodeId, &Edit)>,
     ) -> Self {
         let region = match tools.active {
-            SelectTool::Box => Region::Box(Rect::from_two_pos(origin, origin)),
-            SelectTool::Circle => Region::Circle {
+            ViewportTool::Box => Region::Box(Rect::from_two_pos(origin, origin)),
+            ViewportTool::Circle => Region::Circle {
                 start: origin,
                 end: origin,
                 radius: tools.radius,
             },
-            SelectTool::Lasso => Region::Lasso {
+            ViewportTool::Lasso => Region::Lasso {
                 points: vec![origin],
                 bounds: Rect::from_two_pos(origin, origin),
             },
-            SelectTool::Tweak => unreachable!("Tweak has no region"),
+            ViewportTool::Tweak | ViewportTool::Expose | ViewportTool::Gizmo(_) => {
+                unreachable!("This tool has no region")
+            }
         };
         let before = match edit {
             Some((id, state)) => Before::Elements(id, state.selected.clone()),

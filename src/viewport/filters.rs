@@ -175,25 +175,37 @@ impl Attribute {
                     }
                     Kind::RemapAttribute(ref curve) => {
                         let mut values = take(node.inputs[0].unwrap());
-                        for value in &mut values {
-                            *value = curve.apply(*value);
-                        }
+                        curve.apply_slice(&mut values);
                         values
                     }
                     Kind::AttributeMath(s) => {
-                        let mut operand = |index: usize| match node.inputs[index] {
-                            Some(id) if !constants.contains_key(&id) => take(id),
-                            wire => vec![
-                                wire.map_or(s.values[index], |id| constants[&id]);
-                                part.len(domain)
-                            ],
+                        // Only allocate buffers for mesh-backed operands. A
+                        // constant can be applied directly on either side.
+                        let number = |i: usize| match node.inputs[i] {
+                            Some(id) => constants.get(&id).copied(),
+                            None => Some(s.values[i]),
                         };
-                        let mut a = operand(0);
-                        let b = operand(1);
-                        for (left, right) in a.iter_mut().zip(b) {
-                            *left = s.operation.apply(*left, right);
+                        if let Some(left) = number(0) {
+                            let mut values = take(node.inputs[1].unwrap());
+                            for v in &mut values {
+                                *v = s.operation.apply(left, *v);
+                            }
+                            values
+                        } else {
+                            let mut values = take(node.inputs[0].unwrap());
+                            if let Some(right) = number(1) {
+                                for v in &mut values {
+                                    *v = s.operation.apply(*v, right);
+                                }
+                            } else {
+                                for (left, right) in
+                                    values.iter_mut().zip(take(node.inputs[1].unwrap()))
+                                {
+                                    *left = s.operation.apply(*left, right);
+                                }
+                            }
+                            values
                         }
-                        a
                     }
                     _ => {
                         let mut data = vec![0.; part.len(domain)];

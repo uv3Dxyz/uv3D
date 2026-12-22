@@ -1,3 +1,4 @@
+mod bezier;
 mod controls;
 mod cut;
 mod edit_menu;
@@ -6,12 +7,16 @@ pub(crate) use elements::{FieldChanges, MeshCache, ranges};
 mod field_display;
 mod filters;
 mod gizmo;
+mod knots;
+#[cfg(all(test, windows))]
+mod live;
 mod mode_pie;
 mod model_tool;
 mod objects;
 mod operation;
 mod paint;
 mod pick;
+pub(crate) mod proportional;
 mod selection;
 mod smooth;
 mod snap;
@@ -97,18 +102,25 @@ impl Viewport {
     fn view(&self, body: Rect) -> View {
         let aspect = body.aspect_ratio();
         let (right, up, back) = self.axes();
-        let eye = self.target + back * self.distance;
-        let view = Mat4::look_at_rh(eye, self.target, up);
-        let near = (self.distance * 0.001)
-            .min(0.01)
-            .max(self.distance * 0.00005);
         let far = (self.distance * 4.).max(500.);
-        let proj = if self.ortho {
+        let (proj, origin) = if self.ortho {
+            // Orthographic zoom changes the field width. Center the depth
+            // range on the target so zooming in cannot slice through the front.
             let h = self.distance * (Self::FOV * 0.5).tan();
-            Mat4::orthographic_rh(-h * aspect, h * aspect, -h, h, near, far)
+            (
+                Mat4::orthographic_rh(-h * aspect, h * aspect, -h, h, -far, far),
+                self.target,
+            )
         } else {
-            Mat4::perspective_rh(Self::FOV, aspect, near, far)
+            let near = (self.distance * 0.001)
+                .min(0.01)
+                .max(self.distance * 0.00005);
+            (
+                Mat4::perspective_rh(Self::FOV, aspect, near, far),
+                self.target + back * self.distance,
+            )
         };
+        let view = Mat4::look_to_rh(origin, -back, up);
         View {
             rect: body,
             vp: proj * view,
@@ -210,11 +222,11 @@ impl Viewport {
         }
         let p = ui.painter();
         let y = head.center().y;
-        let start = if compact { 42. } else { 151. };
+        let start = if compact { 42. } else { 133. };
         divider(p, head.left() + start, y);
         let projection = hit(
             ui,
-            Rect::from_center_size(head.left_center() + vec2(start + 67., 0.), vec2(118., 28.)),
+            Rect::from_center_size(head.left_center() + vec2(start + 62., 0.), vec2(112., 28.)),
             "projection",
         );
         let color = highlight(p, &projection, false);
@@ -262,7 +274,7 @@ impl Viewport {
         let editing = mode != Mode::Object;
         let mut next = mode;
         let mode_rect =
-            Rect::from_center_size(head.left_center() + vec2(start + 197., 0.), vec2(122., 28.));
+            Rect::from_center_size(head.left_center() + vec2(start + 185., 0.), vec2(122., 28.));
         if filter_id.is_some() {
             label(
                 p,
@@ -347,6 +359,22 @@ impl Viewport {
             )
         });
         let bone_edit = edit.is_some_and(|id| graph.get(id).unwrap().bone());
+        let proportional = filter_id.is_none()
+            && attribute.is_none()
+            && !pivot_edit
+            && !selected
+                .iter()
+                .any(|&id| graph.get(id).is_some_and(|n| n.bone()));
+        if proportional && shortcuts && !objects.busy() {
+            ui.input(|i| {
+                for event in &i.events {
+                    objects
+                        .settings
+                        .proportional
+                        .shortcut(event, edit.is_some());
+                }
+            });
+        }
         let loop_cut = active.is_some_and(|id| {
             let node = graph.get(id).unwrap();
             (node.visible || edit == Some(id)) && matches!(node.kind, Kind::LoopCut(_))
@@ -356,6 +384,23 @@ impl Viewport {
         } else {
             graph.interaction_scene(edit.or(filter_id), selected.iter().copied(), &[])
         };
+        let expose = !pivot_edit
+            && attribute.is_none()
+            && edit.is_some_and(|id| knots::available(&scene, id));
+        if (objects.selection.active == selection::ViewportTool::Expose && !expose)
+            || (attribute.is_some() && objects.selection.gizmo().is_some())
+            || (pivot_edit && objects.selection.gizmo() == Some(operation::Tool::Scale))
+        {
+            objects.selection.active = selection::ViewportTool::Box;
+        }
+        if expose
+            && shortcuts
+            && !objects.busy()
+            && ui.rect_contains_pointer(body)
+            && ui.input(|i| !i.pointer.any_down() && pressed_once(i, Key::K, Modifiers::NONE))
+        {
+            objects.toggle_expose();
+        }
         let pos = |dx| head.right_center() - vec2(dx, 0.);
         if tool(
             ui,
@@ -402,7 +447,12 @@ impl Viewport {
             .data_mut(|d| d.remove_temp::<bool>(Id::unique("frame imported mesh")))
             .unwrap_or(false)
             || fit.clicked()
-            || (edit.is_none() && objects.selection.uses_gizmo() && response.double_clicked())
+            || (edit.is_none()
+                && !matches!(
+                    objects.selection.active,
+                    selection::ViewportTool::Circle | selection::ViewportTool::Lasso
+                )
+                && response.double_clicked())
         {
             self.frame(&scene, aspect);
         }
@@ -441,7 +491,13 @@ impl Viewport {
         }
 
         let p = p.with_clip_rect(body);
-        let eye = self.target + self.axes().2 * if self.ortho { 10000. } else { self.distance };
+        let view = self.view(body);
+        let back = self.axes().2;
+        let eye = if self.ortho {
+            back
+        } else {
+            self.target + back * self.distance
+        };
         let overlays = objects.overlays.enabled;
         // Sparse meshes need visible vertex targets even in Paint Mode.
         let show_points = painting
@@ -464,7 +520,7 @@ impl Viewport {
             &scene,
             mesh,
             renderer::Display {
-                view_proj: self.view(body).vp,
+                view_proj: view.vp,
                 eye,
                 grid: overlays && self.grid,
                 xray,
@@ -486,7 +542,6 @@ impl Viewport {
                 }),
             },
         );
-        let view = self.view(body);
         if filter_id.is_none() {
             objects.overlay(&p, &view, &scene, selected, graph);
         }
@@ -496,7 +551,7 @@ impl Viewport {
         } else {
             let at = body.left_top() + vec2(12., 52.);
             p.rect_filled(
-                Rect::from_min_size(at - vec2(4., 18.), vec2(360., 36.)),
+                Rect::from_min_size(at - vec2(4., 18.), vec2(397., 36.)),
                 7,
                 BAR,
             );
@@ -552,21 +607,34 @@ impl Viewport {
                 MUTED,
             );
         } else {
-            objects.settings.menus(ui, menus);
+            let left = if menus_in_header {
+                menus - vec2(29., 0.)
+            } else {
+                menus
+            };
+            objects.settings.menus(ui, left);
+            if proportional {
+                objects
+                    .settings
+                    .proportional
+                    .menu(ui, left + vec2(235., 0.), edit.is_some());
+            }
             objects
                 .snapping
-                .menu(ui, menus + vec2(261., 0.), objects.busy());
+                .menu(ui, left + vec2(290., 0.), objects.busy());
         }
-        objects.overlays.menu(ui, menus + vec2(316., 0.));
+        let overlay_x = if !menus_in_header && attribute.is_none() && filter_id.is_none() {
+            345.
+        } else {
+            316.
+        };
+        objects.overlays.menu(ui, menus + vec2(overlay_x, 0.));
         let extra_row = !menus_in_header && edit.is_some();
         let tools = body.left_top() + vec2(30., if extra_row { 128. } else { 94. });
-        if filter_id.is_none()
-            && attribute.is_none()
-            && objects
+        if filter_id.is_none() && attribute.is_none() {
+            objects
                 .gizmo
-                .toolbar(ui, tools, objects.selection.uses_gizmo(), pivot_edit)
-        {
-            objects.selection.active = selection::SelectTool::Box;
+                .toolbar(ui, tools, &mut objects.selection.active, pivot_edit);
         }
         if !painting && filter_id.is_none() {
             let offset = if attribute.is_some() {
@@ -579,6 +647,22 @@ impl Viewport {
             objects
                 .selection
                 .toolbar(ui, tools + vec2(0., offset), edit.is_some());
+            if expose {
+                let at = tools + vec2(0., offset + 142.);
+                p.rect_filled(Rect::from_center_size(at, vec2(37., 39.)), 7, BAR);
+                if tool(
+                    ui,
+                    at,
+                    Icon::ExposeKnots,
+                    "Expose NURBS knots  (K)",
+                    objects.selection.active == selection::ViewportTool::Expose,
+                )
+                .clicked()
+                {
+                    objects.toggle_expose();
+                    ui.ctx().request_repaint();
+                }
+            }
             if !objects.busy() || objects.selecting() {
                 objects.selection.cursor(&p, &response, objects.selecting());
             }
@@ -776,7 +860,7 @@ impl Viewport {
                     .and_then(|&id| graph.get(id))
                     .is_some_and(|n| n.empty_curve())
                 {
-                    "Add a spline in Node Properties or bake curves into this node"
+                    "Add a spline in Node Properties"
                 } else if selected.last().is_some_and(|&id| graph.is_curve(id)) {
                     "No visible curve"
                 } else {
@@ -861,5 +945,36 @@ impl Viewport {
                 self.pitch = pitch;
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn orthographic_zoom_keeps_front_geometry_visible_and_pickable() {
+    use crate::{
+        geometry::{Mesh, Primitive},
+        graph::Part,
+    };
+    use std::sync::Arc;
+    let mut scene = Scene::default();
+    for (id, y) in [(1, 0.), (2, -3.)] {
+        let mut part = Part::new(id, id, vec![], Primitive::CUBE, Default::default());
+        part.model = Mat4::from_translation(Vec3::Y * y);
+        scene.parts.push(part);
+    }
+    let mesh = Arc::new(Mesh::join(&[Primitive::CUBE, Primitive::CUBE]));
+    let rect = Rect::from_min_size(Pos2::ZERO, vec2(900., 700.));
+    for distance in [10., 0.25, 0.001] {
+        let camera = Viewport {
+            target: Vec3::ZERO,
+            yaw: 0.,
+            pitch: 0.,
+            ortho: true,
+            distance,
+            ..Default::default()
+        };
+        let view = camera.view(rect);
+        let picker = pick::Picker::new(&view, &scene, mesh.clone());
+        assert_eq!(picker.object(rect.center()), Some(2));
     }
 }

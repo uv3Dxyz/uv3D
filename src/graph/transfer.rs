@@ -17,7 +17,9 @@ impl Node {
     }
 
     pub fn input_label(&self, link: Connection) -> &'static str {
-        if self.bone_group() {
+        if matches!(self.kind, Kind::BlendShape(_)) {
+            ["Deform", "Blend Shapes", "Vertex Attributes"][self.link_socket(link)]
+        } else if self.bone_group() {
             ["Mesh", "Bones", "Vertex Attributes"][self.link_socket(link)]
         } else if link.group || matches!(self.kind, Kind::GetAttribute(_)) {
             "Attributes"
@@ -27,6 +29,8 @@ impl Node {
             ["Curve", "Profile Curve"][link.index]
         } else if matches!(self.kind, Kind::MeshToCurve) {
             ["Mesh", "Selection"][link.index]
+        } else if matches!(self.kind, Kind::Subdivision(_)) {
+            ["Mesh", "Vertex Crease", "Edge Crease"][link.index]
         } else if self.kind.smoothing() {
             ["Mesh", "Influence"][link.index]
         } else if matches!(self.kind, Kind::Shrinkwrap(_)) {
@@ -43,7 +47,7 @@ impl Node {
             "Attribute"
         } else if matches!(
             self.kind,
-            Kind::Curve(_) | Kind::JoinCurve | Kind::CurveAttribute(..)
+            Kind::Curve(_) | Kind::JoinCurve | Kind::CurveAttribute(..) | Kind::ExtrudeCurve { .. }
         ) {
             "Curve"
         } else if self.attribute() || self.group_input() {
@@ -89,10 +93,10 @@ impl Graph {
         }
     }
 
-    pub(super) fn baked_field(&self, id: NodeId) -> Option<(&Node, &BakedAttribute)> {
+    pub(super) fn embedded_field(&self, id: NodeId) -> Option<(&Node, &EmbeddedAttribute)> {
         self.nodes
             .iter()
-            .find_map(|n| n.baked.iter().find(|f| f.id == id).map(|f| (n, f)))
+            .find_map(|n| n.embedded.iter().find(|f| f.id == id).map(|f| (n, f)))
     }
 
     pub fn curve_field_domain(&self, id: NodeId) -> Option<CurveDomain> {
@@ -102,13 +106,13 @@ impl Graph {
         if let Some((_, pin)) = self.output(id) {
             return pin.curve_domain;
         }
-        self.baked_field(id).and_then(|(_, f)| f.curve_domain)
+        self.embedded_field(id).and_then(|(_, f)| f.curve_domain)
     }
 
     pub fn field_name(&self, id: NodeId) -> &str {
         if let Some(node) = self.get(id) {
             node.field_name()
-        } else if let Some((_, f)) = self.baked_field(id) {
+        } else if let Some((_, f)) = self.embedded_field(id) {
             &f.name
         } else {
             self.output(id).map_or("Missing", |(_, p)| p.name.as_str())
@@ -233,10 +237,7 @@ impl Graph {
         {
             return;
         }
-        let domain = match &target.kind {
-            Kind::SaveAttribute(save) => save.domain,
-            _ => target.kind.mask_domain(),
-        };
+        let domain = target.input_domain(socket);
         let member = self.attribute_members(from).into_iter().find(|&id| {
             self.attribute_domain(id).is_some_and(|d| {
                 domain.is_none_or(|expected| expected == d)
@@ -269,10 +270,10 @@ impl Graph {
                 );
                 continue;
             }
-            if let Some(node) = self.get(id).filter(|n| !n.baked.is_empty()) {
+            if let Some(node) = self.get(id).filter(|n| !n.embedded.is_empty()) {
                 routes.insert(
                     id,
-                    node.baked
+                    node.embedded
                         .iter()
                         .map(|field| Route {
                             member: field.id,
@@ -410,7 +411,7 @@ impl Graph {
                 }
                 if let Some(field) = self
                     .get(id)
-                    .and_then(|n| n.baked.iter().find(|f| f.id == source))
+                    .and_then(|n| n.embedded.iter().find(|f| f.id == source))
                 {
                     values.insert(key, (id, field.data.clone()));
                     continue;
@@ -525,6 +526,7 @@ impl Graph {
                         node.kind,
                         Kind::Transform(_)
                             | Kind::BoneDeform(_)
+                            | Kind::BlendShape(_)
                             | Kind::Material(_)
                             | Kind::ApplySubset(_)
                             | Kind::SurfaceDeform(_)

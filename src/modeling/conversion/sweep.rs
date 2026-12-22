@@ -8,16 +8,9 @@ struct Path {
 impl Path {
     fn sample(part: &Part) -> ResultOf<Self> {
         let s = part.spline.as_ref().ok_or("Both inputs require curves.")?;
-        let mut controls = s.points.iter().map(|p| p.position).collect::<Vec<_>>();
-        for d in &part.deformations {
-            d.apply(&mut controls, |v| v);
-        }
-        let mut points = s.sample(&controls.into_iter().map(Vec3::from).collect::<Vec<_>>());
+        let mut points = part.spline_path().unwrap();
         if s.cyclic {
             points.pop();
-        }
-        for p in &mut points {
-            *p = part.model.transform_point3(*p);
         }
         if points.len() < 2 {
             return Err("A path needs at least two samples.");
@@ -161,12 +154,208 @@ fn transport(x: Vec3, from: Vec3, to: Vec3) -> Vec3 {
         .unwrap_or_else(|| to.any_orthonormal_vector())
 }
 
+pub(super) fn extrude(
+    id: NodeId,
+    paths: &[Part],
+    distance: f32,
+    direction: Direction,
+    fill: bool,
+) -> ResultOf<Vec<Part>> {
+    if paths.is_empty() {
+        return Err("Connect a curve to extrude.");
+    }
+    if distance == 0. {
+        return build(id, paths, None, false);
+    }
+    let limit =
+        wgpu::Limits::default().max_buffer_size as usize / size_of::<crate::geometry::Vertex>();
+    let mut count = 0usize;
+    for path in paths {
+        let s = path
+            .spline
+            .as_ref()
+            .ok_or("Extrude Curve requires a curve.")?;
+        count = count.saturating_add(s.mesh_vertex_count());
+        if count > limit / 6 {
+            return Err(
+                "The extrusion exceeds the viewport buffer limit. Reduce curve resolution.",
+            );
+        }
+    }
+    let children = Scene::branch_children(paths);
+    (0..paths.len())
+        .filter(|&i| paths[i].branch.is_none())
+        .map(|i| tree_mesh(id, paths, &children, i, Some((direction, distance, fill))))
+        .collect()
+}
+
+// Use one offset for the entire tree so walls meet at every branch.
+fn walls(
+    positions: Vec<[f32; 3]>,
+    edges: &[[u32; 2]],
+    root_edges: usize,
+    direction: Direction,
+    distance: f32,
+    caps: bool,
+) -> ResultOf<ObjMesh> {
+    let base = &edges[..root_edges];
+    let origin = Vec3::from(positions[0]);
+    let at = |i: u32| Vec3::from(positions[i as usize]) - origin;
+    let mut area = Vec3::ZERO;
+    let mut bend = Vec3::ZERO;
+    let mut longest = Vec3::ZERO;
+    for &[a, b] in base {
+        let cross = at(a).cross(at(b));
+        area += cross;
+        if cross.length_squared() > bend.length_squared() {
+            bend = cross;
+        }
+        let line = at(b) - at(a);
+        if line.length_squared() > longest.length_squared() {
+            longest = line;
+        }
+    }
+    let tangent = longest.try_normalize().ok_or("The path has zero length.")?;
+    let normal = area
+        .try_normalize()
+        .or_else(|| bend.try_normalize())
+        .unwrap_or_else(|| tangent.any_orthonormal_vector());
+    let offset = direction.axis(normal) * distance;
+    let reverse = area.dot(offset) < 0.;
+    let mut faces: Vec<Polygon<u32>> = edges
+        .iter()
+        .map(|&[a, b]| smallvec::smallvec![2 * a, 2 * b, 2 * b + 1, 2 * a + 1])
+        .collect();
+    if caps {
+        faces.push(base.iter().rev().map(|&[a, _]| 2 * a).collect());
+        faces.push(base.iter().map(|&[a, _]| 2 * a + 1).collect());
+    }
+    if reverse {
+        for f in &mut faces {
+            f.reverse();
+        }
+    }
+    let positions = positions
+        .into_iter()
+        .flat_map(|p| [p, (Vec3::from(p) + offset).into()])
+        .collect();
+    ObjMesh::generated(positions, faces, vec![], vec![], vec![])
+}
+
+// Make a single mesh for each tree. Only explicit attachments share vertices,
+// so crossing paths and disconnected splines retain their original topology.
+fn tree_mesh(
+    id: NodeId,
+    paths: &[Part],
+    children: &[Vec<usize>],
+    root: usize,
+    extrusion: Option<(Direction, f32, bool)>,
+) -> ResultOf<Part> {
+    let mut positions = Vec::new();
+    let mut edges = Vec::new();
+    let mut ranges = Vec::new();
+    let mut material = paths[root].material;
+    let mut pending = vec![(root, None)];
+    let mut root_edges = 0;
+    let mut cyclic = false;
+    while let Some((i, junction)) = pending.pop() {
+        let part = &paths[i];
+        let path = Path::sample(part)?;
+        if part.material != material {
+            material = part.material;
+            ranges.push(crate::graph::MaterialRange {
+                start: positions.len() as u32,
+                material,
+            });
+        }
+        let n = path.points.len();
+        let mut vertices = Vec::with_capacity(n);
+        for (j, p) in path.points.iter().enumerate() {
+            if let Some((end, vertex)) = junction
+                && j == if end { n - 1 } else { 0 }
+            {
+                vertices.push(vertex);
+                continue;
+            }
+            vertices.push(positions.len() as u32);
+            positions.push(p.to_array());
+        }
+        let mut splits: Vec<_> = children[i]
+            .iter()
+            .map(|&child| {
+                let link = paths[child].branch.unwrap();
+                // A two-point cyclic path draws the same edge in both directions.
+                let at = if !path.cyclic && link.sample > (n - 1) as f64 {
+                    n as f64 - link.sample
+                } else {
+                    link.sample
+                };
+                (at, child, link.end)
+            })
+            .collect();
+        splits.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut splits = splits.into_iter().peekable();
+        for j in 0..path.segments() {
+            let k = (j + 1) % n;
+            let mut last = vertices[j];
+            while let Some((at, child, end)) = splits.next_if(|s| s.0 <= (j + 1) as f64) {
+                let vertex = if at.fract() == 0. {
+                    vertices[at as usize % n]
+                } else {
+                    let vertex = positions.len() as u32;
+                    positions.push(
+                        path.points[j]
+                            .lerp(path.points[k], at.fract() as f32)
+                            .into(),
+                    );
+                    edges.push([last, vertex]);
+                    last = vertex;
+                    vertex
+                };
+                pending.push((child, Some((end, vertex))));
+                while let Some((_, child, end)) = splits.next_if(|s| s.0 == at) {
+                    pending.push((child, Some((end, vertex))));
+                }
+            }
+            edges.push([last, vertices[k]]);
+        }
+        if i == root {
+            root_edges = edges.len();
+            cyclic = path.cyclic;
+        }
+    }
+    let mesh = if let Some((direction, distance, fill)) = extrusion {
+        for range in &mut ranges {
+            range.start *= 2;
+        }
+        walls(
+            positions,
+            &edges,
+            root_edges,
+            direction,
+            distance,
+            fill && cyclic,
+        )?
+    } else {
+        ObjMesh::generated(positions, vec![], edges, vec![], vec![])?
+    };
+    let mut part = Part::new(
+        id,
+        id,
+        vec![root],
+        Primitive::Obj(Some(Arc::new(mesh))),
+        paths[root].material,
+    );
+    part.material_ranges = ranges.into();
+    Ok(part)
+}
+
 pub(super) fn build(
     id: NodeId,
     inputs: &[Part],
     profile_start: Option<usize>,
     fill: bool,
-) -> ResultOf<Vec<OutputPart>> {
+) -> ResultOf<Vec<Part>> {
     let (paths, profiles) = inputs.split_at(profile_start.unwrap_or(inputs.len()));
     if paths.is_empty() {
         return Err("Connect a curve to the first input.");
@@ -195,29 +384,32 @@ pub(super) fn build(
         .iter()
         .map(Path::profile)
         .collect::<ResultOf<Vec<_>>>()?;
+    let children = (profiles.is_empty() && paths.iter().any(|p| p.branch.is_some()))
+        .then(|| Scene::branch_children(paths));
     let mut output = Vec::new();
     for (i, part) in paths.iter().enumerate() {
+        if let Some(children) = &children {
+            if part.branch.is_some() {
+                continue;
+            }
+            if !children[i].is_empty() {
+                output.push(tree_mesh(id, paths, children, i, None)?);
+                continue;
+            }
+        }
         let path = Path::sample(part)?;
-        let mut emit = |mesh: ObjMesh, profile: Option<usize>, width| {
+        let mut emit = |mesh: ObjMesh, profile: Option<usize>| {
             let mut slots = vec![i];
             slots.extend(profile);
             let shape = Primitive::Obj(Some(Arc::new(mesh)));
-            output.push(OutputPart {
-                part: Part::new(id, id, slots, shape, part.material),
-                source: i,
-                mapping: Mapping::Sweep { profile, width },
-            });
+            output.push(Part::new(id, id, slots, shape, part.material));
         };
         if profiles.is_empty() {
-            emit(path.wire()?, None, 1);
+            emit(path.wire()?, None);
         } else {
             let frames = path.frames();
             for (j, profile) in profiles.iter().enumerate() {
-                emit(
-                    path.sweep(&frames, profile, fill)?,
-                    Some(j),
-                    profile.points.len(),
-                );
+                emit(path.sweep(&frames, profile, fill)?, Some(j));
             }
         }
     }

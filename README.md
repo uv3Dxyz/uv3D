@@ -33,6 +33,8 @@ The same gestures work on grid dimensions, snapping increments and 3D cursor coo
 
 ## Project files
 
+You can open a project directly with `uv3d "path to model.uv"`. Windows builds embed the cube icon in `uv3d.exe`. To show it on `.uv` files and open them from Explorer, run `.\scripts\Register-ProjectFiles.ps1` in PowerShell after `cargo build --release`. Registration applies to the current Windows user and respects existing default apps. If you move the executable, run the script again with `-Executable "C:\path to\uv3d.exe"`.
+
 | File menu | Shortcut | Action |
 |---|---|---|
 | New Project | **Ctrl+N** | Start with an empty graph, default workspace and fresh undo history. |
@@ -49,52 +51,65 @@ The project also restores the panel layout, camera, editor pan and zoom, grid, s
 
 Click the active node's name at the top of **Node Properties** to rename it. **Enter** confirms and **Esc** cancels. Adding, duplicating or renaming a node automatically resolves conflicts with a numbered suffix such as **Cube.001** or **Cube.002**. Connections follow node IDs, so renaming keeps all wires intact.
 
-## Bake nodes to a Mesh or Curve
-
-Select the geometry nodes and click **Bake** or press **Ctrl+B** over the node editor. A selection of curves produces one **Curve**. Meshes and mixed selections produce one **Mesh**. Use the arrow beside **Bake** or the **Edit** menu to choose **Bake to Mesh** or **Bake to Curve** explicitly. In viewport Edit Mode, **Ctrl+B** still starts Bevel.
-
-- To fill an existing **Mesh** or **Curve**, Shift-select one empty destination along with the sources. It keeps its name, position and outgoing links. Otherwise the editor creates a new node.
-- Selecting a whole branch bakes its final output once. For example, selecting Cube, Subdivision and Transform in a chain produces one transformed, subdivided cube. The bake applies world transforms and masked edits.
-- **Bake to Curve** keeps each Bézier, Polyline, NURBS and B-Spline editable, including handles, weights, degree, resolution and cyclic settings. It also keeps per-spline materials and Point and Spline attributes.
-- **Bake to Mesh** keeps material assignments, polygons, UV seams, loose edges and Vertex, Edge and Face attributes. Curves become edges sampled at the current resolution. Point values are sampled onto vertices and Spline values are copied to edges.
-- Check **Baked materials** and **Baked attributes** in Node Properties. To reuse a field, right-click the wide orange output and choose its name and domain. Matching fields from different branches combine, with missing values set to zero.
-- The selected sources are hidden and remain editable. You can change or delete them without affecting the bake. **Ctrl+Z** undoes the bake, including visibility changes. Saving the project embeds the geometry, materials and attributes in the `.uv` file.
-
 ## Curves and spline attributes
 
 Press **Tab** in the node editor and search for a curve primitive.
 
 - **Curve Circle** creates a closed circle in the XY plane centered at the origin. **Radius** defaults to 1 m. **Resolution** sets the number of points around the circle, from 3 to 4096, with a default of 32. Use 3 for a triangle or 6 for a hexagonal profile.
 - **Curve Line** connects two XYZ positions. **Start** defaults to (0, 0, 0) and **End** to (0, 0, 1) in meters.
-- **Bézier**, **Polyline**, **NURBS** and **B-Spline** each start with five editable control points at different heights. The searches `bezier` and `bspline` work too. To edit the individual points of a generated circle or line, select it and press **Ctrl+B** in the node editor to bake it into a Curve.
+- **Bézier**, **Polyline**, **NURBS** and **B-Spline** each start with five editable control points at different heights. The searches `bezier` and `bspline` work too.
 
-Search for **Empty Curve** to create a standalone Curve with no input sockets. Use **+ Add spline** in its properties to start drawing. Baked Curves also have no inputs. To keep a live connection instead, select several primitives and add **Curve**. Its group input accepts any number of curve outputs, including other Curve nodes. Edit local splines in its properties and connected splines on their source nodes.
+With no curve outputs selected, add **Curve** and use **+ Add spline** in its properties to start drawing. To connect existing splines, select several primitives and add **Curve**. Its group input accepts any number of curve outputs, including other Curve nodes. Edit local splines in its properties and connected splines on their source nodes.
 
 - Use **Point** to choose a control point, or click it in the source node’s Edit Mode. Edit its position, insert a point after it, or remove it. **Cyclic** closes the path. **Resolution** sets the samples per span on smooth splines.
 - Bézier handles are offsets from the point. B-Spline and NURBS have a degree from 1 to 6, limited by the control count. NURBS also has a positive weight per point. Smooth B-splines use clamped uniform knots on open paths and periodic knots on closed paths.
 - **Point Attribute** stores a typed value per control point. **Spline Attribute** assigns one value to a whole spline. In Edit Mode click a control point or a path, Shift-click to extend, then press **Enter** to assign or **Delete** to clear. In Paint Mode brush over points or paths. The **Visualization** setting controls the preview.
 - Add **Transform** with either attribute selected to use it as a mask. Moving, rotating or scaling selected controls in curve Edit Mode creates a Point Attribute and a Transform. Changing the display resolution preserves the mask. Inserted points start with the point attribute’s default and inherit the spline value.
 
-Curve data and attributes are saved in the project. Mesh-only modifiers and OBJ export accept meshes. Use a curve’s output directly for Transform, Material, Curve, Join Curve or either curve attribute node.
+Curve data and attributes are saved in the project. Use a curve’s output directly for Transform, Material, Curve, Join Curve or either curve attribute node. Use **Extrude Curve** or **Curve to Mesh** to create geometry for mesh modifiers and OBJ export.
+
+### Shape a Bézier curve with handles
+
+1. In Edit Mode select an anchor to show its handle tips. An interior anchor has two tips. Each open endpoint has one.
+2. With Move or Tweak active, drag a tip to bend that side of the curve. You can also click a tip and use **G** to move it, **R** to rotate it around the anchor, or **S** to change its length. Axis constraints and numeric input work with all three shortcuts.
+3. Click the anchor to return to moving the control point and both handles together. Handle edits change the source spline and leave its point attributes intact.
+
+### Expose a NURBS knot as a corner
+
+1. Select a NURBS spline and click **Expose knots** in Node Properties. In Edit Mode you can also press **K** or choose the diamond tool on the left. This also works on NURBS splines inside **Curve** and **Join Curve**.
+2. Hover anywhere on the path to preview a corner. Click between diamonds to insert a knot exactly along that span, or click a hollow diamond to expose an existing knot. A diamond with a dot selects an existing corner or open endpoint. **Esc** cancels the tool.
+3. Drag the gizmo or press **G** to move the corner. The path passes through it and can turn sharply there. Move the neighboring controls to shape the two sides. Press **K** again to expose another knot.
+
+The tool inserts weighted controls to preserve the source shape and selects the corner with the Move gizmo. It updates point weights from earlier viewport moves to preserve their effect. Other point attributes keep their assignments, so masked rotations or scaling can change the displayed shape. **Smooth corner** releases the selected corner while keeping the added controls. **Ctrl+Z** undoes the insertion itself.
+
+### Branch one spline from another
+
+1. Select the spline nodes and add **Curve**, or select an existing **Curve** or **Join Curve** node. Open **Branches** in Node Properties.
+2. Click a control point in Edit Mode to set the parent and junction. You can also choose **Parent spline** and enter a **Point** number or use **Path %** to place the junction between points. On NURBS and B-Splines, the junction follows the smooth path at the parameter associated with that control point.
+3. Use **Connect spline** and choose **Start** or **End** on an open spline. On **Curve**, you can also click **+ Add branch** to grow a new two-point polyline and then move its free tip.
+
+The attached endpoint follows the parent as you edit it. Several branches can share a junction, and a branch can have branches of its own. Each child has one parent. Use **Edit attachment** to change the endpoint or slide the junction, or **Disconnect** to restore the endpoint’s own position. Removing a parent point releases branches attached to that point.
 
 ### Join curves and their attributes
 
 1. Press **Tab** and search for **Join Curve** or **JC**. The node connects visible curve outputs from left to right and hides their individual previews. Meshes stay visible. Each spline keeps its type, control points, settings, transform and material. Editing a source updates the joined result.
 2. Drag additional curves to the **wide green input**. The green output carries all the splines as one curve object. Right-click the input to disconnect a branch.
-3. Connect **Point Attribute** and **Spline Attribute** outputs to the **wide orange input**. You can also connect an entire attribute group from a baked Curve or another Join Curve. Fields merge by attribute name and domain. A Point field named `Influence` stays separate from a Spline field with the same name. Missing values are zero.
-4. Right-click the **wide orange output** to expose an attribute. Click its round socket to preview the weights or drag it to the mask input of a Transform on the joined curve. To make an independent copy of the joined splines, select Join Curve and press **Ctrl+B** in the node editor.
+3. Connect **Point Attribute** and **Spline Attribute** outputs to the **wide orange input**. You can also connect an entire attribute group from another Join Curve. Fields merge by attribute name and domain. A Point field named `Influence` stays separate from a Spline field with the same name. Missing values are zero.
+4. Right-click the **wide orange output** to expose an attribute. Click its round socket to preview the weights or drag it to the mask input of a Transform on the joined curve.
 
 ### Convert between curves and meshes
 
+For a straight extrusion, select a curve and add **Extrude Curve**. Set **Distance** to control the depth. Negative values reverse the extrusion. **Auto** chooses a direction perpendicular to the path plane, or choose world **X**, **Y** or **Z**. Open paths form strips of quads. On closed paths, enable **Fill Caps** to close both ends. Branches share a vertical edge at each junction. A distance of zero outputs just the path edges.
+
 For a quick cylinder, add **Curve Line** and **Curve Circle**. Select the line, Shift-click the circle, then add **Curve to Mesh**. Enable **Fill Caps** to close both ends. Change the line’s endpoints to aim the cylinder and the circle’s radius and resolution to adjust its cross section.
 
-- **Curve to Mesh** samples each input spline at its current resolution. With only **Curve** connected, the result is a chain of loose edges. Cyclic splines close the chain without duplicating the first point.
+- **Curve to Mesh** samples each input spline at its current resolution. With only **Curve** connected, branches share a vertex at each junction, splitting an edge if necessary. Cyclic splines close the chain without duplicating the first point. With a profile connected, each spline sweeps a separate surface.
 - To sweep a surface, select the path first and the profile second, then add **Curve to Mesh**. You can also connect them manually to the left **Curve** and right **Profile Curve** inputs. Each profile spline follows each path. The path supplies the material. Center the profile around the origin and use a Transform to adjust its size. XY, XZ and YZ planar profiles are supported.
 - **Fill Caps** is off by default. Turn it on to add a polygon to each end of an open path with a cyclic profile. Open profiles form ribbons. Cyclic paths join their last ring to the first.
 - **Mesh to Curve** turns connected edge chains into polyline splines. It splits chains at junctions, preserves closed loops and skips isolated vertices. The optional orange **Selection** input accepts an Edge Attribute from the mesh. Unconnected means all edges. A connected field includes only edges with nonzero weights.
 - To convert a selection directly, select mesh edges in Edit Mode and add **Mesh to Curve** in the node editor. It captures the selected edges in an Edge Attribute. You can also select an existing Edge Attribute before adding the node to connect its mesh and selection together.
 
-Both nodes update when their inputs change. To make the result independent, select the conversion node and press **Ctrl+B** over the node editor.
+These nodes update when their inputs change.
 
 ## Load and save OBJ meshes
 
@@ -133,6 +148,12 @@ The original attributes stay editable upstream. Subdivision follows the chosen s
 Select a mesh and use **Tab** in the Node Editor to add either modifier. You can stack them, edit their settings later, undo with **Ctrl+Z** and save the graph in a **.uv** project. Both modifiers preserve OBJ UV seams.
 
 **Subdivision** defaults to **Catmull-Clark** with one level of smoothing. Choose **Simple** to add geometry while keeping the original shape. Each level creates one quad per face corner, so a triangle becomes three quads and a six-sided face becomes six. Set **Levels** from 1 to 6, or use 0 to bypass the node. Press **W** in the viewport to see the edges.
+
+To keep a rim sharp or pin a corner, create a **Vertex Attribute** or **Edge Attribute** on the mesh going into Subdivision. Select or paint the elements there, then connect the attribute output to the matching round orange socket. The inputs from left to right are **Mesh**, **Vertex Crease**, **Edge Crease** and the wide **Attributes** input for transferring fields.
+
+- **Vertex Crease** holds a vertex at its original position at weight 1.
+- **Edge Crease** keeps the two halves of an edge sharp at weight 1. Two sharp edges form a crease through a vertex. Three or more hold a corner. To pin the end of a single sharp edge, also use Vertex Crease.
+- Use a Boolean attribute for full creases or a Float attribute for softer edges. Values are clamped to 0–1 and applied at every Catmull-Clark level. Empty inputs or zero weights give ordinary smoothing. Simple ignores crease weights.
 
 **Loop Cut** uses the active edge in Edit Mode when added from the menu. You can also create it directly in the viewport.
 
@@ -227,6 +248,20 @@ You can also search for **Poke Faces** with **Tab** in the Node Editor. Without 
 4. Choose **Shared vertices** in Node Properties. **Subset** (default) moves the boundary with the edit. **Original** pins vertices that also belong to unselected faces or loose edges. Vertices belonging only to the subset always take its edited coordinates.
 
 The full mesh keeps its topology, vertex order, UVs and material. A missing or incompatible input leaves the full mesh unchanged. Check the Result section for details. On a closed mesh, selecting just one face can leave every vertex shared, so **Original** can hold the entire face in place.
+
+## Blend Shape
+
+Select the mesh to deform first, then Shift-click the target meshes. Press **Tab** in the Node Editor and choose **Blend Shape**. You can also wire a single base mesh to **Deform** on the left, any number of targets to **Blend Shapes** in the middle, and optional masks to the wide orange **Vertex Attributes** socket on the right.
+
+In **Node Properties → Blend Shapes**, each target has one row with its weight, vertex attribute, **Mute** and **Solo** buttons. Drag or type a weight from 0 to 1. Each weight starts at zero. With all other weights at zero, a weight of 1 matches that target and 0.5 moves halfway toward it. Contributions add independently. For example, a smile and a blink can both be at full strength. **Backspace** over a weight resets it. Right-click the wide socket to disconnect a target.
+
+**Mute** skips a target without changing its weight or mask. **Solo** isolates one target at its current weight and mask, even if muted. Click another target’s **Solo** to switch, or click the active **Solo** again to restore the mix with its mutes. Narrow panels show **M** and **S**. Both settings are saved with the project.
+
+To limit a shape to part of the mesh, connect one or more vertex attributes from the base mesh or a group of attributes. Choose a vertex attribute in the shape’s row. **Pair by Name** matches the target node name to the attribute name exactly. Missing or ambiguous matches leave existing assignments unchanged. You can reuse the same attribute on several shapes.
+
+Each vertex receives the slider weight multiplied by its mask value, clamped to 0 through 1. For example, a weight of 0.8 and a mask of 0.5 apply 40% of the shape offset at that vertex. **Unpaired** uses the full slider weight everywhere. An empty paired mask with a zero default gives zero influence. If a paired field becomes invalid, only that shape is skipped. Choose **Unpaired**, press **Backspace** over its pairing, or disconnect the field to restore whole-mesh influence.
+
+Use meshes with matching vertex order and connectivity. Each offset is measured from the base in world space, so align the meshes before blending. The output keeps the base mesh's materials, topology and attributes. An incompatible active target shows a warning and the other shapes continue to work.
 
 ## Surface Deform
 
@@ -370,20 +405,20 @@ Dissolve needs one continuous boundary per region. For a closed shell or a regio
 2. Press **Tab** over the viewport to enter Edit Mode. **Ctrl+Tab** opens a pie menu with the selected node’s available modes. Meshes offer Object and Edit, and connected Attribute nodes also offer Paint. Click a mode, or hold **Ctrl+Tab**, move toward a mode and release **Tab**. Right-click or press **Esc** to dismiss the menu. In Edit Mode, choose **1** for vertices, **2** for edges or **3** for faces.
 3. Click an element, **Shift+click** to toggle individual elements, or drag a box from empty space. **Shift+drag** adds to the selection. The box selects visible vertices, edge midpoints or face centers. **A** selects all elements in the current mode except those hidden with **H** or **Shift+H**.
 4. On a mesh node other than Transform, press **G** to move the selection, **R** to rotate or **S** to scale. Move the pointer to preview the result. Left-click or press **Enter** to confirm. Right-click or press **Esc** to cancel. The active node, mode and element selection stay in place. Repeat the shortcut to adjust the same Transform.
-5. In Object Mode, use the same transform shortcuts on selected visible objects. **Ctrl+drag** is a shortcut for moving an object.
+5. In Object Mode, use the same transform shortcuts on selected visible objects. With a gizmo active, **Ctrl+drag** moves an object.
 
 ### Viewport selection tools
 
-Choose a tool on the left of the viewport, or press its key over the viewport. The tool stays active until you switch. These tools work in Object Mode, mesh Edit Mode and Attribute Edit Mode. Paint Mode keeps its own brushes.
+Choose a tool on the left of the viewport, or press its key over the viewport. Only one tool is active at a time. Choosing a selection tool hides the transform gizmo. These tools work in Object Mode, Edit Mode and Attribute Edit Mode. Paint Mode keeps its own brushes.
 
 | Tool | Key | Use |
 |---|---|---|
 | Tweak | **T** | Click to select. Drag an object or mesh element to move it through a Transform node. Attribute Edit Mode only changes the selection. |
-| Select Box | **B** | Drag a rectangle. This is the default. Start in empty space to avoid dragging a selected element or gizmo. |
+| Select Box | **B** | Drag a rectangle, even when starting over an already selected point or a former gizmo handle. |
 | Select Circle | **C** | Click or sweep across visible geometry. Set the radius beside the tool or press **[** and **]**. |
 | Select Lasso | **Shift+L** in Edit Mode, **L** in Object Mode | Trace a freehand outline. The last point connects back to the first on release. |
 
-Hold **Shift** while dragging to add to the selection or **Ctrl** while dragging to subtract. In Object Mode with Select Box, **Ctrl+drag** starting on a mesh still moves it. Start the box on empty space to subtract. **Esc** or right-click cancels a selection drag. Box and Lasso test vertices, edge midpoints and face centers. Circle also picks edges and faces crossed by the stroke.
+Hold **Shift** while dragging to add to the selection or **Ctrl** while dragging to subtract. **Esc** or right-click cancels a selection drag. Box and Lasso test vertices, edge midpoints and face centers. Circle also picks edges and faces crossed by the stroke.
 
 Press **Alt+Z** over the viewport or click the overlapping squares beside the grid button to toggle **X-Ray**. The mesh becomes translucent and hidden elements appear fainter. In Edit Mode, click a vertex, edge or face center dot to pick it through the mesh. Box, Circle and Lasso reach all layers, including overlapping objects in Object Mode. Projects remember X-Ray. Paint Mode keeps its usual surface picking.
 
@@ -451,7 +486,16 @@ For a shared pivot, Local uses the active object's axes. Individual Origins uses
 
 Select a visible object or mesh elements, then choose **Move**, **Rotate** or **Scale** on the left of the viewport. Drag an arrow, ring or square along the red X, green Y or blue Z axis. For Move and Scale, drag a colored plate to use the other two axes or the center circle to transform freely. The white outer rotation ring turns the selection around the view axis.
 
-Release to confirm or press **Esc** to cancel. Click the active tool again to hide the gizmo. The keyboard shortcuts work with the gizmo hidden.
+Release to confirm or press **Esc** to cancel. Click the active gizmo tool again or press **B** to switch to Select Box. Dragging a selection rectangle from empty space also switches to Select Box. The keyboard shortcuts work with the gizmo hidden.
+
+### Proportional editing
+
+Hover over the viewport and press **O** or click the concentric circles beside the magnet. Object Mode and Edit Mode remember separate toggles. Select what to move, rotate or scale, then use **G**, **R**, **S** or the gizmo.
+
+- During the transform, scroll **down** to grow the influence circle or **up** to shrink it. **Page Up** and **Page Down** also work. The arrow beside the circles lets you set the radius in meters. **Shift+O** cycles the eight falloff curves.
+- In Edit Mode, influence starts at every selected vertex, including the vertices of selected edges and faces. You can also select curve control points. Hidden vertices stay put. **Connected Only** (**Alt+O**) measures distance along visible edges, keeping disconnected pieces separate. **Projected from View** measures distance in the view plane, ignoring depth. With both off, distance is measured in 3D.
+- Confirming an edit stores the falloff in a Float **Vertex Attribute** or **Point Attribute** connected to the Transform. You can edit or paint that mask later. The source selection stays intact. **Esc** or right-click cancels the preview.
+- In Object Mode, nearby visible geometry follows according to the distance between object origins. The affected objects keep their own Transform nodes. Bone poses and pivot edits stay independent of proportional editing.
 
 ### Viewport snapping
 
@@ -503,7 +547,11 @@ Automatic Weights spreads influence from visible rest segments along connected m
 3. In **Node Properties → Bone Pairings**, choose a vertex attribute beside each bone. **Pair by Name** fills in exact, case-sensitive matches. Ambiguous or unmatched names keep their current assignments. Choose **Unpaired** or hover over the field and press **Backspace** to clear it. Existing pairs follow renames.
 4. Pose a bone in **Object Mode**. Its children follow, even when the parent has no weights of its own. The mesh updates from the rest pose defined by the bones’ pivot locations and rotations.
 
-Bone Deform defaults to linear blend skinning. Enable **Preserve Volume** to use dual-quaternion blending and reduce pinching at bends and twists. Bone scale still applies. Each vertex’s positive weights are normalized across the paired bones. A single positive weight gives that bone full control. Vertices with zero total weight stay in place. The mesh keeps its topology, materials and UVs.
+Each **Bone Pairings** row includes a **Weight** from 0 to 1. It starts at 1. Bone Deform first normalizes each vertex’s positive attribute values across paired bones, then scales each contribution by its row weight. For example, a weight of 0.5 applies half the bone’s translation, even when it’s the only bone. The unused influence stays in the rest pose. Hover over the weight and press **Backspace** to reset it to 1.
+
+**Mute** turns off a bone’s direct contribution without changing its weight or pairing. **Solo** isolates one bone at a time, temporarily overriding its mute. Click the active **Solo** again to restore the mix. These controls affect skinning on this node only. Child bones still inherit their parent’s pose. Narrow panels show **M** and **S**.
+
+Bone Deform defaults to linear blend skinning. Enable **Preserve Volume** to use dual-quaternion blending and reduce pinching at bends and twists. Bone scale still applies. Vertices with zero total weight stay in place. The mesh keeps its topology, materials and UVs.
 
 ### Transform nodes and masks
 

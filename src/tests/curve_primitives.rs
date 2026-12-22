@@ -175,14 +175,15 @@ fn primitive_parameters_use_editor_defaults_undo_and_project_storage() {
 }
 
 #[test]
-fn baking_preserves_primitive_controls_closure_and_attributes() {
+fn join_preserves_primitive_controls_closure_and_attributes() {
     let mut g = Graph::empty();
     let line = g.add(Kind::CurvePrimitive(CurvePrimitive::LINE), None);
     let circle = g.add(Kind::CurvePrimitive(CurvePrimitive::CIRCLE), None);
-    splines::curve_field(&mut g, circle, CurveDomain::Point, 0.5);
-    splines::curve_field(&mut g, line, CurveDomain::Spline, 0.75);
-    let id = g.bake_curve(&[line, circle]).unwrap();
-    g.remove(&[line, circle]);
+    let point = splines::curve_field(&mut g, circle, CurveDomain::Point, 0.5);
+    let spline = splines::curve_field(&mut g, line, CurveDomain::Spline, 0.75);
+    let id = g.add(Kind::JoinCurve, None);
+    assert!(g.connect(spline, id, 1));
+    assert!(g.connect(point, id, 1));
     assert_eq!(g.attribute_members(id).len(), 2);
     let scene = g.evaluate_node(id);
     assert_eq!(scene.parts.len(), 2);

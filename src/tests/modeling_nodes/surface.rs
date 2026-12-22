@@ -515,8 +515,8 @@ fn transferred_vertex_attribute_from_group_controls_subdivided_deform_mesh() {
     let face = attribute(&mut g, deform, Element::Face, &[(0, 1.)]);
     let vertex = attribute(&mut g, deform, Element::Vertex, &[(0, 0.5)]);
     let sub = g.add(subdivide(Method::Simple, 1), Some(deform));
-    assert!(g.connect(face, sub, 1));
-    assert!(g.connect(vertex, sub, 1));
+    assert!(g.connect(face, sub, 3));
+    assert!(g.connect(vertex, sub, 3));
     let id = surface(&mut g, source, target, sub);
     g.connect_member(sub, id, 3);
     let influence = g.get(id).unwrap().inputs[3].unwrap();

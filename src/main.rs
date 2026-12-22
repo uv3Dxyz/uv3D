@@ -56,12 +56,16 @@ fn main() -> eframe::Result {
             eprintln!("uv3D running on {:?} – {}", gpu.backend, gpu.name);
             renderer::install(state);
             ui::style(&cc.egui_ctx);
-            Ok(Box::new(Studio {
+            let mut studio = Studio {
                 project: ProjectSession::desktop(),
                 gpu: gpu.name,
                 selected: vec![1],
                 ..Default::default()
-            }))
+            };
+            if let Some(action) = std::env::args_os().nth(1).and_then(ProjectAction::startup) {
+                studio.project_action(action, &cc.egui_ctx);
+            }
+            Ok(Box::new(studio))
         }),
     )
 }
@@ -172,20 +176,7 @@ impl Studio {
         p.rect_filled(rect, 0, BAR);
         let y = rect.center().y;
         let logo = rect.left_center() + vec2(27., 0.);
-        for (dir, color) in [(-1., PURPLE), (1., Color32::from_rgb(130, 100, 238))] {
-            p.add(Shape::convex_polygon(
-                vec![
-                    logo + vec2(12. * dir, -11.),
-                    logo + vec2(12. * dir, 3.),
-                    logo + vec2(0., 11.),
-                    logo + vec2(0., 3.),
-                    logo + vec2(6. * dir, -1.),
-                    logo + vec2(6. * dir, -7.),
-                ],
-                color,
-                Stroke::NONE,
-            ));
-        }
+        draw_logo(p, logo);
         label(p, logo + vec2(21., 0.), "uv3D", 20., TEXT);
         divider(p, rect.left() + 113., y);
         let menu = |offset, width, text: &str| {
@@ -282,23 +273,6 @@ impl Studio {
                 .clicked()
             {
                 self.editor.duplicate(&mut self.graph, &mut self.selected);
-            }
-            for (curve, title) in [(false, "Bake to Mesh"), (true, "Bake to Curve")] {
-                if ui
-                    .add_enabled(
-                        self.workspace != Workspace::Viewport && !self.selected.is_empty(),
-                        Button::new(title),
-                    )
-                    .clicked()
-                {
-                    self.editor.bake(
-                        ui.ctx(),
-                        &mut self.graph,
-                        &mut self.selected,
-                        &mut self.objects,
-                        curve,
-                    );
-                }
             }
             if ui
                 .add_enabled(
@@ -464,11 +438,7 @@ impl Studio {
         } else {
             "Click  Select     •     G  Move     •     R  Rotate     •     S  Scale     •     Tab  Edit Mode"
         };
-        let (hints, tint) = self
-            .editor
-            .bake_feedback(ui)
-            .or_else(|| self.project.feedback(ui))
-            .unwrap_or((hints, MUTED));
+        let (hints, tint) = self.project.feedback(ui).unwrap_or((hints, MUTED));
         label(p, start + vec2(16., 0.), hints, 12.5, tint);
         let name = right(
             p,
@@ -583,7 +553,7 @@ impl Studio {
         }
         if ui.rect_contains_pointer(nodes) {
             Some(
-                "Drag  Box select     •     Shift + Click  Toggle     •     Ctrl + Right drag  Cut wires     •     Middle drag  Pan     •     Tab or right click  Add     •     Ctrl+B  Bake",
+                "Drag  Box select     •     Shift + Click  Toggle     •     Ctrl + Right drag  Cut wires     •     Middle drag  Pan     •     Tab or right click  Add",
             )
         } else if ui.rect_contains_pointer(props) && !self.selected.is_empty() {
             if ui.ctx().text_edit_focused() {
@@ -720,8 +690,7 @@ impl eframe::App for Studio {
                 ui.label("Ctrl+N starts a blank project. Ctrl+O opens a project. File lists recent projects.");
                 ui.label("Ctrl+S saves the project. Ctrl+Shift+S saves to a new .uv file.");
                 ui.strong("Node Editor");
-                ui.label("Ctrl+B bakes selected curves into a Curve, or mixed geometry into a Mesh.");
-                ui.label("Include an empty Mesh or Curve to fill it. The Bake arrow lets you choose the output.");
+                ui.label("Use Tab or right-click to add a node. Ctrl + right drag cuts connections.");
                 ui.strong("Node Properties");
                 ui.label("Hover over a parameter to copy with Ctrl+C, paste with Ctrl+V or reset with Backspace.");
                 ui.label("Click a numeric field and enter an expression such as (2 + 3) / 4 or sin(pi / 2).");
@@ -730,6 +699,8 @@ impl eframe::App for Studio {
                 ui.strong("3D Viewport");
                 ui.label("Click a mesh to select its node. Tab switches Object and Edit modes.");
                 ui.label("Ctrl+Tab opens the mode pie. Click a mode or move toward it and release Tab.");
+                ui.label("O toggles proportional editing. Scroll during G, R or S to change the radius.");
+                ui.label("Shift+O cycles falloff. Alt+O toggles Connected Only in Edit Mode.");
                 ui.label("1 selects vertices, 2 edges and 3 faces. A selects all, Ctrl+I inverts and Alt+A clears.");
                 ui.label("Alt+Z toggles X-Ray. Click a face center dot to pick a face behind another.");
                 ui.label("Alt-click an edge for a loop or Ctrl+Alt-click for a ring. Hold Shift to toggle it.");

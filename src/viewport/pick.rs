@@ -369,6 +369,22 @@ impl Picker {
         self.path_at(pos, None)
             .map(|p| p.owner)
             .or_else(|| {
+                self.mesh
+                    .point_clouds
+                    .iter()
+                    .flat_map(|r| r.start as usize..r.end as usize)
+                    .filter_map(|i| {
+                        let point = self.points[i];
+                        let d = point.screen.distance_sq(pos);
+                        (d <= 36.
+                            && !self.mesh.hidden.get(Element::Vertex, i)
+                            && self.visible(point))
+                        .then_some((d, point.z, self.owners[self.mesh.vertices[i].part as usize]))
+                    })
+                    .min_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)))
+                    .map(|(_, _, owner)| owner)
+            })
+            .or_else(|| {
                 self.loose
                     .iter()
                     .filter_map(|&[a, b]| {
@@ -521,7 +537,13 @@ impl Picker {
                     continue;
                 }
                 let p = self.sample(&r.vertices(&self.mesh, domain, i), domain, Some(pos));
-                let dist = p.screen.distance_sq(pos);
+                // At a branch junction, dragging the parent control moves
+                // both paths. Give it priority over the pinned endpoint.
+                let pinned = domain == Element::Vertex
+                    && r.part
+                        .branch
+                        .is_some_and(|link| i == if link.end { r.len(domain) - 1 } else { 0 });
+                let dist = p.screen.distance_sq(pos) + if pinned { 0.1 } else { 0. };
                 if (dist < best || (dist == best && p.z < depth)) && self.visible(p) {
                     best = dist;
                     depth = p.z;

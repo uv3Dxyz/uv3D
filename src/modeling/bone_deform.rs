@@ -13,13 +13,15 @@ pub(crate) struct BonePose {
 }
 
 impl BonePose {
+    pub const IDENTITY: Self = Self {
+        matrix: Mat4::IDENTITY,
+        rotation: Quat::IDENTITY,
+        offset: Vec3::ZERO,
+    };
+
     pub fn new(rest: BoneSpace, pose: BoneSpace) -> Self {
         if rest.matrix == pose.matrix {
-            return Self {
-                matrix: Mat4::IDENTITY,
-                rotation: Quat::IDENTITY,
-                offset: Vec3::ZERO,
-            };
+            return Self::IDENTITY;
         }
         let rotation = (pose.rotation * rest.rotation.conjugate()).normalize();
         Self {
@@ -34,8 +36,16 @@ impl BonePose {
     }
 }
 
+#[derive(Debug, PartialEq)]
+pub(crate) struct BoneInfluence {
+    pub pose: BonePose,
+    pub weights: Attribute,
+    pub strength: f32,
+}
+
 #[derive(Default, Clone, Copy)]
 struct Blend {
+    rest: f32,
     real: Vec4,
     dual: Vec4,
 }
@@ -54,7 +64,9 @@ impl Blend {
         self.dual += sign * Vec4::from(dual);
     }
 
-    fn transform(self, p: Vec3) -> Vec3 {
+    fn transform(mut self, p: Vec3) -> Vec3 {
+        // Blend unused influence with the identity in the same hemisphere.
+        self.real.w += self.rest.copysign(self.real.w);
         let inv_norm = self.real.length_recip();
         let rotation = Quat::from_vec4(self.real * inv_norm);
         // The parallel component of the dual part affects only the scalar
@@ -68,7 +80,7 @@ impl Blend {
 pub(super) struct Cache {
     parts: Vec<Part>,
     points: Vec<Vec3>,
-    influences: Vec<(BonePose, Attribute)>,
+    influences: Vec<BoneInfluence>,
     changes: Changes,
     preserve_volume: bool,
     pub error: Option<&'static str>,
@@ -80,7 +92,7 @@ impl Cache {
         if self
             .influences
             .iter()
-            .all(|(pose, _)| pose.matrix == Mat4::IDENTITY)
+            .all(|i| i.strength == 0. || i.pose.matrix == Mat4::IDENTITY)
         {
             return Ok(Vec::new());
         }
@@ -91,6 +103,8 @@ impl Cache {
                 .map(|v| Vec3::from(v.position))
                 .collect();
         }
+        let preserve =
+            self.preserve_volume && !matches!(&self.influences[..], [only] if only.strength == 1.);
         let mut output = Vec::new();
         let mut base = 0;
         for (index, part) in self.parts.iter().enumerate() {
@@ -99,10 +113,14 @@ impl Cache {
             base += count;
             let inverse = part.model.inverse();
             let mut deltas = Vec::new();
-            let preserve = self.preserve_volume && self.influences.len() > 1;
             let mut blends = Vec::new();
-            for (pose, attribute) in &self.influences {
-                let Some(selection) = attribute.parts.get(&part.key) else {
+            for &BoneInfluence {
+                pose,
+                ref weights,
+                strength,
+            } in &self.influences
+            {
+                let Some(selection) = weights.parts.get(&part.key) else {
                     continue;
                 };
                 if deltas.is_empty() {
@@ -122,22 +140,25 @@ impl Cache {
                     if weight <= 0. {
                         continue;
                     }
-                    // Stationary bones still contribute to the total weight.
+                    // Normalize the original masks, then scale only this bone's
+                    // contribution. A single bone can fade all the way to rest.
                     let (delta, total) = &mut deltas[i];
+                    *total += weight;
+                    let applied = weight * strength;
                     if preserve {
-                        blends[i].add(pose.rotation, dual, weight);
+                        blends[i].rest += weight - applied;
+                        blends[i].add(pose.rotation, dual, applied);
                         if !identity {
                             // Separate scale and shear in rest space so nonuniform
                             // parent scales and deliberate bone scaling survive.
                             let p = part.model.transform_point3(points[i]);
                             let scaled = pose.rotation.conjugate()
                                 * (pose.matrix.transform_point3(p) - pose.offset);
-                            *delta += (scaled - p) * weight;
+                            *delta += (scaled - p) * applied;
                         }
                     } else if !identity {
-                        *delta += (local.transform_point3(points[i]) - points[i]) * weight;
+                        *delta += (local.transform_point3(points[i]) - points[i]) * applied;
                     }
-                    *total += weight;
                 }
             }
             let mut ids = Vec::new();
@@ -149,7 +170,7 @@ impl Cache {
                 let p = if preserve {
                     let rest = part.model.transform_point3(points[i]);
                     let blend = blends[i];
-                    if blend.real == Vec4::W * total
+                    if (blend.real == Vec4::W * total || blend.rest == total)
                         && blend.dual == Vec4::ZERO
                         && delta == Vec3::ZERO
                     {
@@ -181,7 +202,7 @@ impl ModelCache {
         &self,
         id: NodeId,
         parts: &mut [Part],
-        influences: Vec<(BonePose, Attribute)>,
+        influences: Vec<BoneInfluence>,
         warning: Option<&'static str>,
         preserve_volume: bool,
     ) {

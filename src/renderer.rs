@@ -30,6 +30,7 @@ struct Uniforms {
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct PartUniforms {
     model: [[f32; 4]; 4],
+    clip_from_local: [[f32; 4]; 4],
     normal: [[f32; 4]; 4],
     color: [f32; 4],
     settings: [f32; 4],
@@ -50,6 +51,7 @@ struct Draw {
 
 pub struct Display<'a> {
     pub view_proj: Mat4,
+    // Perspective eye position or the orthographic direction toward the viewer.
     pub eye: Vec3,
     pub grid: bool,
     pub xray: bool,
@@ -100,21 +102,26 @@ pub fn paint(
             let mat = part.material;
             let [r, g, b] = mat.color.map(|c| c as f32 / 255.);
             let smooth = mat.smooth && !matches!(part.shape, Primitive::Cube { .. });
+            let points =
+                matches!(&part.shape, Primitive::Obj(Some(data)) if data.topology.edges.is_empty());
             let mode = if edit == Some(part.owner) {
                 2.
             } else if selected.contains(&part.owner) {
-                outline = true;
+                outline |= part.shape.counts().1 > 0;
                 1.
             } else {
                 0.
             };
             PartUniforms {
                 model: part.model.to_cols_array_2d(),
+                clip_from_local: (view_proj * part.model).to_cols_array_2d(),
                 normal: part.model.inverse().transpose().to_cols_array_2d(),
                 color: [r, g, b, mat.metallic],
                 settings: [
                     mat.roughness,
-                    if part.spline.is_some() {
+                    if points {
+                        3.
+                    } else if part.spline.is_some() {
                         2.
                     } else {
                         smooth as u8 as f32
@@ -132,7 +139,9 @@ pub fn paint(
             let [r, g, b] = mat.color.map(|c| c as f32 / 255.);
             uniform.color = [r, g, b, mat.metallic];
             uniform.settings[0] = mat.roughness;
-            uniform.settings[1] = mat.smooth as u8 as f32;
+            if uniform.settings[1] <= 1. {
+                uniform.settings[1] = mat.smooth as u8 as f32;
+            }
             parts.push(uniform);
         }
     }
@@ -189,7 +198,7 @@ fn line_segments(mesh: &Mesh, splines: &Splines) -> Vec<Segment> {
         let first = mesh.vertices.partition_point(|v| v.part < part);
         let last = mesh.vertices.partition_point(|v| v.part <= part);
         let vertices = &mesh.vertices[first..last];
-        if vertices.len() != spline.points.len() {
+        if vertices.len() < 2 || vertices.len() != spline.points.len() {
             continue;
         }
         let controls = vertices
@@ -198,18 +207,17 @@ fn line_segments(mesh: &Mesh, splines: &Splines) -> Vec<Segment> {
             .collect::<Vec<_>>();
         let path = spline.sample(&controls);
         let weighted = vertices[0].weight >= 0.;
-        let weights = weighted.then(|| spline.sample_weights(vertices));
-        let colors = (vertices[0].preview[3] != 0).then(|| {
-            [0, 1, 2].map(|channel| {
-                spline.sample_field(vertices.iter().map(|p| p.preview[channel] as f32))
-            })
-        });
+        // RGB previews use weight zero to select the field shader. Sample
+        // their three components together and skip the constant weight pass.
+        let colors = (vertices[0].preview[3] != 0).then(|| spline.sample_colors(vertices));
+        let weights = (weighted && colors.is_none()).then(|| spline.sample_weights(vertices));
         let tint = |i: usize| {
             colors.as_ref().map_or([0; 4], |rgb| {
-                [rgb[0][i] as u8, rgb[1][i] as u8, rgb[2][i] as u8, 255]
+                [rgb[i].x as u8, rgb[i].y as u8, rgb[i].z as u8, 255]
             })
         };
         let selected = vertices.iter().all(|v| v.selected != 0);
+        lines.reserve((path.len() - 1) * (1 + usize::from(weighted && selected)));
         let mut append = |weight: f32, values: Option<&Vec<f32>>| {
             lines.extend(path.windows(2).enumerate().map(|(i, points)| Segment {
                 start: points[0].into(),
@@ -222,11 +230,28 @@ fn line_segments(mesh: &Mesh, splines: &Splines) -> Vec<Segment> {
         if weighted && selected {
             append(-2., None);
         }
-        append(if selected { -1. } else { -3. }, weights.as_ref());
+        let fallback = if weighted {
+            0.
+        } else if selected {
+            -1.
+        } else {
+            -3.
+        };
+        append(fallback, weights.as_ref());
         if !weighted && spline.kind == crate::geometry::splines::SplineType::Bezier {
-            for ((anchor, vertex), p) in controls.iter().zip(vertices).zip(&spline.points) {
+            for (i, ((anchor, vertex), p)) in controls
+                .iter()
+                .zip(vertices)
+                .zip(&spline.points)
+                .enumerate()
+            {
                 if vertex.selected != 0 {
-                    for offset in [p.left, p.right] {
+                    for (side, offset) in [p.left, p.right].into_iter().enumerate() {
+                        if !spline.cyclic
+                            && ((side == 0 && i == 0) || (side == 1 && i + 1 == controls.len()))
+                        {
+                            continue;
+                        }
                         lines.push(Segment {
                             start: (*anchor).into(),
                             end: (*anchor + Vec3::from(offset)).into(),
@@ -254,6 +279,30 @@ struct MeshBuffers {
     face_dots: Option<Buffer>,
     triangle_indices: u32,
     edge_indices: u32,
+}
+
+// Skip unchanged prefixes and suffixes in one contiguous, aligned upload.
+// Most brush dabs change a small patch. A full deformation only compares
+// the first and last blocks before taking the regular upload path.
+fn changed_bytes(old: &[u8], new: &[u8]) -> std::ops::Range<usize> {
+    const BLOCK: usize = 4096;
+    if old.len() != new.len() {
+        return 0..new.len();
+    }
+    let Some(first) = old
+        .chunks(BLOCK)
+        .zip(new.chunks(BLOCK))
+        .position(|(a, b)| a != b)
+    else {
+        return 0..0;
+    };
+    let start = first * BLOCK;
+    let trailing = old[start..]
+        .rchunks(BLOCK)
+        .zip(new[start..].rchunks(BLOCK))
+        .take_while(|(a, b)| a == b)
+        .count();
+    start..new.len() - trailing * BLOCK
 }
 
 impl MeshBuffers {
@@ -327,8 +376,15 @@ impl MeshBuffers {
             triangle_indices: mesh.indices.len() as u32,
             edge_indices: mesh.edges.len() as u32,
             vertices: if let Some(last) = previous
-                && Arc::ptr_eq(mesh, &last.mesh)
+                && mesh.vertices.len() == last.mesh.vertices.len()
             {
+                if !Arc::ptr_eq(mesh, &last.mesh) {
+                    let bytes = bytemuck::cast_slice(&mesh.vertices);
+                    let range = changed_bytes(bytemuck::cast_slice(&last.mesh.vertices), bytes);
+                    if !range.is_empty() {
+                        queue.write_buffer(&last.vertices, range.start as u64, &bytes[range]);
+                    }
+                }
                 last.vertices.clone()
             } else {
                 upload(
@@ -571,10 +627,10 @@ pub fn install(state: &RenderState) {
                 compilation_options: Default::default(),
             }),
             primitive: PrimitiveState {
-                topology: if pass == Pass::Wire {
-                    PrimitiveTopology::LineList
-                } else {
-                    PrimitiveTopology::TriangleList
+                topology: match pass {
+                    Pass::Wire => PrimitiveTopology::LineList,
+                    Pass::SelectedEdges | Pass::Handles => PrimitiveTopology::TriangleStrip,
+                    _ => PrimitiveTopology::TriangleList,
                 },
                 ..Default::default()
             },
@@ -607,14 +663,14 @@ pub fn install(state: &RenderState) {
         })
     };
     let overlays = |hidden| OverlayPipelines {
-        wire: pipeline("mesh_vs", "wire_fs", Pass::Wire, hidden),
+        wire: pipeline("wire_vs", "wire_fs", Pass::Wire, hidden),
         handles: pipeline("handle_vs", "handle_fs", Pass::Handles, hidden),
         selected_faces: pipeline("mesh_vs", "selection_fs", Pass::SelectedFaces, hidden),
         selected_edges: pipeline("edge_vs", "edge_fs", Pass::SelectedEdges, hidden),
     };
     let renderer = Renderer {
         background: pipeline("screen_vs", "background_fs", Pass::Background, false),
-        depth: pipeline("mesh_vs", "solid_fs", Pass::Depth, false),
+        depth: pipeline("depth_vs", "depth_fs", Pass::Depth, false),
         solid: pipeline("mesh_vs", "solid_fs", Pass::Solid, false),
         outline: pipeline("outline_vs", "outline_fs", Pass::Outline, false),
         visible: overlays(false),
@@ -729,14 +785,23 @@ impl egui_wgpu::CallbackTrait for Draw {
             if let Some((segments, count)) = &mesh.curves {
                 pass.set_pipeline(&layer.selected_edges);
                 pass.set_vertex_buffer(0, segments.slice(..));
-                pass.draw(0..6, 0..*count);
+                pass.draw(0..4, 0..*count);
             }
             if self.domain == Some(Element::Edge)
                 && let Some(indices) = &mesh.highlight
             {
                 pass.set_pipeline(&layer.selected_edges);
                 pass.set_vertex_buffer(0, indices.slice(..));
-                pass.draw(0..6, 0..self.mesh.highlights.len() as u32 / 2);
+                pass.draw(0..4, 0..self.mesh.highlights.len() as u32 / 2);
+            }
+        }
+        if self.domain != Some(Element::Vertex) && !self.mesh.point_clouds.is_empty() {
+            pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+            for layer in layers.into_iter().flatten() {
+                pass.set_pipeline(&layer.handles);
+                for range in &self.mesh.point_clouds {
+                    pass.draw(0..4, range.clone());
+                }
             }
         }
         let handles = match self.domain {
@@ -751,8 +816,112 @@ impl egui_wgpu::CallbackTrait for Draw {
             pass.set_vertex_buffer(0, vertices.slice(..));
             for layer in layers.into_iter().flatten() {
                 pass.set_pipeline(&layer.handles);
-                pass.draw(0..6, 0..count);
+                pass.draw(0..4, 0..count);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{geometry::splines::SplineType, tests::performance};
+
+    #[test]
+    fn viewport_shader_validates_and_matches_host_buffers() {
+        use wgpu::naga::{
+            self,
+            valid::{Capabilities, ValidationFlags, Validator},
+        };
+        let source = include_str!("viewport.wgsl");
+        let module = naga::front::wgsl::parse_str(source)
+            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(source)));
+        Validator::new(ValidationFlags::all(), Capabilities::default())
+            .validate(&module)
+            .unwrap();
+        for (name, bytes) in [
+            ("Uniforms", size_of::<Uniforms>()),
+            ("Part", size_of::<PartUniforms>()),
+        ] {
+            let ty = module
+                .types
+                .iter()
+                .find(|(_, ty)| ty.name.as_deref() == Some(name))
+                .unwrap()
+                .1;
+            let naga::TypeInner::Struct { span, .. } = ty.inner else {
+                panic!("expected struct")
+            };
+            assert_eq!(span as usize, bytes, "{name}");
+        }
+    }
+
+    #[test]
+    fn partial_uploads_preserve_changes_at_buffer_and_block_boundaries() {
+        let old = vec![0u8; 3 * 4096 + 48];
+        assert!(changed_bytes(&old, &old).is_empty());
+        assert_eq!(changed_bytes(&old, &old[..128]), 0..128);
+        for (start, end) in [
+            (0, 0),
+            (4095, 4096),
+            (5140, 5140),
+            (0, 8192),
+            (8192, old.len() - 1),
+        ] {
+            let mut new = old.clone();
+            new[start] = 1;
+            new[end] = 2;
+            let range = changed_bytes(&old, &new);
+            assert_eq!(range.start % 4, 0);
+            assert_eq!(range.end % 4, 0);
+            let mut gpu = old.clone();
+            gpu[range.clone()].copy_from_slice(&new[range]);
+            assert_eq!(gpu, new);
+        }
+    }
+
+    fn preview(spline: Spline) -> (Mesh, Splines) {
+        let mut mesh = Mesh::join(&[spline.controls()]);
+        for (i, v) in mesh.vertices.iter_mut().enumerate() {
+            v.weight = 0.;
+            v.preview = [i as u8, 255 - i as u8, (i * 17) as u8, 255];
+        }
+        (mesh, vec![(0, Arc::new(spline))])
+    }
+
+    #[test]
+    fn selected_curve_colors_match_scalar_interpolation_and_keep_the_outline() {
+        for kind in SplineType::ALL {
+            let mut s = Spline::new(kind);
+            s.cyclic = true;
+            s.points[1].weight = 2.;
+            let (mut mesh, splines) = preview(s);
+            for v in &mut mesh.vertices {
+                v.selected = 1;
+            }
+            let s = &splines[0].1;
+            let channels = [0, 1, 2]
+                .map(|c| s.sample_field(mesh.vertices.iter().map(|v| v.preview[c] as f32)));
+            let lines = line_segments(&mesh, &splines);
+            let (outline, fill) = lines.split_at(s.mesh_vertex_count());
+            assert!(outline.iter().all(|line| line.weights == [-2.; 2]));
+            assert_eq!(fill.len(), outline.len());
+            for (i, line) in fill.iter().enumerate() {
+                assert_eq!(line.weights, [0.; 2]);
+                for j in 0..2 {
+                    let [r, g, b] = [0, 1, 2].map(|c| channels[c][i + j] as u8);
+                    assert_eq!(line.colors[j], [r, g, b, 255]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "release performance measurements"]
+    fn benchmark_curve_preview() {
+        let (mesh, splines) = preview(performance::long_nurbs());
+        performance::measure("NURBS color preview", 21, || {
+            std::hint::black_box(line_segments(&mesh, &splines));
+        });
     }
 }

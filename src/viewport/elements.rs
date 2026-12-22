@@ -2,7 +2,7 @@ use crate::{
     geometry::{Hidden, Mesh, Primitive},
     graph::{
         Attribute, AttributeType, Deformation, Element, Island, MeshKey, NodeId, Part, Scene,
-        SelectionPart, Value,
+        SelectionPart, Value, Visualization,
     },
 };
 use glam::{Mat4, Vec3};
@@ -633,6 +633,9 @@ impl MeshCache {
             mesh.highlights.clear();
         }
         let default = attribute.display_sample(&attribute.settings.default_value);
+        let direct_weights = attribute.domain == Element::Vertex
+            && attribute.legacy_weights()
+            && attribute.visualization() == Visualization::Weight;
         for vertex in &mut mesh.vertices {
             (vertex.weight, vertex.preview) = default;
         }
@@ -659,6 +662,16 @@ impl MeshCache {
                 }
             }
             let Some(part) = part else { continue };
+            // Normalized scalar fields are already in the shader's format.
+            if direct_weights {
+                for (i, weight) in part.entries() {
+                    let vertex = r.first + i as usize;
+                    if !source.hidden.get(Element::Vertex, vertex) {
+                        mesh.vertices[vertex].weight = weight;
+                    }
+                }
+                continue;
+            }
             for (index, value) in part.typed_entries() {
                 let (weight, tint) = attribute.display_sample(&value);
                 let i = index as usize;
@@ -782,13 +795,26 @@ impl MeshCache {
         if rebuild {
             self.preview = None;
             self.visible = None;
-            self.shapes = scene.parts.iter().map(|p| p.shape.clone()).collect();
+            let shapes: Vec<_> = scene.parts.iter().map(|p| p.shape.clone()).collect();
+            let mut base = match (&self.shapes[..], &scene.parts[..]) {
+                ([Primitive::Obj(Some(previous))], [part])
+                    if let Primitive::Obj(Some(next)) = &part.shape
+                        && Arc::ptr_eq(&previous.topology, &next.topology)
+                        && next.positions.len() == self.base.vertices.len()
+                        && self.material_ranges[0] == part.material_ranges =>
+                {
+                    let mut mesh = (*self.base).clone();
+                    mesh.update_positions(&next.positions);
+                    mesh
+                }
+                _ => Mesh::join(&shapes),
+            };
+            self.shapes = shapes;
             self.material_ranges = scene
                 .parts
                 .iter()
                 .map(|p| p.material_ranges.clone())
                 .collect();
-            let mut base = Mesh::join(&self.shapes);
             // Extra uniforms follow all base part uniforms in renderer::paint.
             let mut slot = scene.parts.len() as u32;
             for r in ranges(scene) {

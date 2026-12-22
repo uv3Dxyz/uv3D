@@ -2,8 +2,10 @@
 //! indexed polygons and per-corner UVs as imported meshes.
 mod automatic_weights;
 mod bevel;
+mod blend_shape;
+pub(crate) use blend_shape::ShapeInput;
 mod bone_deform;
-pub(crate) use bone_deform::BonePose;
+pub(crate) use bone_deform::{BoneInfluence, BonePose};
 mod bridge;
 mod cage;
 mod conversion;
@@ -22,6 +24,7 @@ mod shrinkwrap;
 mod smooth_mesh;
 mod solidify;
 mod spatial;
+pub(crate) use spatial::Tree as PointTree;
 mod subset;
 mod surface;
 mod triangles;
@@ -30,7 +33,6 @@ pub use cage::MeshDeform;
 pub use dissolve::{Dissolve, DissolveMode};
 pub use fill::Fill;
 pub use grid_fill::GridFill;
-pub(crate) use joined::bake_mesh;
 pub use laplacian::LaplacianSmooth;
 pub use merge::{Merge, MergeMode};
 pub use poke::{PokeCenter, PokeFaces};
@@ -48,18 +50,17 @@ use transfer::Transfer;
 
 use crate::{
     geometry::{Mesh, Primitive},
-    graph::{Attribute, Deformation, Element, Kind, Node, NodeId, Part, Scene},
+    graph::{
+        Attribute, Deformation, Element, Kind, ModelInputs, Node, NodeId, Part, Scene,
+        SelectionPart,
+    },
     obj::{ObjMesh, Polygon},
     viewport::MeshCache,
 };
 pub(crate) use cut::{Connectivity, Ring};
 use glam::{Vec2, Vec3};
 use serde::{Deserialize, Serialize};
-use std::{
-    cell::{Cell, RefCell},
-    collections::HashMap,
-    sync::Arc,
-};
+use std::{cell::RefCell, collections::HashMap, sync::Arc};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Method {
@@ -274,6 +275,7 @@ struct Entry {
     layers: Vec<Deformation>,
     kind: Kind,
     mask: Option<Mask>,
+    creases: Option<Box<[Option<SelectionPart>; 2]>>,
     output: Output,
 }
 
@@ -358,9 +360,9 @@ fn same_geometry(a: &[Part], b: &[Part]) -> bool {
 // Keep its generated geometry out of undo snapshots and project files.
 #[derive(Debug, Default)]
 pub struct ModelCache {
-    bake_history: Cell<Option<NodeId>>,
     conversions: RefCell<HashMap<NodeId, conversion::Cache>>,
     smoothing: RefCell<HashMap<NodeId, smooth_mesh::Cache>>,
+    blends: RefCell<HashMap<NodeId, blend_shape::Cache>>,
     skinning: RefCell<HashMap<NodeId, bone_deform::Cache>>,
     weights: RefCell<HashMap<NodeId, automatic_weights::Cache>>,
     wraps: RefCell<HashMap<NodeId, shrinkwrap::Cache>>,
@@ -371,20 +373,8 @@ pub struct ModelCache {
 }
 
 impl ModelCache {
-    // Baking also transfers fields on the geometry branch when the modifier's
-    // optional attributes input is disconnected. Track only this operation.
-    pub fn with_history<T>(&self, id: NodeId, evaluate: impl FnOnce() -> T) -> T {
-        let previous = self.bake_history.replace(Some(id));
-        let result = evaluate();
-        self.bake_history.set(previous);
-        result
-    }
-
-    fn tracking(&self, node: &Node) -> bool {
-        !node.attributes.is_empty() || self.bake_history.get() == Some(node.id)
-    }
-
     pub fn clear(&mut self) {
+        self.blends.get_mut().clear();
         self.skinning.get_mut().clear();
         self.weights.get_mut().clear();
         self.conversions.get_mut().clear();
@@ -397,6 +387,11 @@ impl ModelCache {
     }
 
     pub fn error(&self, id: NodeId, index: usize) -> Option<&'static str> {
+        if index == 0
+            && let Some(cache) = self.blends.borrow().get(&id)
+        {
+            return cache.error();
+        }
         if index == 0
             && let Some(cache) = self.skinning.borrow().get(&id)
         {
@@ -472,9 +467,14 @@ impl ModelCache {
         node: &Node,
         part: &mut Part,
         index: usize,
-        attribute: Option<(&Attribute, usize)>,
+        fields: &ModelInputs<'_>,
+        depth: usize,
     ) -> Result<Option<Arc<ObjMesh>>, &'static str> {
         let key = (node.id, index);
+        let attribute = match fields {
+            ModelInputs::Selection(mask) => mask.as_deref(),
+            ModelInputs::Creases(_) => None,
+        };
         let bypass = match node.kind {
             Kind::Subdivision(s) => s.levels == 0,
             Kind::LoopCut(c) => attribute.is_none() && c.part as usize != index + 1,
@@ -491,7 +491,7 @@ impl ModelCache {
             self.entries.borrow_mut().remove(&key);
             return Ok(None);
         }
-        let mask = if let Some((attribute, depth)) = attribute {
+        let mask = if let Some(attribute) = attribute {
             // Ignore joins downstream of this modifier when matching paths.
             let mut local = part.key.clone();
             local.slots.drain(..depth);
@@ -514,10 +514,24 @@ impl ModelCache {
         } else {
             None
         };
-        let tracking = self.tracking(node);
+        // Creases adjust the smoothing stencil. Unweighted parts still subdivide.
+        let creases = if let ModelInputs::Creases(inputs) = fields {
+            let mut local = part.key.clone();
+            local.slots.drain(..depth);
+            let weights = inputs.each_ref().map(|a| a.as_ref()?.parts.get(&local));
+            weights.iter().any(Option::is_some).then_some(weights)
+        } else {
+            None
+        };
+        let tracking = !node.attributes.is_empty();
         let mut cache = self.entries.borrow_mut();
         if !cache.get_mut(&key).is_some_and(|last| {
             last.mask == mask
+                && last
+                    .creases
+                    .as_deref()
+                    .map(|c| c.each_ref().map(Option::as_ref))
+                    == creases
                 && last.tracking == tracking
                 && last
                     .materials
@@ -526,7 +540,7 @@ impl ModelCache {
                 && last.reuse(part, &node.kind)
         }) {
             let multi = !part.material_ranges.is_empty();
-            let output = generate(part, node, mask.as_ref(), index, tracking || multi);
+            let output = generate(part, node, mask.as_ref(), creases, index, tracking || multi);
             let materials = output
                 .as_ref()
                 .ok()
@@ -543,6 +557,7 @@ impl ModelCache {
                     kind: node.kind.clone(),
                     output: cached_output(output, tracking),
                     mask,
+                    creases: creases.map(|fields| Box::new(fields.map(|p| p.cloned()))),
                 },
             );
         }
@@ -555,7 +570,14 @@ impl ModelCache {
     }
 }
 
-fn generate(part: &Part, node: &Node, mask: Option<&Mask>, index: usize, tracking: bool) -> Output {
+fn generate(
+    part: &Part,
+    node: &Node,
+    mask: Option<&Mask>,
+    creases: Option<[Option<&SelectionPart>; 2]>,
+    index: usize,
+    tracking: bool,
+) -> Output {
     let kind = &node.kind;
     // Check the final output before allocating any intermediate levels.
     if let Kind::Subdivision(s) = kind {
@@ -585,8 +607,22 @@ fn generate(part: &Part, node: &Node, mask: Option<&Mask>, index: usize, trackin
     match *kind {
         Kind::Subdivision(s) => {
             let mut transfer = Transfer::default();
+            let mut weights = creases.map(|c| subdivision::Creases::new(&mesh, c));
             for level in 0..s.levels {
-                let output = Arc::new(subdivision::step(&mesh, data.as_deref(), s.method)?);
+                let output = Arc::new(subdivision::step(
+                    &mesh,
+                    data.as_deref(),
+                    s.method,
+                    weights.as_ref(),
+                )?);
+                if let Some(current) = weights.take() {
+                    if level + 1 < s.levels {
+                        weights = Some(current.refined(mesh.vertices.len(), &output));
+                    }
+                    if tracking {
+                        transfer.creases.push(current);
+                    }
+                }
                 if level + 1 == s.levels {
                     return Ok(Generated {
                         transfer,

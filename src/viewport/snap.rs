@@ -76,7 +76,7 @@ impl Snapping {
 // Keep the initial evaluated mesh for the entire drag. Project it only when
 // geometry snapping becomes active, including when Ctrl turns it on mid-drag.
 pub struct SnapState {
-    mesh: Arc<Mesh>,
+    pub(super) mesh: Arc<Mesh>,
     picker: Option<Picker>,
     start: Pos2,
     source: Option<Vec3>,
@@ -94,6 +94,12 @@ impl SnapState {
             hit: None,
             mode: None,
         }
+    }
+
+    pub(super) fn invalidate(&mut self) {
+        self.picker = None;
+        self.source = None;
+        self.hit = None;
     }
 
     pub fn update(

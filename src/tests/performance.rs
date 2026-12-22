@@ -1,13 +1,14 @@
-//! Run with cargo test --release benchmark_grid -- --ignored --nocapture
+//! Run with cargo test --release benchmark_ -- --ignored --nocapture --test-threads=1
 //! Measures CPU frame preparation, excluding the GPU and presentation.
 use super::*;
 use crate::{
     curve::{Curve, Point},
+    geometry::splines::{Spline, SplineType},
     graph::MathOperation,
 };
 use std::{io::Write, time::Instant};
 
-fn measure(label: &str, trials: usize, mut run: impl FnMut()) {
+pub(crate) fn measure(label: &str, trials: usize, mut run: impl FnMut()) {
     run();
     let mut samples: Vec<_> = (0..trials)
         .map(|_| {
@@ -21,6 +22,45 @@ fn measure(label: &str, trials: usize, mut run: impl FnMut()) {
         "{label}: {:.3} ms median ({trials} trials)",
         samples[trials / 2].as_secs_f64() * 1000.
     );
+}
+
+pub(crate) fn long_nurbs() -> Spline {
+    let mut s = Spline::new(SplineType::Nurbs);
+    s.resolution = 64;
+    s.points.resize(1024, s.points[0].clone());
+    for (i, p) in s.points.iter_mut().enumerate() {
+        p.position = [i as f32 * 0.01, 0., (i as f32 * 0.1).sin()];
+    }
+    s
+}
+
+#[test]
+#[ignore = "release performance measurements"]
+fn benchmark_graph_and_branches() {
+    use crate::geometry::splines::Curve as Group;
+    use crate::graph::{BranchPosition, SplineBranch};
+    let mut g = Graph::empty();
+    let mut c = Group::default();
+    c.push(long_nurbs());
+    c.add(SplineType::Polyline);
+    let group = g.add(Kind::Curve(c), None);
+    let scene = g.evaluate_node(group);
+    g.get_mut(group).unwrap().branches.push(SplineBranch {
+        parent: (&scene.parts[0].key).into(),
+        child: (&scene.parts[1].key).into(),
+        end: false,
+        position: BranchPosition::Percent(61.2),
+    });
+    measure("NURBS branch evaluation", 51, || {
+        std::hint::black_box(g.evaluate_node(group));
+    });
+    let mut source = g.add(Kind::Source(Primitive::CUBE), None);
+    for _ in 0..800 {
+        source = g.add(Kind::Material(Default::default()), Some(source));
+    }
+    measure("800-node graph evaluation", 51, || {
+        std::hint::black_box(g.evaluate_node(source));
+    });
 }
 
 #[test]
@@ -132,4 +172,19 @@ fn benchmark_grid() {
         h.studio.graph.models.clear();
         h.frame(vec![]);
     });
+    for (label, stride) in [("sparse scalar math", 100), ("dense scalar math", 1)] {
+        let g = &mut h.studio.graph;
+        let entries: Vec<_> = values.iter().copied().step_by(stride).collect();
+        let input = filters::attribute(g, source, Element::Vertex, &entries);
+        let (ty, settings) = crate::graph::Preset::Scalar.spec();
+        g.attribute_mut(input).unwrap().configure(ty, settings);
+        let math = g.add(Kind::AttributeMath(MathOperation::Add.into()), Some(input));
+        measure(label, 21, || {
+            let Kind::AttributeMath(s) = &mut g.get_mut(math).unwrap().kind else {
+                unreachable!()
+            };
+            s.values[1] += 0.001;
+            std::hint::black_box(g.evaluated_attribute(math).unwrap());
+        });
+    }
 }

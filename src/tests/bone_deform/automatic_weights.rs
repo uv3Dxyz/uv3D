@@ -181,7 +181,7 @@ fn parent_rest_space_and_disconnected_parts_are_independent() {
 }
 
 #[test]
-fn typed_group_and_exposed_fields_survive_transfer_rename_copy_bake_and_reload() {
+fn typed_group_and_exposed_fields_survive_transfer_rename_copy_and_reload() {
     let mut g = Graph::empty();
     let mesh = g.add(Kind::Source(Primitive::CUBE), None);
     let bone = bone(&mut g, "Elbow", [0., 2., 0.]);
@@ -219,13 +219,7 @@ fn typed_group_and_exposed_fields_survive_transfer_rename_copy_bake_and_reload()
     let copied_pin = g.get(copy[2]).unwrap().outputs[0].id;
     assert_eq!(g.field_name(copied_pin), g.field_name(copy[1]));
     assert_eq!(bindings(&g, copy[0]).pairs[&copy[1]].member, copy[1]);
-    let baked = g.bake_mesh(&[skin]).unwrap();
-    let members = g.attribute_members(baked);
-    // Both the generated field and its inverted derivative are attached to the mesh.
-    assert_eq!(members.len(), 2);
-    assert_eq!(g.field_name(members[0]), "Joint");
-    assert_eq!(g.field_name(members[1]), g.field_name(filter));
-    assert_eq!(g.evaluated_attribute(members[0]).unwrap().count(), 8);
+    assert_eq!(g.evaluated_attribute(pin).unwrap().count(), 8);
     let saved = serde_json::to_vec(&g).unwrap();
     let mut restored: Graph = serde_json::from_slice(&saved).unwrap();
     restored.validate().unwrap();

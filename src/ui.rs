@@ -1,7 +1,10 @@
 use crate::graph::NodeId;
 use eframe::egui::*;
 
+mod brand;
 mod expression;
+mod logo;
+pub use logo::{draw_logo, window_icon};
 mod parameters;
 pub use expression::evaluate as evaluate_number;
 pub use parameters::{
@@ -62,7 +65,10 @@ pub const HOVER: Color32 = Color32::from_rgb(59, 62, 77);
 pub const TEXT: Color32 = Color32::from_rgb(234, 235, 243);
 pub const LABEL: Color32 = Color32::from_rgb(193, 196, 209);
 pub const MUTED: Color32 = Color32::from_rgb(149, 154, 174);
-pub const PURPLE: Color32 = Color32::from_rgb(176, 150, 255);
+pub const PURPLE: Color32 = {
+    let [r, g, b] = brand::ACCENT;
+    Color32::from_rgb(r, g, b)
+};
 pub const ACTIVE: Color32 = Color32::from_rgb(65, 55, 96);
 pub const MINT: Color32 = Color32::from_rgb(106, 221, 185);
 pub const BLUE: Color32 = Color32::from_rgb(115, 184, 255);
@@ -106,32 +112,6 @@ pub fn axis_buttons(
             FontId::proportional(14.),
             if active { BAR } else { col },
         );
-    }
-}
-
-pub fn window_icon() -> IconData {
-    let mut rgba = Vec::with_capacity(32 * 32 * 4);
-    for y in 0..32 {
-        for x in 0..32 {
-            let dx = (x as f32 - 15.5).abs();
-            let height = y as f32 + 0.67 * dx;
-            let color = if dx <= 14. && height < 29. && (height > 20. || (dx > 7. && height > 12.))
-            {
-                if x < 16 {
-                    PURPLE
-                } else {
-                    Color32::from_rgb(130, 100, 238)
-                }
-            } else {
-                Color32::TRANSPARENT
-            };
-            rgba.extend(color.to_array());
-        }
-    }
-    IconData {
-        width: 32,
-        height: 32,
-        rgba,
     }
 }
 
@@ -231,7 +211,12 @@ pub fn tool(ui: &Ui, at: Pos2, icon: Icon, help: &str, active: bool) -> Response
 }
 
 pub fn header(ui: &Ui, rect: Rect, icon: Icon, title: &str) -> Rect {
-    let head = Rect::from_min_size(rect.min, vec2(rect.width(), HEADER_H));
+    let height = if matches!(icon, Icon::Sliders) {
+        32.
+    } else {
+        HEADER_H
+    };
+    let head = Rect::from_min_size(rect.min, vec2(rect.width(), height));
     let p = ui.painter();
     p.rect_filled(head, 0, HEADER);
     p.hline(head.x_range(), head.bottom() - 0.5, Stroke::new(1., BORDER));
@@ -247,6 +232,7 @@ pub enum Icon {
     SelectBox,
     SelectCircle,
     SelectLasso,
+    ExposeKnots,
     Cube,
     Graph,
     Sliders,
@@ -281,6 +267,7 @@ pub enum Icon {
     ApplySubset,
     SurfaceDeform,
     MeshDeform,
+    BlendShape,
     Shrinkwrap,
     SmoothMesh,
     LaplacianSmooth,
@@ -290,6 +277,7 @@ pub enum Icon {
     Eye,
     Hidden,
     Magnet,
+    Proportional,
     Overlays,
     Grid,
     Xray,
@@ -327,6 +315,11 @@ impl Icon {
             );
         };
         match self {
+            Self::Proportional => {
+                circle(0., 0., 9.);
+                circle(0., 0., 5.5);
+                p.circle_filled(at, 2.4 * scale, color);
+            }
             Self::Brush => {
                 path(&[(-5., 1.), (6., -9.), (9., -6.), (-1., 5.), (-5., 1.)]);
                 path(&[
@@ -375,6 +368,13 @@ impl Icon {
                 p.line(points, stroke);
                 circle(-3., 4.5, 2.);
                 path(&[(-4., 6.), (-3., 8.), (2., 9.), (6., 7.)]);
+            }
+            Self::ExposeKnots => {
+                path(&[(-9., 7.), (-2., -4.)]);
+                path(&[(2., -4.), (9., 7.)]);
+                path(&[(0., -10.), (4., -6.), (0., -2.), (-4., -6.), (0., -10.)]);
+                circle(-9., 7., 1.8);
+                circle(9., 7., 1.8);
             }
             Self::Overlays => {
                 p.circle_filled(pos(-3., 2.), 6. * scale, color);
@@ -647,6 +647,13 @@ impl Icon {
                     let y = if x == 0. { -1. } else { 1. };
                     path(&[(x, -7.), (x, y)]);
                     path(&[(x - 2., y - 2.), (x, y), (x + 2., y - 2.)]);
+                }
+            }
+            Self::BlendShape => {
+                path(&[(-9., -5.), (1., -5.), (1., 5.), (-9., 5.), (-9., -5.)]);
+                path(&[(-2., 6.), (4., -7.), (10., 6.), (-2., 6.)]);
+                for (x, y) in [(-9., -5.), (4., -7.), (10., 6.)] {
+                    p.circle_filled(pos(x, y), 1.4 * scale, color);
                 }
             }
             Self::MeshDeform => {

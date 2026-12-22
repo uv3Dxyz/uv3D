@@ -19,6 +19,48 @@ fn load(g: &mut Graph, dir: &std::path::Path, contents: &str) -> NodeId {
 }
 
 #[test]
+fn vertex_only_objects_can_be_picked_and_hidden_in_a_mixed_scene() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = transforms::cube();
+    h.studio.graph = Graph::empty();
+    h.studio.selected.clear();
+    let source = load(
+        &mut h.studio.graph,
+        dir.path(),
+        "v 0 0 0.3\nv 1 0 1\nv 2 0 2\n",
+    );
+    let center = h.rect("orbit").center();
+    h.frame(vec![Event::PointerMoved(center)]);
+    h.click(center);
+    assert_eq!(h.studio.selected, [source]);
+    let shape = h.studio.graph.evaluate_node(source).parts[0].shape.clone();
+    let mut mesh = crate::geometry::Mesh::join(&[Primitive::CUBE, shape.clone(), shape]);
+    assert_eq!(mesh.point_clouds, [8..11, 11..14]);
+    mesh.hidden.vertices = vec![false; 11];
+    mesh.hidden.vertices[0] = true;
+    mesh.hidden.vertices[9] = true;
+    assert_eq!(mesh.visible_copy().point_clouds, [7..9, 9..12]);
+}
+
+#[test]
+fn high_valence_and_sparse_edges_keep_first_seen_order_and_direction() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut g = Graph::empty();
+    let vertices = "v 0 0 0\n".repeat(24);
+    let text = vertices + "l 2 1 3 1 4 1 5 1 6 1 7 1\nl 24 23 24\n";
+    let source = load(&mut g, dir.path(), &text);
+    let scene = g.evaluate_node(source);
+    let Primitive::Obj(Some(data)) = &scene.parts[0].shape else {
+        unreachable!()
+    };
+    assert_eq!(
+        data.topology.edges,
+        [[1, 0], [0, 2], [0, 3], [0, 4], [0, 5], [0, 6], [23, 22]]
+    );
+    assert_eq!(data.topology.edges, data.topology.loose);
+}
+
+#[test]
 fn obj_menu_and_embedded_geometry_survive_a_missing_or_invalid_file() {
     let dir = tempfile::tempdir().unwrap();
     let input = dir.path().join("input.obj");
@@ -86,7 +128,7 @@ fn triangle_domains_use_three_distinct_corners_and_edges() {
 }
 
 #[test]
-fn obj_export_bakes_masks_and_world_transforms_and_offsets_joined_indices() {
+fn obj_export_applies_masks_and_world_transforms_and_offsets_joined_indices() {
     let dir = tempfile::tempdir().unwrap();
     let mut g = Graph::empty();
     let source = load(&mut g, dir.path(), MIXED);
@@ -218,6 +260,7 @@ fn invalid_obj_records_do_not_replace_the_last_successful_load() {
         "f 1/6 2 3",
         "f 1//2 2 3",
         "f 1 1 2",
+        "f 1 2 3 3",
         "f 1 2 3 \\",
     ] {
         fs::write(&path, format!("{MIXED}{invalid}")).unwrap();

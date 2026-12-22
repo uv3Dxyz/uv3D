@@ -4,7 +4,7 @@
 use super::{Attribute, CurvePrimitive, Graph, Node, NodeId, Primitive, Spline};
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 #[derive(Default, Debug)]
 pub(super) struct FilterCache(RefCell<Vec<Entry>>);
@@ -24,8 +24,9 @@ impl Entry {
                 node.id == source.id
                     && node.inputs == source.inputs
                     && node.attributes == source.attributes
+                    && node.branches == source.branches
                     && node.outputs == source.outputs
-                    && node.baked == source.baked
+                    && node.embedded == source.embedded
                     && (!(node.attribute() || node.bone())
                         || node.field_name() == source.field_name())
                     && node.kind == source.kind
@@ -93,8 +94,14 @@ impl FilterCache {
 // an unchanged curve. Each source and local slot shares a single control cage.
 #[derive(Debug, Default)]
 pub(super) struct SplineCache {
-    controls: RefCell<HashMap<(NodeId, Option<usize>), Primitive>>,
+    controls: RefCell<HashMap<(NodeId, Option<usize>), ControlCage>>,
     generated: RefCell<HashMap<NodeId, GeneratedSpline>>,
+}
+
+#[derive(Debug)]
+struct ControlCage {
+    source: Weak<Spline>,
+    shape: Primitive,
 }
 
 #[derive(Debug)]
@@ -125,19 +132,40 @@ impl SplineCache {
         (spline, shape)
     }
 
-    pub fn controls(&self, id: NodeId, slot: Option<usize>, s: &Spline) -> Primitive {
+    pub fn controls(&self, id: NodeId, slot: Option<usize>, s: &Arc<Spline>) -> Primitive {
         let mut entries = self.controls.borrow_mut();
-        if let Some(shape @ Primitive::Obj(Some(data))) = entries.get(&(id, slot))
-            && data
-                .positions
-                .iter()
-                .copied()
-                .eq(s.points.iter().map(|p| p.position))
-        {
-            return shape.clone();
+        if let Some(cage) = entries.get_mut(&(id, slot)) {
+            // Arc::make_mut detaches weak references, even for an otherwise
+            // unique spline. An unchanged allocation can skip the point scan.
+            if cage.source.as_ptr() == Arc::as_ptr(s) {
+                return cage.shape.clone();
+            }
+            if let Primitive::Obj(Some(data)) = &mut cage.shape
+                && data.positions.len() == s.points.len()
+            {
+                // The cage is a chain of loose edges determined by count alone.
+                if !data
+                    .positions
+                    .iter()
+                    .copied()
+                    .eq(s.points.iter().map(|p| p.position))
+                {
+                    for (dst, p) in Arc::make_mut(data).positions.iter_mut().zip(&s.points) {
+                        *dst = p.position;
+                    }
+                }
+                cage.source = Arc::downgrade(s);
+                return cage.shape.clone();
+            }
         }
         let shape = s.controls();
-        entries.insert((id, slot), shape.clone());
+        entries.insert(
+            (id, slot),
+            ControlCage {
+                source: Arc::downgrade(s),
+                shape: shape.clone(),
+            },
+        );
         shape
     }
 

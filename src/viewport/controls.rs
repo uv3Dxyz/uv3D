@@ -8,7 +8,7 @@ use eframe::egui::*;
 use glam::Vec3;
 use std::f32::consts::TAU;
 
-fn dropdown(ui: &Ui, at: Pos2, help: &'static str) -> Popup<'static> {
+pub(super) fn dropdown(ui: &Ui, at: Pos2, help: &'static str) -> Popup<'static> {
     let response = hit(
         ui,
         Rect::from_center_size(at + vec2(26., 0.), vec2(20., 28.)),
@@ -179,7 +179,7 @@ impl Settings {
             Icon::Down.draw(p, rect.right_center() - vec2(13., 0.), 14., LABEL);
             response
         };
-        let orientation = button(0., 87., self.orientation.name(), "Transform orientation");
+        let orientation = button(0., 77., self.orientation.name(), "Transform orientation");
         choice_shortcuts(
             ui,
             orientation.rect,
@@ -193,7 +193,7 @@ impl Settings {
                 ui.selectable_value(&mut self.orientation, mode, mode.name());
             }
         });
-        let pivot = button(92., 148., self.pivot.name(), "Transform pivot point");
+        let pivot = button(81., 130., self.pivot.name(), "Transform pivot point");
         choice_shortcuts(
             ui,
             pivot.rect,

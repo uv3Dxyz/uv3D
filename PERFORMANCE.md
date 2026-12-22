@@ -2,6 +2,31 @@
 
 The test mesh is a 300 × 300 grid of quads, with 90,601 vertices and 180,000 triangles. Timings are medians in milliseconds on the same Windows PC. Lower values are faster. The benchmark covers this scene and these operations. Larger assets, materials, non-manifold topology and different hardware can change the results.
 
+## Editing, graph evaluation and curve previews
+
+Run all three release benchmarks serially to keep them from competing for CPU time.
+
+```sh
+cargo test --locked --release benchmark_ -- --ignored --nocapture --test-threads=1
+```
+
+Each row compares the local baseline taken before optimizing that operation with the final release build. The benchmarks warm up once and report median CPU time. They exclude GPU uploads, drawing and presentation. The sections below document earlier runs with separate baselines.
+
+| Operation | Before (ms) | After (ms) | Samples |
+| --- | ---: | ---: | ---: |
+| Load grid OBJ | 14.761 | 11.284 | 9 |
+| Save grid OBJ | 9.539 | 8.298 | 9 |
+| Change a Math input and prepare its weight preview | 4.425 | 1.817 | 21 |
+| Slide a loop cut | 4.189 | 1.918 | 9 |
+| Rebuild Loop Cut and Subdivision | 62.543 | 43.508 | 7 |
+| Evaluate unbounded scalar Math, every 100th vertex supplied | 5.605 | 0.052 | 21 |
+| Evaluate unbounded scalar Math, all vertices supplied | 7.302 | 5.350 | 21 |
+| Evaluate a chain of 800 Material nodes | 0.103 | 0.010 | 51 |
+| Evaluate one NURBS branch attachment | 1.009 | 0.001 | 51 |
+| Prepare colored NURBS segments for rendering | 5.775 | 2.447 | 21 |
+
+The scalar tests change a constant operand and evaluate the resulting attribute without preparing a frame. The two NURBS tests use 1,024 controls and 64 samples per span. The attachment test places a polyline at 61.2% along the parent curve. The preview test rebuilds every colored segment. Times are rounded to the nearest microsecond.
+
 ## Loading and saving a geometry-only OBJ
 
 | Operation | uv3D before | uv3D after | Blender 5.3.1 |
@@ -42,6 +67,32 @@ The same release benchmark adds one Loop Cut after the masked Transform on the 9
 | Clear the modeling cache and rebuild both nodes | 49.886 | 7 |
 
 Changing Slide took 21.767 ms with a full ring and mesh rebuild on each change. Reusing the topology lets the node update the new positions and UVs directly. Changing the ring or cut count still requires a rebuild.
+
+## Live Vulkan GPU measurements
+
+On Windows, run this opt-in test with a Vulkan adapter that supports timestamps inside render passes. It opens a temporary window and closes after reading the results.
+
+```sh
+cargo test --locked --release live_vulkan_viewport -- --ignored --nocapture --test-threads=1
+```
+
+The test orbits three torus knots totaling 98,304 quads in an 1180 × 806 viewport with 4× MSAA and VSync off. The hardware was an NVIDIA GeForce RTX 4090 on driver 621.24. Timestamps bracket the viewport callback inside the running egui render pass. They exclude CPU work, buffer uploads, the rest of the interface and presentation.
+
+Each mode runs for 120 frames with the first 24 excluded. Results below are the median of three run medians. GPU clocks and other workloads can affect these numbers.
+
+| Viewport mode | Before (GPU ms) | After (GPU ms) |
+| --- | ---: | ---: |
+| Solid | 0.0430 | 0.0430 |
+| Selected object outline | 0.0666 | 0.0666 |
+| Wire overlay | 0.0676 | 0.0676 |
+| Selected vertices | 0.1219 | 0.1219 |
+| Selected edges | 0.1700 | 0.1577 |
+| Selected edges in X-ray | 0.3256 | 0.2970 |
+| Selected faces and centers in X-ray | 0.3912 | 0.3707 |
+
+The final phase changes 128 adjacent vertex weights each frame. Skipping unchanged 4 KiB blocks at each end of the buffer reduced the vertex transfer from 4.5 MiB to 8 KiB in this case. Median frame intervals stayed near 1.05 ms. Scattered changes can still span most of the buffer.
+
+After timing, the test reads pixels from the rendered window to verify that an orthographic close-up shows the front cube and a selected vertex-only object. The regular test suite also validates the shader and its buffer layouts without a GPU.
 
 ## Interactive Vulkan viewport
 

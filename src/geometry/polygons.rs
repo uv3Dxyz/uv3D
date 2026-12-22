@@ -13,6 +13,14 @@ pub struct Polygons {
 }
 
 impl Polygons {
+    pub(super) fn with_capacity(faces: usize, triangles: usize) -> Self {
+        Self {
+            corners: Vec::with_capacity(triangles + 2 * faces),
+            starts: Vec::with_capacity(faces),
+            triangle_faces: Vec::with_capacity(triangles),
+            has_ngons: false,
+        }
+    }
     pub fn len(&self) -> usize {
         self.starts.len()
     }

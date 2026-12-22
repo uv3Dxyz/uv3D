@@ -4,10 +4,17 @@ use super::*;
 use crate::geometry::splines::Spline;
 use glam::Quat;
 
-mod fields;
 mod sweep;
 
 type ResultOf<T> = Result<T, &'static str>;
+
+impl Kind {
+    pub const EXTRUDE_CURVE: Self = Self::ExtrudeCurve {
+        distance: 0.5,
+        direction: Direction::Normal,
+        fill_caps: false,
+    };
+}
 
 #[derive(Debug)]
 pub(super) struct Cache {
@@ -15,24 +22,7 @@ pub(super) struct Cache {
     kind: Kind,
     profile_start: Option<usize>,
     mask: ResultOf<Option<Attribute>>,
-    result: ResultOf<Vec<OutputPart>>,
-}
-
-#[derive(Debug)]
-struct OutputPart {
-    part: Part,
-    // Source indices for transferring fields when the result is baked.
-    source: usize,
-    mapping: Mapping,
-}
-
-#[derive(Debug)]
-enum Mapping {
-    Chain(Vec<u32>),
-    Sweep {
-        profile: Option<usize>,
-        width: usize,
-    },
+    result: ResultOf<Vec<Part>>,
 }
 
 impl Cache {
@@ -46,10 +36,11 @@ impl ModelCache {
         &self,
         node: &Node,
         owner: NodeId,
-        inputs: Vec<Part>,
+        mut inputs: Vec<Part>,
         path_count: usize,
         mask: ResultOf<Option<&Attribute>>,
     ) -> Vec<Part> {
+        Scene::resolve_branches(&mut inputs);
         let profile_start = (matches!(node.kind, Kind::CurveToMesh { .. })
             && node.inputs[1].is_some())
         .then_some(path_count);
@@ -61,6 +52,7 @@ impl ModelCache {
                 && same_geometry(&c.inputs, &inputs)
                 && c.inputs.iter().zip(&inputs).all(|(a, b)| {
                     a.spline == b.spline
+                        && a.branch == b.branch
                         && a.material == b.material
                         && a.material_ranges == b.material_ranges
                 })
@@ -70,6 +62,11 @@ impl ModelCache {
                 Kind::CurveToMesh { fill_caps } => {
                     sweep::build(node.id, &inputs, profile_start, fill_caps)
                 }
+                Kind::ExtrudeCurve {
+                    distance,
+                    direction,
+                    fill_caps,
+                } => sweep::extrude(node.id, &inputs, distance, direction, fill_caps),
                 _ => unreachable!(),
             };
             caches.insert(
@@ -88,8 +85,8 @@ impl ModelCache {
         };
         result
             .iter()
-            .map(|out| {
-                let mut p = out.part.clone();
+            .cloned()
+            .map(|mut p| {
                 p.owner = owner;
                 p
             })
@@ -97,7 +94,7 @@ impl ModelCache {
     }
 }
 
-fn trace(id: NodeId, inputs: &[Part], mask: Option<&Attribute>) -> ResultOf<Vec<OutputPart>> {
+fn trace(id: NodeId, inputs: &[Part], mask: Option<&Attribute>) -> ResultOf<Vec<Part>> {
     if inputs.is_empty() {
         return Err("Connect a mesh to convert its edges.");
     }
@@ -195,11 +192,7 @@ fn trace(id: NodeId, inputs: &[Part], mask: Option<&Attribute>) -> ResultOf<Vec<
                     let mut curve =
                         Part::new(id, id, vec![index, first], spline.controls(), material);
                     curve.spline = Some(Arc::new(spline));
-                    output.push(OutputPart {
-                        part: curve,
-                        source: index,
-                        mapping: Mapping::Chain(vertices),
-                    });
+                    output.push(curve);
                 }
             }
         }

@@ -1,6 +1,6 @@
 //! Typed filter path. Keep the dense f32 evaluator for ordinary weight graphs.
 use super::*;
-use crate::graph::{MeshKey, Value};
+use crate::graph::Value;
 use smallvec::SmallVec;
 
 fn input<'a>(
@@ -71,6 +71,31 @@ fn pointwise(node: &Node, output: &Attribute, args: [Value; 2]) -> Value {
     })
 }
 
+// Where both inputs are absent, the result is the output's default. Merge
+// the sorted overrides so each stored value is read at most once.
+fn overrides<'a>(
+    parts: [Option<&'a SelectionPart>; 2],
+    defaults: &'a [Value; 2],
+) -> impl Iterator<Item = (u32, [Value; 2])> + 'a {
+    let mut streams = parts.map(|part| {
+        part.into_iter()
+            .flat_map(SelectionPart::typed_entries)
+            .peekable()
+    });
+    std::iter::from_fn(move || {
+        let index = streams
+            .iter_mut()
+            .filter_map(|s| s.peek().map(|p| p.0))
+            .min()?;
+        let values = std::array::from_fn(|i| {
+            streams[i]
+                .next_if(|p| p.0 == index)
+                .map_or_else(|| defaults[i].clone(), |(_, v)| v)
+        });
+        Some((index, values))
+    })
+}
+
 impl Attribute {
     pub(crate) fn filtered_fields(
         scene: &Scene,
@@ -79,7 +104,18 @@ impl Attribute {
         domains: &HashMap<NodeId, Element>,
         constants: &HashMap<NodeId, f32>,
     ) -> Result<Self, &'static str> {
-        let mesh = MeshCache::default().update(scene, None);
+        let needs_mesh = order.iter().any(|n| {
+            domains[&n.id] != Element::Vertex
+                || matches!(n.kind, Kind::SmoothAttribute(_))
+                || n.kind
+                    .attribute_data()
+                    .is_some_and(|a| a.individual_pivot.is_some())
+        });
+        let mesh = if needs_mesh {
+            MeshCache::default().update(scene, None)
+        } else {
+            Default::default()
+        };
         let mut fields = HashMap::<NodeId, Self>::new();
         let mut remaining = HashMap::<NodeId, usize>::new();
         for n in order.iter().filter(|n| n.kind.attribute_filter()) {
@@ -94,41 +130,46 @@ impl Attribute {
             }
             let domain = domains[&node.id];
             let mut out = result_type(node, &fields, domain)?;
-            let source = input(node, 0, &fields)
-                .or_else(|| input(node, 1, &fields))
-                .unwrap();
-            let args = |key: Option<(&MeshKey, u32)>| {
-                [0, 1].map(|slot| {
-                    if let Some(f) = input(node, slot, &fields) {
-                        return key.map_or_else(
-                            || f.settings.default_value.clone(),
-                            |(key, i)| f.field(key, i),
-                        );
-                    }
-                    let fallback = if let Kind::AttributeMath(s) = &node.kind {
-                        s.values[slot]
-                    } else {
-                        0.
-                    };
-                    Value::from(
-                        node.inputs
-                            .get(slot)
-                            .copied()
-                            .flatten()
-                            .and_then(|id| constants.get(&id).copied())
-                            .unwrap_or(fallback),
-                    )
-                })
-            };
-            if !matches!(
+            let inputs = [0, 1].map(|slot| input(node, slot, &fields));
+            let source = inputs[0].or(inputs[1]).unwrap();
+            let defaults = [0, 1].map(|slot| {
+                if let Some(f) = inputs[slot] {
+                    return f.settings.default_value.clone();
+                }
+                let fallback = if let Kind::AttributeMath(s) = &node.kind {
+                    s.values[slot]
+                } else {
+                    0.
+                };
+                Value::from(
+                    node.inputs
+                        .get(slot)
+                        .copied()
+                        .flatten()
+                        .and_then(|id| constants.get(&id).copied())
+                        .unwrap_or(fallback),
+                )
+            });
+            let local = !matches!(
                 node.kind,
                 Kind::SmoothAttribute(_) | Kind::ConvertAttribute(_)
-            ) {
-                out.settings.default_value = pointwise(node, &out, args(None));
+            );
+            if local {
+                out.settings.default_value = pointwise(node, &out, defaults.clone());
             }
             for r in ranges(scene) {
                 let key = &r.part.key;
                 let n = r.len(domain);
+                if local {
+                    let parts = inputs.map(|a| a.and_then(|a| a.parts.get(key)));
+                    let entries = overrides(parts, &defaults)
+                        .take_while(|(i, _)| (*i as usize) < n)
+                        .map(|(i, args)| (i, pointwise(node, &out, args)));
+                    if let Some(data) = SelectionPart::from_field(r, &mesh, &out, entries) {
+                        out.parts.insert(key.clone(), data);
+                    }
+                    continue;
+                }
                 let mut values = Vec::with_capacity(n);
                 match node.kind {
                     Kind::ConvertAttribute(_) if source.domain != domain => {
@@ -167,8 +208,7 @@ impl Attribute {
                     Kind::ConvertAttribute(_) => {
                         values.extend((0..n as u32).map(|i| source.field(key, i)))
                     }
-                    _ => values
-                        .extend((0..n as u32).map(|i| pointwise(node, &out, args(Some((key, i)))))),
+                    _ => unreachable!(),
                 }
                 let entries = values.into_iter().enumerate().map(|(i, v)| (i as u32, v));
                 if let Some(data) = SelectionPart::from_field(r, &mesh, &out, entries) {

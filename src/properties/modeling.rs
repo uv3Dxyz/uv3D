@@ -512,6 +512,11 @@ pub(super) fn properties(
                 0..=MAX_LEVELS,
                 (0.05, 0, ""),
             );
+            ui.weak(if s.method == Method::Simple {
+                "Simple keeps the original shape and ignores crease weights."
+            } else {
+                "Connect Vertex Crease or Edge Crease to the round orange inputs. Use 0 for smooth and 1 for sharp."
+            });
         }),
         Kind::LoopCut(c) => section(ui, "Loop cut", |ui| {
             fields.property_number(ui, "Cuts", &mut c.cuts, 1, 1..=MAX_CUTS, (0.05, 0, ""));
@@ -634,6 +639,35 @@ pub(super) fn properties(
         if input.parts.is_empty() {
             ui.colored_label(MUTED, "Connect a mesh to the green input.");
             return;
+        }
+        if matches!(node.kind, Kind::Subdivision(s) if s.method == Method::CatmullClark && s.levels > 0)
+        {
+            for (slot, label) in [(1, "Vertex Crease"), (2, "Edge Crease")] {
+                match graph.subdivision_crease(node, slot) {
+                    Ok(Some(a)) => {
+                        let field = property(ui, label);
+                        right(
+                            ui.painter(),
+                            field.right_center(),
+                            format!("{} weighted", a.count()),
+                            14.,
+                            TEXT,
+                        );
+                        if !a.parts.is_empty()
+                            && !input.parts.iter().any(|p| a.parts.contains_key(&p.key))
+                        {
+                            ui.colored_label(
+                                PINK,
+                                "The crease weights no longer match the input geometry.",
+                            );
+                        }
+                    }
+                    Err(message) => {
+                        ui.colored_label(PINK, format!("{label} · {message}"));
+                    }
+                    Ok(None) => {}
+                }
+            }
         }
         let mask = match graph.modifier_mask(node) {
             Ok(m) => m,

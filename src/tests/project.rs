@@ -7,6 +7,24 @@ use serde_json::json;
 use std::fs;
 
 #[test]
+fn node_lookup_handles_deleted_ids_and_reordered_nodes() {
+    let mut g = Graph::empty();
+    let ids: Vec<_> = (0..45)
+        .map(|_| g.add(Kind::Source(Primitive::CUBE), None))
+        .collect();
+    g.remove(&[ids[0], ids[20]]);
+    for _ in 0..2 {
+        assert!(g.get(ids[0]).is_none());
+        assert!(g.get_mut(ids[20]).is_none());
+        for &id in &ids[21..] {
+            assert_eq!(g.get(id).unwrap().id, id);
+            assert_eq!(g.get_mut(id).unwrap().id, id);
+        }
+        g.nodes.reverse();
+    }
+}
+
+#[test]
 fn unique_names_survive_group_duplicates_and_reuse_available_suffixes() {
     let mut g = Graph::default();
     let cube = g.add(Kind::Source(Primitive::CUBE), None);
@@ -420,6 +438,23 @@ fn new_project_prompts_and_opens_a_blank_graph_after_save() {
     h.key(Key::N, Modifiers::CTRL);
     assert!(h.studio.graph.nodes.is_empty());
     assert!(h.studio.project.pending.is_none());
+}
+
+#[test]
+fn explorer_opens_the_requested_project_at_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Café model.UV");
+    let mut saved = transforms::cube();
+    saved.studio.save_project(&path).unwrap();
+    let mut studio = Studio::default();
+    let action = ProjectAction::startup(path.clone().into_os_string()).unwrap();
+    studio.project_action(action, &Context::default());
+    assert_eq!(studio.project.path.as_ref(), Some(&path));
+    assert_eq!(studio.graph, saved.studio.graph);
+    assert!(!studio.dirty());
+    assert!(ProjectAction::startup("legacy.uv3d".into()).is_some());
+    assert!(ProjectAction::startup("other.obj".into()).is_none());
+    assert!(ProjectAction::startup("--help".into()).is_none());
 }
 
 #[test]

@@ -3,6 +3,9 @@ use glam::{Vec3, Vec4};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
+mod knots;
+pub(crate) use knots::KnotInsertion;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CurveDomain {
     Point,
@@ -21,6 +24,7 @@ impl CurveDomain {
 #[derive(Clone, Copy)]
 pub enum ControlEdit {
     Insert(u32),
+    InsertRange { first: u32, count: u32 },
     Remove(u32),
     RemoveSpline,
 }
@@ -28,7 +32,10 @@ pub enum ControlEdit {
 impl ControlEdit {
     pub fn remap(self, index: u32) -> Option<u32> {
         match self {
-            Self::Insert(i) => Some(index + u32::from(index >= i)),
+            Self::Insert(i) => index.checked_add(u32::from(index >= i)),
+            Self::InsertRange { first, count } => {
+                index.checked_add(if index >= first { count } else { 0 })
+            }
             Self::Remove(i) if i != index => Some(index - u32::from(index > i)),
             _ => None,
         }
@@ -123,6 +130,12 @@ pub struct Spline {
     pub cyclic: bool,
     pub degree: u32,
     pub resolution: u32,
+    // Control indices of NURBS knots with full degree multiplicity.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub corners: Vec<u32>,
+    // Distinct knot values, including the end of the period. Empty is uniform.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub breaks: Vec<f32>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -135,15 +148,15 @@ pub struct Curve {
 }
 
 impl Curve {
-    pub fn push_baked(&mut self, spline: Spline, material: crate::graph::Material) {
-        self.materials.insert(self.next, material);
-        self.splines.push((self.next, Arc::new(spline)));
-        self.next += 1;
+    pub fn add(&mut self, kind: SplineType) {
+        self.push(Spline::new(kind));
     }
 
-    pub fn add(&mut self, kind: SplineType) {
-        self.splines.push((self.next, Arc::new(Spline::new(kind))));
+    pub fn push(&mut self, spline: Spline) -> usize {
+        let slot = self.next;
+        self.splines.push((slot, Arc::new(spline)));
         self.next += 1;
+        slot
     }
 
     pub fn valid(&self) -> bool {
@@ -195,6 +208,8 @@ impl Spline {
             cyclic: false,
             degree: 3,
             resolution: 16,
+            corners: Vec::new(),
+            breaks: Vec::new(),
         }
     }
 
@@ -212,6 +227,8 @@ impl Spline {
             kind: SplineType::Polyline,
             cyclic,
             resolution: 1,
+            corners: Vec::new(),
+            breaks: Vec::new(),
             degree: 3.min(points.len().saturating_sub(1) as u32),
             points,
         }
@@ -235,6 +252,7 @@ impl Spline {
         (2..=self.point_limit()).contains(&self.points.len())
             && (1..=self.max_degree()).contains(&self.degree)
             && (1..=Self::MAX_RESOLUTION).contains(&self.resolution)
+            && self.valid_corners()
             && self.points.iter().all(|p| {
                 (0.001..=1000.).contains(&p.weight)
                     && [p.position, p.left, p.right]
@@ -259,14 +277,7 @@ impl Spline {
         if self.kind == SplineType::Polyline {
             return n;
         }
-        let spans = if self.cyclic {
-            n
-        } else if self.kind == SplineType::Bezier {
-            n - 1
-        } else {
-            n - self.degree as usize
-        };
-        spans * self.resolution as usize + usize::from(!self.cyclic)
+        self.spans() * self.resolution as usize + usize::from(!self.cyclic)
     }
 
     pub fn sample_field(&self, values: impl Iterator<Item = f32>) -> Vec<f32> {
@@ -285,6 +296,73 @@ impl Spline {
         self.sample_field(values.iter().map(|p| p.weight))
     }
 
+    pub fn sample_colors(&self, values: &[super::Vertex]) -> Vec<Vec3> {
+        let rgb: Vec<_> = values
+            .iter()
+            .map(|v| {
+                let [r, g, b, _] = v.preview;
+                Vec3::new(r as f32, g as f32, b as f32)
+            })
+            .collect();
+        self.evaluate(&rgb, false)
+    }
+
+    // Branch attachments interpolate the displayed segments. Evaluate only
+    // the requested segment endpoints, using the same basis as the viewport.
+    pub(crate) fn path_sampler<'a>(
+        &'a self,
+        deformed: Option<&'a [Vec3]>,
+    ) -> impl Fn(usize) -> Vec3 + 'a {
+        let knots = self.custom_knots();
+        let steps = self.resolution as usize;
+        let end = self.mesh_vertex_count() - usize::from(!self.cyclic);
+        let control = move |i: usize| match deformed {
+            Some(points) => points[i],
+            None => self.points[i].position.into(),
+        };
+        move |i| {
+            let i = if self.cyclic && i == end { 0 } else { i };
+            if i == end {
+                return control(self.points.len() - 1);
+            }
+            if self.kind == SplineType::Polyline {
+                return control(i);
+            }
+            let span = i / steps;
+            let start = knots.as_ref().map_or(span, |k| k.starts[span]);
+            self.sample_in_span(
+                control,
+                start,
+                (i % steps) as f32 / steps as f32,
+                knots.as_ref(),
+                true,
+            )
+        }
+    }
+
+    fn sample_in_span(
+        &self,
+        control: impl Fn(usize) -> Vec3,
+        start: usize,
+        t: f32,
+        knots: Option<&knots::Knots>,
+        geometry: bool,
+    ) -> Vec3 {
+        if self.kind != SplineType::Bezier {
+            return self.de_boor(control, start, t, knots);
+        }
+        let end = (start + 1) % self.points.len();
+        let a = control(start);
+        let d = control(end);
+        if !geometry {
+            return a.lerp(d, t);
+        }
+        let b = a + Vec3::from(self.points[start].right);
+        let c = d + Vec3::from(self.points[end].left);
+        let u = 1. - t;
+        a * (u * u * u) + b * (3. * u * u * t) + c * (3. * u * t * t) + d * (t * t * t)
+    }
+
     fn evaluate(&self, controls: &[Vec3], geometry: bool) -> Vec<Vec3> {
         let n = controls.len();
         if n != self.points.len() || n < 2 {
@@ -297,34 +375,15 @@ impl Spline {
             }
             return line;
         }
-        let degree = self.degree as usize;
         let steps = self.resolution as usize;
-        let spans = if self.cyclic {
-            n
-        } else if self.kind == SplineType::Bezier {
-            n - 1
-        } else {
-            n - degree
-        };
+        let spans = self.spans();
+        let knots = self.custom_knots();
         let mut path = Vec::with_capacity(spans * steps + 1);
         for span in 0..spans {
+            let start = knots.as_ref().map_or(span, |k| k.starts[span]);
             for j in 0..steps {
                 let t = j as f32 / steps as f32;
-                path.push(if self.kind == SplineType::Bezier {
-                    let end = (span + 1) % n;
-                    let a = controls[span];
-                    if !geometry {
-                        path.push(a.lerp(controls[end], t));
-                        continue;
-                    }
-                    let b = a + Vec3::from(self.points[span].right);
-                    let d = controls[end];
-                    let c = d + Vec3::from(self.points[end].left);
-                    let u = 1. - t;
-                    a * (u * u * u) + b * (3. * u * u * t) + c * (3. * u * t * t) + d * (t * t * t)
-                } else {
-                    self.de_boor(controls, span, t)
-                });
+                path.push(self.sample_in_span(|i| controls[i], start, t, knots.as_ref(), geometry));
             }
         }
         path.push(if self.cyclic {
@@ -335,13 +394,25 @@ impl Spline {
         path
     }
 
-    // Uniform knots, clamped for open paths and periodic for closed paths.
+    // Skip zero-width spans at repeated knots. Ordinary uniform splines can
+    // still compute knot values directly without storing a vector.
     // Evaluate rational splines in homogeneous coordinates before projecting.
-    fn de_boor(&self, controls: &[Vec3], span: usize, t: f32) -> Vec3 {
+    fn de_boor(
+        &self,
+        control: impl Fn(usize) -> Vec3,
+        span: usize,
+        t: f32,
+        knots: Option<&knots::Knots>,
+    ) -> Vec3 {
         let p = self.degree as usize;
-        let n = controls.len();
-        let knot = |i: usize| if self.cyclic { i } else { i.clamp(p, n) } as f32;
-        let u = (span + p) as f32 + t;
+        let n = self.points.len();
+        let knot = |i: usize| match knots {
+            Some(k) => k.values[i],
+            None if self.cyclic => i as f32,
+            None => i.clamp(p, n) as f32,
+        };
+        let lo = knot(span + p);
+        let u = lo + t * (knot(span + p + 1) - lo);
         let mut d = [Vec4::ZERO; Self::MAX_DEGREE as usize + 1];
         for (i, v) in d[..=p].iter_mut().enumerate() {
             let idx = (span + i) % n;
@@ -350,7 +421,7 @@ impl Spline {
             } else {
                 1.
             };
-            *v = controls[idx].extend(1.) * w;
+            *v = control(idx).extend(1.) * w;
         }
         for r in 1..=p {
             for i in (r..=p).rev() {

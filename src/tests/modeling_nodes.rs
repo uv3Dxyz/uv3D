@@ -10,6 +10,7 @@ mod bridge;
 mod cage;
 mod cleanup;
 mod corrective;
+mod creases;
 mod fill;
 mod grid_fill;
 mod laplacian;
@@ -34,6 +35,30 @@ fn loop_cut(cuts: u32, slide: f32) -> Kind {
         slide,
         ..Default::default()
     })
+}
+
+#[test]
+fn sliding_a_loop_reuses_topology_and_matches_a_fresh_mesh() {
+    let mut g = Graph::empty();
+    let cube = g.add(Kind::Source(Primitive::CUBE), None);
+    let cut = g.add(loop_cut(1, 0.), Some(cube));
+    let mut cache = MeshCache::default();
+    let first = cache.update(&g.evaluate_node(cut), None);
+    g.get_mut(cut).unwrap().kind = loop_cut(1, 0.5);
+    let scene = g.evaluate_node(cut);
+    let slid = cache.update(&scene, None);
+    let fresh = MeshCache::default().update(&scene, None);
+    assert!(Arc::ptr_eq(&first.edges, &slid.edges));
+    assert!(Arc::ptr_eq(&first.faces, &slid.faces));
+    assert_ne!(
+        first.vertices.last().unwrap().position,
+        slid.vertices.last().unwrap().position
+    );
+    assert_eq!(slid.vertices.len(), fresh.vertices.len());
+    for (a, b) in slid.vertices.iter().zip(&fresh.vertices) {
+        assert_eq!(a.position, b.position);
+        assert_eq!(a.normal, b.normal);
+    }
 }
 
 fn counts(g: &Graph, id: NodeId) -> [usize; 3] {
@@ -200,9 +225,13 @@ fn non_manifold_cut_does_not_leave_a_partial_ring() {
     );
     let cut = g.add(loop_cut(2, 0.), Some(src));
     let mut before = g.evaluate_node(src);
-    let result = g
-        .models
-        .evaluate(g.get(cut).unwrap(), &mut before.parts[0], 0, None);
+    let result = g.models.evaluate(
+        g.get(cut).unwrap(),
+        &mut before.parts[0],
+        0,
+        &graph::ModelInputs::Selection(None),
+        0,
+    );
     assert!(result.unwrap_err().contains("non-manifold"));
     assert!(Arc::ptr_eq(&output(&g, src), &output(&g, cut)));
 }
@@ -302,7 +331,10 @@ fn menus_expose_methods_numeric_fields_and_active_edge() {
     h.key(Key::Backspace, Modifiers::NONE);
     assert_eq!(counts(&h.studio.graph, cut), [12, 20, 10]);
     let sub = h.add("Subdivision");
-    assert_eq!(h.studio.graph.get(sub).unwrap().inputs, [Some(cut)]);
+    assert_eq!(
+        h.studio.graph.get(sub).unwrap().inputs,
+        [Some(cut), None, None]
+    );
     h.click(h.label("Catmull-Clark"));
     h.click(h.label("Simple"));
     assert_eq!(
@@ -435,9 +467,13 @@ fn reject_invalid_parameters_and_skip_oversized_refinement() {
     let src = g.add(Kind::Source(Primitive::Tube(Tube::KNOT)), None);
     let node = g.add(subdivide(Method::Simple, 6), Some(src));
     let mut before = g.evaluate_node(src);
-    let result = g
-        .models
-        .evaluate(g.get(node).unwrap(), &mut before.parts[0], 0, None);
+    let result = g.models.evaluate(
+        g.get(node).unwrap(),
+        &mut before.parts[0],
+        0,
+        &graph::ModelInputs::Selection(None),
+        0,
+    );
     assert!(result.unwrap_err().contains("buffer limit"));
     assert_eq!(g.evaluate_node(node).counts(), before.counts());
     for bad in [

@@ -2,6 +2,9 @@ use super::*;
 use crate::geometry::splines::{ControlEdit, Curve, CurvePrimitive, Spline, SplineType};
 use std::sync::Arc;
 
+mod branches;
+pub(super) use branches::branches;
+
 pub(super) fn primitive(ui: &mut Ui, fields: &mut Parameters, primitive: &mut CurvePrimitive) {
     match primitive {
         CurvePrimitive::Circle { radius, resolution } => section(ui, "Geometry", |ui| {
@@ -31,44 +34,94 @@ pub(super) fn show(
     ui: &mut Ui,
     fields: &mut Parameters,
     graph: &mut Graph,
-    objects: &Objects,
+    objects: &mut Objects,
     id: NodeId,
 ) {
     // Follow viewport picks, but allow browsing the other points in the inspector.
-    let picked = objects.active_control(graph, id);
+    let scene = if objects.editing(id) || matches!(graph.get(id).unwrap().kind, Kind::Curve(_)) {
+        graph.evaluate_node(id)
+    } else {
+        Default::default()
+    };
+    let picked = objects
+        .active_control(&scene, id)
+        .and_then(|(s, i)| (s.source == id).then(|| (s.slots.last().copied(), i)));
     let key = ui.make_persistent_id("viewport point");
     let changed = ui.data_mut(|d| {
         let old = d.get_temp::<Option<(Option<usize>, u32)>>(key).flatten();
         d.insert_temp(key, picked);
         (old != picked).then_some(picked).flatten()
     });
+    let mut expose = false;
     let node = graph.get_mut(id).unwrap();
     let edit = match &mut node.kind {
-        Kind::Curve(curve) => collection(
-            ui,
-            fields,
-            curve,
-            node.inputs.iter().flatten().count(),
-            changed,
-        ),
+        Kind::Curve(curve) => {
+            let inputs = node.inputs.iter().flatten().count();
+            let (mut index, removed) = collection(ui, curve, inputs, changed);
+            let key = ui.make_persistent_id("local spline");
+            if let Some(slot) = removed {
+                ui.data_mut(|d| d.insert_temp(key, index));
+                graph.edit_controls(id, Some(slot), ControlEdit::RemoveSpline);
+                return;
+            }
+            let added = branches(ui, fields, graph, objects, id, &scene);
+            drop(scene);
+            let node = graph.get_mut(id).unwrap();
+            let Kind::Curve(curve) = &mut node.kind else {
+                unreachable!()
+            };
+            if added.is_some() {
+                index = curve.splines.len() - 1;
+            }
+            ui.data_mut(|d| d.insert_temp(key, index));
+            let Some((slot, s)) = curve.splines.get_mut(index) else {
+                return;
+            };
+            let point =
+                added.or_else(|| changed.and_then(|(id, i)| (id == Some(*slot)).then_some(i)));
+            let attached = node
+                .branches
+                .iter()
+                .find(|b| b.child.source == id && b.child.slots == [*slot])
+                .map(|b| b.end);
+            ui.push_id(*slot, |ui| {
+                editor(ui, fields, s, true, point, attached, &mut expose)
+            })
+            .inner
+            .map(|change| (Some(*slot), change))
+        }
         Kind::Spline(s) => {
-            editor(ui, fields, s, false, changed.map(|(_, i)| i)).map(|edit| (None, edit))
+            drop(scene);
+            editor(
+                ui,
+                fields,
+                s,
+                false,
+                changed.map(|(_, i)| i),
+                None,
+                &mut expose,
+            )
+            .map(|edit| (None, edit))
         }
         _ => return,
     };
     if let Some((slot, edit)) = edit {
         graph.edit_controls(id, slot, edit);
     }
+    if expose {
+        objects.set_mode(graph, id, Mode::Edit);
+        objects.toggle_expose();
+        ui.ctx().request_repaint();
+    }
 }
 
 fn collection(
     ui: &mut Ui,
-    fields: &mut Parameters,
     curve: &mut Curve,
     inputs: usize,
     picked: Option<(Option<usize>, u32)>,
-) -> Option<(Option<usize>, ControlEdit)> {
-    let mut edit = None;
+) -> (usize, Option<usize>) {
+    let mut removed = None;
     let key = ui.make_persistent_id("local spline");
     let mut index = ui.data(|d| d.get_temp::<usize>(key)).unwrap_or_default();
     if let Some((Some(slot), _)) = picked
@@ -97,7 +150,7 @@ fn collection(
             ui.horizontal_wrapped(|ui| {
                 ui.add_space(12.);
                 ui.weak(if inputs == 0 {
-                    "Add a spline here or select this Curve with other curves and click Bake."
+                    "Use Add spline to create the first spline."
                 } else {
                     "Add a local spline to the connected curves."
                 });
@@ -125,22 +178,12 @@ fn collection(
             if ui.button("Remove spline").clicked() {
                 let (slot, _) = curve.splines.remove(index);
                 curve.materials.remove(&slot);
-                edit = Some((Some(slot), ControlEdit::RemoveSpline));
+                removed = Some(slot);
                 index = index.saturating_sub(1);
             }
         });
     });
-    ui.data_mut(|d| d.insert_temp(key, index));
-    if let Some((slot, s)) = curve.splines.get_mut(index) {
-        let point = picked.and_then(|(id, i)| (id == Some(*slot)).then_some(i));
-        if let Some(change) = ui
-            .push_id(*slot, |ui| editor(ui, fields, s, true, point))
-            .inner
-        {
-            edit = Some((Some(*slot), change));
-        }
-    }
-    edit
+    (index, removed)
 }
 
 fn editor(
@@ -149,6 +192,8 @@ fn editor(
     data: &mut Arc<Spline>,
     local: bool,
     picked: Option<u32>,
+    attached: Option<bool>,
+    expose: &mut bool,
 ) -> Option<ControlEdit> {
     let mut edit = None;
     let spline = Arc::make_mut(data);
@@ -230,11 +275,34 @@ fn editor(
                 0.001..=1000.,
                 (0.01, 3, ""),
             );
+            ui.horizontal_wrapped(|ui| {
+                ui.add_space(12.);
+                *expose = ui.button("Expose knots")
+                    .on_hover_text("Show NURBS knots in Edit Mode (K). Click anywhere on the path to create a movable corner.")
+                    .clicked();
+                if let Ok(i) = spline.corners.binary_search(&(index - 1)) {
+                    if ui.button("Smooth corner")
+                        .on_hover_text("Release this corner and keep the added controls")
+                        .clicked()
+                    {
+                        spline.corners.remove(i);
+                    }
+                } else if !spline.corners.is_empty() {
+                    ui.weak(format!("{} exposed", spline.corners.len()));
+                }
+            });
         }
     });
+    spline.update_corners(edit);
     ui.data_mut(|d| d.insert_temp(key, index));
+    let pinned = !spline.cyclic
+        && attached.is_some_and(|end| index == if end { spline.points.len() as u32 } else { 1 });
     let point = &mut spline.points[index as usize - 1];
-    fields.location(ui, "Position", &mut point.position);
+    if pinned {
+        ui.weak("This endpoint follows its parent spline.");
+    } else {
+        fields.location(ui, "Position", &mut point.position);
+    }
     if spline.kind == SplineType::Bezier {
         fields.location(ui, "Left handle offset", &mut point.left);
         fields.location(ui, "Right handle offset", &mut point.right);
