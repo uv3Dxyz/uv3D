@@ -15,6 +15,7 @@ mod model_tool;
 mod objects;
 mod operation;
 mod paint;
+mod pairs;
 mod pick;
 pub(crate) mod proportional;
 mod selection;
@@ -146,6 +147,16 @@ impl Viewport {
             if compact { "" } else { "3D Viewport" },
         );
         let body = Rect::from_min_max(head.left_bottom(), rect.max);
+        if let Some(id) = selected
+            .last()
+            .copied()
+            .filter(|&id| graph.get(id).is_some_and(|n| n.kind.point_pairs()))
+        {
+            objects.preview_output = None;
+            pairs::show(ui, head, body, graph, id, objects);
+            return;
+        }
+        objects.pairs = None;
         let aspect = body.aspect_ratio();
         objects.preview_output = objects.preview_output.filter(|&pin| {
             selected

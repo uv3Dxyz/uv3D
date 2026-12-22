@@ -130,6 +130,8 @@ impl Point {
 }
 
 struct Hit {
+    triangle: usize,
+    weights: Vec3,
     owner: NodeId,
     face: usize,
     z: f32,
@@ -322,6 +324,8 @@ impl Picker {
                 let part = self.mesh.vertices[tri[0] as usize].part;
                 let weights = Vec3::new((1. - u - v) * a.inv_w, u * b.inv_w, v * c.inv_w);
                 visit(Hit {
+                    triangle: i,
+                    weights,
                     owner: self.owners[part as usize],
                     face: self.mesh.faces.triangle_faces[i] as usize,
                     z,
@@ -330,6 +334,29 @@ impl Picker {
                 });
             }
         }
+    }
+
+    pub(super) fn pair_anchor(&self, pos: Pos2) -> Option<crate::modeling::Anchor> {
+        use crate::modeling::Anchor;
+        if let Some(hit) = self.front(pos) {
+            let w = hit.weights.max(Vec3::ZERO);
+            return Some(Anchor {
+                triangle: Some(hit.triangle as u32),
+                indices: self.mesh.indices.as_chunks::<3>().0[hit.triangle],
+                weights: (w / w.element_sum()).to_array(),
+            });
+        }
+        self.points
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.screen.distance_sq(pos) <= 64. && (0.0..=1.).contains(&p.z))
+            .min_by(|(_, a), (_, b)| {
+                a.screen
+                    .distance_sq(pos)
+                    .total_cmp(&b.screen.distance_sq(pos))
+                    .then(a.z.total_cmp(&b.z))
+            })
+            .map(|(i, _)| Anchor::vertex(i as u32))
     }
 
     fn front(&self, pos: Pos2) -> Option<Hit> {

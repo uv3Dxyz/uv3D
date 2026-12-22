@@ -39,6 +39,7 @@ struct PartUniforms {
 type Splines = Vec<(u32, Arc<Spline>)>;
 
 struct Draw {
+    pane: Option<usize>,
     splines: Splines,
     uniforms: Uniforms,
     mesh: Arc<Mesh>,
@@ -67,6 +68,17 @@ pub fn paint(
     scene: &Scene,
     mesh: Arc<Mesh>,
     display: Display<'_>,
+) {
+    paint_view(painter, rect, scene, mesh, display, None);
+}
+
+pub fn paint_view(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    scene: &Scene,
+    mesh: Arc<Mesh>,
+    display: Display<'_>,
+    pane: Option<usize>,
 ) {
     let Display {
         view_proj,
@@ -148,6 +160,7 @@ pub fn paint(
     painter.add(egui_wgpu::Callback::new_paint_callback(
         rect,
         Draw {
+            pane,
             splines,
             uniforms,
             mesh,
@@ -488,6 +501,12 @@ struct Renderer {
     outline: RenderPipeline,
     visible: OverlayPipelines,
     hidden: OverlayPipelines,
+    views: [ViewBuffers; 2],
+}
+
+// egui prepares every callback before drawing any of them. Split views
+// share pipelines but must retain distinct uniforms and mesh uploads.
+struct ViewBuffers {
     uniforms: Buffer,
     parts: Buffer,
     group: BindGroup,
@@ -526,12 +545,14 @@ fn part_bindings(
 pub fn install(state: &RenderState) {
     let device = &state.device;
     let shader = device.create_shader_module(include_wgsl!("viewport.wgsl"));
-    let uniforms = device.create_buffer(&BufferDescriptor {
-        label: Some("Viewport uniforms"),
-        size: size_of::<Uniforms>() as u64,
-        usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
+    let uniforms = || {
+        device.create_buffer(&BufferDescriptor {
+            label: Some("Viewport uniforms"),
+            size: size_of::<Uniforms>() as u64,
+            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    };
     let bindings = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
         label: Some("Viewport bindings"),
         entries: &[
@@ -557,7 +578,16 @@ pub fn install(state: &RenderState) {
             },
         ],
     });
-    let (parts, group) = part_bindings(device, &bindings, &uniforms, 1);
+    let views = std::array::from_fn(|_| {
+        let uniforms = uniforms();
+        let (parts, group) = part_bindings(device, &bindings, &uniforms, 1);
+        ViewBuffers {
+            uniforms,
+            parts,
+            group,
+            mesh: None,
+        }
+    });
     let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
         label: Some("Viewport layout"),
         bind_group_layouts: &[Some(&bindings)],
@@ -675,10 +705,7 @@ pub fn install(state: &RenderState) {
         outline: pipeline("outline_vs", "outline_fs", Pass::Outline, false),
         visible: overlays(false),
         hidden: overlays(true),
-        uniforms,
-        parts,
-        group,
-        mesh: None,
+        views,
     };
     state.renderer.write().callback_resources.insert(renderer);
 }
@@ -692,14 +719,18 @@ impl egui_wgpu::CallbackTrait for Draw {
         _: &mut CommandEncoder,
         resources: &mut CallbackResources,
     ) -> Vec<CommandBuffer> {
-        let renderer = resources.get_mut::<Renderer>().unwrap();
+        let shared = resources.get_mut::<Renderer>().unwrap();
+        if self.pane.is_none() {
+            shared.views[1].mesh = None;
+        }
+        let renderer = &mut shared.views[self.pane.unwrap_or(0)];
         queue.write_buffer(&renderer.uniforms, 0, bytemuck::bytes_of(&self.uniforms));
         if !self.parts.is_empty() && !self.mesh.vertices.is_empty() {
             let bytes = bytemuck::cast_slice(&self.parts);
             if renderer.parts.size() < bytes.len() as u64 {
                 (renderer.parts, renderer.group) = part_bindings(
                     device,
-                    &renderer.solid.get_bind_group_layout(0),
+                    &shared.solid.get_bind_group_layout(0),
                     &renderer.uniforms,
                     self.parts.len(),
                 );
@@ -735,13 +766,14 @@ impl egui_wgpu::CallbackTrait for Draw {
         resources: &CallbackResources,
     ) {
         let renderer = resources.get::<Renderer>().unwrap();
+        let view = &renderer.views[self.pane.unwrap_or(0)];
         pass.set_pipeline(&renderer.background);
-        pass.set_bind_group(0, &renderer.group, &[]);
+        pass.set_bind_group(0, &view.group, &[]);
         pass.draw(0..3, 0..1);
         if self.parts.is_empty() || self.mesh.vertices.is_empty() {
             return;
         }
-        let mesh = renderer.mesh.as_ref().unwrap();
+        let mesh = view.mesh.as_ref().unwrap();
         pass.set_vertex_buffer(0, mesh.vertices.slice(..));
         pass.set_index_buffer(mesh.triangles.slice(..), IndexFormat::Uint32);
         if self.xray {

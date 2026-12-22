@@ -1,3 +1,4 @@
+mod alignment;
 mod attributes;
 pub use attributes::{
     AttributeSettings, AttributeType, Interpolation, Payload, Preset, Value, Visualization,
@@ -724,6 +725,10 @@ pub enum Kind {
     SurfaceDeform(crate::modeling::SurfaceDeform),
     MeshDeform(crate::modeling::MeshDeform),
     Shrinkwrap(crate::modeling::Shrinkwrap),
+    SelectPointPairs(crate::modeling::PointPairs),
+    SplinesToPointPairs(crate::modeling::SplinePairs),
+    RigidAlignment(crate::modeling::RigidAlignment),
+    SoftAlignment(crate::modeling::SoftAlignment),
     SmoothMesh(crate::modeling::SmoothMesh),
     LaplacianSmooth(crate::modeling::LaplacianSmooth),
     CorrectiveSmooth(crate::modeling::CorrectiveSmooth),
@@ -755,6 +760,17 @@ pub enum Kind {
 }
 
 impl Kind {
+    pub fn point_pairs(&self) -> bool {
+        matches!(
+            self,
+            Self::SelectPointPairs(_) | Self::SplinesToPointPairs(_)
+        )
+    }
+
+    pub fn alignment(&self) -> bool {
+        matches!(self, Self::RigidAlignment(_) | Self::SoftAlignment(_))
+    }
+
     pub fn deform(&self) -> bool {
         matches!(self, Self::SurfaceDeform(_) | Self::MeshDeform(_))
     }
@@ -771,7 +787,10 @@ impl Kind {
     }
 
     fn allows_repeated_inputs(&self) -> bool {
-        matches!(self, Self::AttributeMath(_) | Self::CurveToMesh { .. }) || self.weighted_deform()
+        matches!(self, Self::AttributeMath(_) | Self::CurveToMesh { .. })
+            || self.weighted_deform()
+            || self.alignment()
+            || self.point_pairs()
     }
 
     pub fn converts_geometry(&self) -> bool {
@@ -783,6 +802,7 @@ impl Kind {
 
     fn input_curve_type(&self) -> Option<bool> {
         match self {
+            Self::SplinesToPointPairs(_) => None,
             Self::CurveToMesh { .. } | Self::ExtrudeCurve { .. } => Some(true),
             Self::MeshToCurve => Some(false),
             _ => self.fixed_curve_type(),
@@ -803,6 +823,7 @@ impl Kind {
             Self::SurfaceDeform(_)
             | Self::MeshDeform(_)
             | Self::Shrinkwrap(_)
+            | Self::SoftAlignment(_)
             | Self::SmoothMesh(_)
             | Self::LaplacianSmooth(_)
             | Self::CorrectiveSmooth(_) => Some(Element::Vertex),
@@ -979,6 +1000,10 @@ impl Kind {
             Self::SurfaceDeform(_) => "Surface Deform",
             Self::MeshDeform(_) => "Mesh Deform",
             Self::Shrinkwrap(_) => "Shrinkwrap",
+            Self::SelectPointPairs(_) => "Select Point Pairs",
+            Self::SplinesToPointPairs(_) => "Splines To Point Pairs",
+            Self::RigidAlignment(_) => "Rigid Alignment",
+            Self::SoftAlignment(_) => "Soft Alignment",
             Self::SmoothMesh(_) => "Smooth Mesh",
             Self::LaplacianSmooth(_) => "Laplacian Smooth",
             Self::CorrectiveSmooth(_) => "Corrective Smooth",
@@ -1026,6 +1051,10 @@ impl Kind {
             Self::SurfaceDeform(_) => Self::SurfaceDeform(Default::default()),
             Self::MeshDeform(_) => Self::MeshDeform(Default::default()),
             Self::Shrinkwrap(_) => Self::Shrinkwrap(Default::default()),
+            Self::SelectPointPairs(_) => Self::SelectPointPairs(Default::default()),
+            Self::SplinesToPointPairs(_) => Self::SplinesToPointPairs(Default::default()),
+            Self::RigidAlignment(_) => Self::RigidAlignment(Default::default()),
+            Self::SoftAlignment(_) => Self::SoftAlignment(Default::default()),
             Self::SmoothMesh(_) => Self::SmoothMesh(Default::default()),
             Self::LaplacianSmooth(_) => Self::LaplacianSmooth(Default::default()),
             Self::CorrectiveSmooth(_) => Self::CorrectiveSmooth(Default::default()),
@@ -1127,6 +1156,9 @@ pub struct Node {
     // Viewport-created transforms can be redone without selecting the output.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub viewport_transform: bool,
+    // Split-view navigation is independent of the correspondence data.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sync_cameras: bool,
     pub visible: bool,
 }
 
@@ -1150,6 +1182,7 @@ impl Node {
             outputs: Vec::new(),
             embedded: Vec::new(),
             viewport_transform: false,
+            sync_cameras: false,
             visible,
         };
         node.update_sockets();
@@ -1191,7 +1224,8 @@ impl Node {
     }
 
     fn hides_input(&self, slot: usize) -> bool {
-        (slot == 1 && self.bone())
+        (self.kind.alignment() && slot < 2)
+            || (slot == 1 && self.bone())
             || (slot == 0 && self.bone_deform())
             || matches!(self.kind, Kind::BlendShape(_))
     }
@@ -1342,7 +1376,10 @@ impl Node {
     }
 
     pub fn displayable(&self) -> bool {
-        !self.attribute() && !self.automatic_weights() && !self.kind.sink()
+        !self.attribute()
+            && !self.automatic_weights()
+            && !self.kind.sink()
+            && !self.kind.point_pairs()
     }
 
     pub fn mesh(&self) -> bool {
@@ -1363,10 +1400,15 @@ impl Node {
         self.inputs.get(index).copied().flatten()
     }
 
+    pub fn pair_input(&self, slot: usize) -> bool {
+        slot == 2 && self.kind.alignment()
+    }
+
     pub fn mask_input(&self, slot: usize) -> bool {
         self.kind.attribute_filter()
             || (matches!(self.kind, Kind::Subdivision(_)) && matches!(slot, 1 | 2))
             || (self.kind.deform() && slot == 3)
+            || (matches!(self.kind, Kind::SoftAlignment(_)) && slot == 3)
             || (matches!(self.kind, Kind::ApplySubset(_) | Kind::Shrinkwrap(_)) && slot == 2)
             || (self.kind.masked_modifier() && slot == 1)
             || (matches!(self.kind, Kind::SaveAttribute(_)) && slot == 0)
@@ -1388,7 +1430,10 @@ impl Node {
             .iter()
             .enumerate()
             .filter(|(slot, _)| {
-                self.displayable() && !self.mask_input(*slot) && !self.bone_input(*slot)
+                self.displayable()
+                    && !self.mask_input(*slot)
+                    && !self.bone_input(*slot)
+                    && !self.pair_input(*slot)
             })
             .filter_map(|(_, id)| *id)
     }
@@ -1481,7 +1526,7 @@ impl Graph {
                 return false;
             };
             match n.kind {
-                Kind::Transform(_) | Kind::Material(_) => {
+                Kind::Transform(_) | Kind::Material(_) | Kind::SplinesToPointPairs(_) => {
                     if n.inputs
                         .get(if input == 0 { 1 } else { 0 })
                         .copied()
@@ -1491,7 +1536,7 @@ impl Graph {
                     {
                         return false;
                     }
-                    if input == 0 || n.primary_input().is_none() {
+                    if !n.kind.point_pairs() && (input == 0 || n.primary_input().is_none()) {
                         for child in &self.nodes {
                             if let Some(i) = child.inputs.iter().position(|v| *v == Some(id)) {
                                 pending.push((child.id, i));
@@ -1658,6 +1703,10 @@ impl Graph {
                 Kind::SurfaceDeform(s) => (3..=4).contains(&slots) && s.valid(),
                 Kind::MeshDeform(s) => slots == 4 && s.valid(),
                 Kind::Shrinkwrap(s) => slots == 3 && s.valid(),
+                Kind::SelectPointPairs(ref s) => slots == 2 && !node.visible && s.valid(),
+                Kind::SplinesToPointPairs(ref s) => slots == 2 && !node.visible && s.valid(),
+                Kind::RigidAlignment(_) => slots == 3,
+                Kind::SoftAlignment(s) => slots == 4 && s.valid(),
                 Kind::SmoothMesh(s) => slots == 2 && s.valid(),
                 Kind::LaplacianSmooth(s) => slots == 2 && s.valid(),
                 Kind::CorrectiveSmooth(s) => slots == 2 && s.valid(),
@@ -1707,6 +1756,7 @@ impl Graph {
                 };
                 if (!seen.insert(id) && !node.kind.allows_repeated_inputs())
                     || source.kind.sink()
+                    || node.pair_input(slot) != source.kind.point_pairs()
                     || node.bone_input(slot) != source.bone()
                     || !compatible
                 {
@@ -2159,10 +2209,19 @@ impl Graph {
     // evaluating whole mesh branches or building masked deformations for it.
     pub fn input_orientation(&self, node: &Node) -> Quat {
         let mut layers = Vec::new();
+        let mut base = Quat::IDENTITY;
         let mut source = node.primary_input();
         while let Some(input) = source.and_then(|id| self.get(id)) {
             match input.kind {
                 Kind::Transform(t) if input.inputs[1].is_none() => layers.push(t),
+                Kind::RigidAlignment(_) => {
+                    // This rotation is fitted from geometry. Use the evaluated
+                    // orientation so a subsequent local gizmo follows the fit.
+                    if let Some(part) = self.evaluate_node(input.id).parts.first() {
+                        base = part.orientation;
+                    }
+                    break;
+                }
                 Kind::Transform(_)
                 | Kind::BoneDeform(_)
                 | Kind::BlendShape(_)
@@ -2171,6 +2230,7 @@ impl Graph {
                 | Kind::ApplySubset(_)
                 | Kind::SurfaceDeform(_)
                 | Kind::Shrinkwrap(_)
+                | Kind::SoftAlignment(_)
                 | Kind::SmoothMesh(_)
                 | Kind::LaplacianSmooth(_)
                 | Kind::CorrectiveSmooth(_)
@@ -2194,12 +2254,9 @@ impl Graph {
             }
             source = input.primary_input();
         }
-        layers
-            .into_iter()
-            .rev()
-            .fold(Quat::IDENTITY, |rotation, t| {
-                (t.world_rotation(t.orientation.basis(rotation)) * rotation).normalize()
-            })
+        layers.into_iter().rev().fold(base, |rotation, t| {
+            (t.world_rotation(t.orientation.basis(rotation)) * rotation).normalize()
+        })
     }
 
     // Transforms and materials preserve the input mesh's element identities.
@@ -2244,12 +2301,16 @@ impl Graph {
                 | Kind::ApplySubset(_)
                 | Kind::SurfaceDeform(_)
                 | Kind::Shrinkwrap(_)
+                | Kind::RigidAlignment(_)
+                | Kind::SoftAlignment(_)
                 | Kind::SmoothMesh(_)
                 | Kind::LaplacianSmooth(_)
                 | Kind::CorrectiveSmooth(_)
                 | Kind::MeshDeform(_) => id = node.primary_input()?,
                 Kind::GetAttribute(_)
                 | Kind::AutomaticWeights
+                | Kind::SelectPointPairs(_)
+                | Kind::SplinesToPointPairs(_)
                 | Kind::Attribute(_)
                 | Kind::CurveAttribute(..)
                 | Kind::LoadAttribute(_)
@@ -2310,6 +2371,9 @@ impl Graph {
     pub fn modifier_mask(&self, node: &Node) -> Result<Option<Cow<'_, Attribute>>, &'static str> {
         let (geometry, mask_id) = match node.inputs.as_slice() {
             [_, _, deform, Some(mask)] if node.kind.deform() => (deform, mask),
+            [geometry, _, _, Some(mask)] if matches!(node.kind, Kind::SoftAlignment(_)) => {
+                (geometry, mask)
+            }
             [geometry, _, Some(mask)]
                 if matches!(node.kind, Kind::ApplySubset(_) | Kind::Shrinkwrap(_)) =>
             {
@@ -2505,6 +2569,8 @@ impl Graph {
                 | Kind::MeshToCurve
                 | Kind::SurfaceDeform(_)
                 | Kind::Shrinkwrap(_)
+                | Kind::RigidAlignment(_)
+                | Kind::SoftAlignment(_)
                 | Kind::BoneDeform(_)
                 | Kind::BlendShape(_)
                 | Kind::SmoothMesh(_)
@@ -2517,7 +2583,11 @@ impl Graph {
                     let inputs = match node.kind {
                         Kind::BlendShape(_) => node.inputs.len() - 1,
                         Kind::SurfaceDeform(_) | Kind::MeshDeform(_) => 3,
-                        Kind::ApplySubset(_) | Kind::Shrinkwrap(_) | Kind::CurveToMesh { .. } => 2,
+                        Kind::ApplySubset(_)
+                        | Kind::Shrinkwrap(_)
+                        | Kind::CurveToMesh { .. }
+                        | Kind::RigidAlignment(_)
+                        | Kind::SoftAlignment(_) => 2,
                         _ => 1,
                     };
                     if finish.is_none() {
@@ -2600,6 +2670,18 @@ impl Graph {
                             if let Ok(mask) = self.modifier_mask(node) {
                                 self.models.smooth_mesh(node, &mut parts, mask.as_deref());
                             }
+                        }
+                        Kind::RigidAlignment(_) | Kind::SoftAlignment(_) => {
+                            let target = parts.split_off(starts[1] - first);
+                            let data = self.alignment_pairs(node);
+                            let mask = self.modifier_mask(node);
+                            self.models.align(
+                                node,
+                                &mut parts,
+                                &target,
+                                data,
+                                mask.as_ref().map(|m| m.as_deref()).map_err(|&e| e),
+                            );
                         }
                         Kind::Shrinkwrap(settings) => {
                             let target = parts.split_off(starts[1] - first);
@@ -2702,6 +2784,8 @@ impl Graph {
                 }
                 Kind::GetAttribute(_)
                 | Kind::AutomaticWeights
+                | Kind::SelectPointPairs(_)
+                | Kind::SplinesToPointPairs(_)
                 | Kind::Attribute(_)
                 | Kind::CurveAttribute(..)
                 | Kind::LoadAttribute(_)
@@ -2872,6 +2956,7 @@ impl Graph {
             return false;
         };
         if source.kind.sink()
+            || target.pair_input(slot) != source.kind.point_pairs()
             || (source.automatic_weights() && source.id == from)
             || target.bone_input(slot) != source.bone()
             || self
@@ -3104,6 +3189,7 @@ impl Graph {
                     }
                     if matches!(old.kind, Kind::ApplySubset(_) | Kind::BlendShape(_))
                         || old.kind.weighted_deform()
+                        || old.kind.alignment()
                     {
                         input = old.primary_input();
                         continue;
@@ -3274,7 +3360,7 @@ impl Graph {
                 .fold(bottom.position[1], f32::max);
             position = [x, y + ROW_STEP];
         }
-        if inputs[primary].is_some() {
+        if inputs[primary].is_some() && !kind.point_pairs() {
             // A parent bone stays visible alongside its child.
             let first = usize::from(matches!(kind, Kind::Bone(_)));
             for &id in inputs[first..geometry_count].iter().flatten() {
@@ -3283,7 +3369,7 @@ impl Graph {
         }
         let id = self.next_id;
         self.next_id += 1;
-        let visible = !matches!(kind, Kind::AutomaticWeights);
+        let visible = !matches!(kind, Kind::AutomaticWeights) && !kind.point_pairs();
         let mut node = Node::new(id, kind, position, inputs, visible);
         node.name = self.unique_name(&node.name, None);
         self.nodes.push(node);
@@ -3292,6 +3378,9 @@ impl Graph {
 
     // Selection order defines A and B, including for subtraction and division.
     pub fn add_from_selection(&mut self, kind: Kind, selected: &[NodeId]) -> NodeId {
+        if kind.alignment() || kind.point_pairs() {
+            return self.add_alignment(kind, selected);
+        }
         if matches!(kind, Kind::BlendShape(_)) {
             return self.add_blend_shape(kind, selected);
         }
@@ -3368,6 +3457,8 @@ impl Graph {
                 | Kind::BlendShape(_)
                 | Kind::AutomaticWeights
         ) || kind.converts_geometry()
+            || kind.alignment()
+            || kind.point_pairs()
         {
             return self.add_from_selection(kind, selected.as_slice());
         }
@@ -3528,6 +3619,10 @@ impl Graph {
             | Kind::MeshToCurve
             | Kind::SurfaceDeform(_)
             | Kind::MeshDeform(_)
+            | Kind::SelectPointPairs(_)
+            | Kind::SplinesToPointPairs(_)
+            | Kind::RigidAlignment(_)
+            | Kind::SoftAlignment(_)
             | Kind::Shrinkwrap(_) => unreachable!(
                 "Multiple geometry inputs are handled before adding a single-input modifier"
             ),

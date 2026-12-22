@@ -159,6 +159,10 @@ impl NodeMenu {
             Kind::SurfaceDeform(Default::default()),
             Kind::MeshDeform(Default::default()),
             Kind::Shrinkwrap(Default::default()),
+            Kind::SelectPointPairs(Default::default()),
+            Kind::SplinesToPointPairs(Default::default()),
+            Kind::RigidAlignment(Default::default()),
+            Kind::SoftAlignment(Default::default()),
             Kind::SmoothMesh(Default::default()),
             Kind::LaplacianSmooth(Default::default()),
             Kind::CorrectiveSmooth(Default::default()),
@@ -209,6 +213,8 @@ impl NodeMenu {
                 .replace('é', "e")
                 .replace('-', "");
             (matches!(item, Kind::Mesh(None)) && "emptymesh".contains(&query))
+                || (matches!(item, Kind::SoftAlignment(_))
+                    && ("fastwrapping".contains(&query) || "nonrigidalignment".starts_with(&query)))
                 || (matches!(item, Kind::BlendShape(_))
                     && [
                         "blendshapedeformer",

@@ -12,6 +12,21 @@ pub(super) fn anchor([a, b, c]: [Vec3; 3], uv: Vec2) -> Vec3 {
     a + (b - a) * uv.x + (c - a) * uv.y
 }
 
+pub(super) fn ray_triangle([a, b, c]: [Vec3; 3], p: Vec3, axis: Vec3) -> Option<(f32, Vec2)> {
+    let (u, v) = (b - a, c - a);
+    let r = axis.cross(v);
+    let det = u.dot(r);
+    if det.abs() <= 1e-7 * u.length() * v.length() {
+        return None;
+    }
+    let s = p - a;
+    let q = s.cross(u);
+    let uv = Vec2::new(s.dot(r), axis.dot(q)) / det;
+    let distance = v.dot(q) / det;
+    (distance >= 0. && uv.min_element() >= -1e-6 && uv.x + uv.y <= 1. + 1e-6)
+        .then_some((distance, uv))
+}
+
 pub(super) fn closest(points: [Vec3; 3], p: Vec3) -> Hit {
     let [a, b, c] = points;
     let (ab, ac, ap) = (b - a, c - a, p - a);

@@ -33,6 +33,8 @@ impl Node {
             ["Mesh", "Vertex Crease", "Edge Crease"][link.index]
         } else if self.kind.smoothing() {
             ["Mesh", "Influence"][link.index]
+        } else if self.kind.alignment() || self.kind.point_pairs() {
+            ["Floating", "Fixed", "Point pairs", "Influence"][link.index]
         } else if matches!(self.kind, Kind::Shrinkwrap(_)) {
             ["Source", "Target", "Influence"][link.index]
         } else if self.kind.deform() {
@@ -532,6 +534,8 @@ impl Graph {
                             | Kind::SurfaceDeform(_)
                             | Kind::MeshDeform(_)
                             | Kind::Shrinkwrap(_)
+                            | Kind::RigidAlignment(_)
+                            | Kind::SoftAlignment(_)
                             | Kind::SmoothMesh(_)
                             | Kind::LaplacianSmooth(_)
                             | Kind::CorrectiveSmooth(_)

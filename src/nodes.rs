@@ -45,6 +45,10 @@ impl Kind {
             Self::SurfaceDeform(_) => (Icon::SurfaceDeform, MINT, "Geometry modifier"),
             Self::MeshDeform(_) => (Icon::MeshDeform, MINT, "Geometry modifier"),
             Self::Shrinkwrap(_) => (Icon::Shrinkwrap, MINT, "Geometry modifier"),
+            Self::SelectPointPairs(_) => (Icon::Grid, PURPLE, "Correspondences"),
+            Self::SplinesToPointPairs(_) => (Icon::Spline, PURPLE, "Correspondences"),
+            Self::RigidAlignment(_) => (Icon::Move, MINT, "Mesh alignment"),
+            Self::SoftAlignment(_) => (Icon::Shrinkwrap, MINT, "Mesh alignment"),
             Self::SmoothMesh(_) => (Icon::SmoothMesh, MINT, "Geometry modifier"),
             Self::LaplacianSmooth(_) => (Icon::LaplacianSmooth, MINT, "Geometry modifier"),
             Self::CorrectiveSmooth(_) => (Icon::CorrectiveSmooth, MINT, "Geometry modifier"),
@@ -77,6 +81,9 @@ impl Kind {
 }
 
 fn node_size(node: &Node) -> Vec2 {
+    if node.kind.point_pairs() {
+        return vec2(232., NODE_SIZE.y);
+    }
     let socket_width = 28. * (node.outputs.len() + 3) as f32;
     if matches!(
         node.kind,
@@ -829,6 +836,8 @@ impl NodeEditor {
                         z,
                         if link.group || node.mask_input(link.index) {
                             MASK
+                        } else if node.pair_input(link.index) {
+                            PURPLE
                         } else if node.bone_input(link.index) {
                             BLUE
                         } else {
@@ -995,6 +1004,10 @@ impl NodeEditor {
                     || input.map_or_else(|| node.attribute(), |slot| node.mask_input(slot));
                 let tint = if mask {
                     MASK
+                } else if input
+                    .map_or_else(|| node.kind.point_pairs(), |slot| node.pair_input(slot))
+                {
+                    PURPLE
                 } else if input.map_or_else(|| node.bone(), |slot| node.bone_input(slot)) {
                     BLUE
                 } else {
@@ -1018,6 +1031,26 @@ impl NodeEditor {
                         for field in fields.iter().take(8) {
                             ui.label(graph.field_name(field.member));
                         }
+                    });
+                } else if node.kind.point_pairs() || node.kind.alignment() {
+                    port.on_hover_text(match input {
+                        Some(0) if matches!(node.kind, Kind::SplinesToPointPairs(_)) => {
+                            "Floating · Mesh to draw on, or existing splines"
+                        }
+                        Some(1) if matches!(node.kind, Kind::SplinesToPointPairs(_)) => {
+                            "Fixed · Mesh to draw on, or existing splines"
+                        }
+                        Some(0) => "Floating · Mesh to move",
+                        Some(1) => "Fixed · Target geometry",
+                        Some(2) if matches!(node.kind, Kind::SoftAlignment(_)) => {
+                            "Point pairs · Optional landmarks"
+                        }
+                        Some(2) => "Point pairs · Matching landmarks",
+                        Some(_) => "Influence · Optional vertex attribute from Floating",
+                        None if node.kind.point_pairs() => {
+                            "Point pairs · Connect to Rigid or Soft Alignment"
+                        }
+                        None => "Aligned floating mesh",
                     });
                 } else if matches!(node.kind, Kind::BlendShape(_)) {
                     port.on_hover_ui(|ui| match input {

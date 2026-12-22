@@ -1,5 +1,7 @@
 //! Topology modifiers work in part-local coordinates. Outputs use the same
 //! indexed polygons and per-corner UVs as imported meshes.
+mod alignment;
+pub(crate) use alignment::*;
 mod automatic_weights;
 mod bevel;
 mod blend_shape;
@@ -366,6 +368,8 @@ pub struct ModelCache {
     skinning: RefCell<HashMap<NodeId, bone_deform::Cache>>,
     weights: RefCell<HashMap<NodeId, automatic_weights::Cache>>,
     wraps: RefCell<HashMap<NodeId, shrinkwrap::Cache>>,
+    alignments: RefCell<HashMap<NodeId, alignment::Cache>>,
+    drawings: RefCell<HashMap<NodeId, alignment::DrawingCache>>,
     deformers: RefCell<HashMap<NodeId, deform::Cache>>,
     applied: RefCell<HashMap<NodeId, subset::Applied>>,
     entries: RefCell<HashMap<(NodeId, usize), Entry>>,
@@ -380,6 +384,8 @@ impl ModelCache {
         self.conversions.get_mut().clear();
         self.deformers.get_mut().clear();
         self.wraps.get_mut().clear();
+        self.alignments.get_mut().clear();
+        self.drawings.get_mut().clear();
         self.smoothing.get_mut().clear();
         self.applied.get_mut().clear();
         self.entries.get_mut().clear();
@@ -387,6 +393,11 @@ impl ModelCache {
     }
 
     pub fn error(&self, id: NodeId, index: usize) -> Option<&'static str> {
+        if index == 0
+            && let Some(cache) = self.alignments.borrow().get(&id)
+        {
+            return cache.output.as_ref().err().copied();
+        }
         if index == 0
             && let Some(cache) = self.blends.borrow().get(&id)
         {

@@ -6,6 +6,7 @@ use crate::{
 };
 use eframe::App;
 
+mod alignment;
 mod attribute_files;
 mod attributes;
 mod blend_shape;

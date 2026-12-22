@@ -79,6 +79,8 @@ pub struct Objects {
     tool_scroll: bool,
     #[serde(skip)]
     pub(super) cache: MeshCache,
+    #[serde(skip)]
+    pub(super) pairs: Option<Box<super::pairs::PairView>>,
 }
 
 // Compare persistent settings without cloning render buffers, picks, or

@@ -1,3 +1,4 @@
+mod alignment;
 mod attributes;
 mod bone_deform;
 mod weights;
@@ -232,6 +233,7 @@ pub fn show(
                 }),
                 Kind::Curve(_) | Kind::Spline(_) => splines::show(ui,&mut fields,graph,objects,current),
                 Kind::CurvePrimitive(p) => splines::primitive(ui, &mut fields, p),
+                Kind::SelectPointPairs(_) | Kind::SplinesToPointPairs(_) | Kind::RigidAlignment(_) | Kind::SoftAlignment(_) => alignment::show(ui, graph, current, selected, &mut fields,objects),
                 Kind::Source(Primitive::Obj(_)) | Kind::SaveObj(_) => {
                     obj_properties(ui, graph, current, objects)
                 }

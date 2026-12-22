@@ -5,19 +5,7 @@ use smallvec::{SmallVec, smallvec};
 impl Target {
     fn ray(&self, p: Vec3, axis: Vec3) -> Option<(usize, Vec2)> {
         self.tree.ray(p, axis, |i| {
-            let [a, b, c] = self.points(i);
-            let (u, v) = (b - a, c - a);
-            let r = axis.cross(v);
-            let det = u.dot(r);
-            if det.abs() <= 1e-7 * u.length() * v.length() {
-                return None;
-            }
-            let s = p - a;
-            let q = s.cross(u);
-            let uv = Vec2::new(s.dot(r), axis.dot(q)) / det;
-            let distance = v.dot(q) / det;
-            (distance >= 0. && uv.min_element() >= -1e-6 && uv.x + uv.y <= 1. + 1e-6)
-                .then_some((distance, uv))
+            crate::modeling::spatial::ray_triangle(self.points(i), p, axis)
         })
     }
 

@@ -295,6 +295,31 @@ Use a simple closed cage to shape the mesh inside it. For example, enclose a det
 
 Binding uses [3D mean value coordinates](https://www.cs.rice.edu/~jwarren/papers/meanvalue.pdf). Changing Source or Deform rebuilds the binding. Changes to Target, Strength and Influence reuse it. Keep the cage simple because each bound vertex stores a weight for every vertex of its cage component. Use closed, consistently wound faces without loose edges or self-intersections. Separate cage components work independently. If they overlap, the first enclosing component in face order controls the vertex.
 
+## Point pairs and alignment
+
+Select the mesh you want to move (**Floating**) first, then Shift-click the target (**Fixed**). Press **Tab** in the Node Editor and choose **Select Point Pairs**. The two meshes can have different topology.
+
+Enable **Sync Cameras** in the split viewport header or Node Properties to link both views. This works in **Select Point Pairs** and **Splines To Point Pairs**. The last pane you navigated sets the initial view. Orbit, pan, zoom or press **F** in either pane to move both cameras together. Each view uses its own mesh center and size, so inputs at different positions or scales stay in frame. Switch sync off to navigate independently. The setting is saved per node and defaults to off.
+
+1. Click matching features in the two panes. The numbers determine which points go together. You can pick one side first or alternate sides. Hover over a marker to highlight its partner, drag to move it, or Ctrl-click to remove the pair.
+2. Orbit each pane with the middle mouse button, pan with Shift and the middle button, and zoom with the wheel. Press **F** over a pane to frame its mesh. Picks follow their triangles as the input mesh deforms. Re-pick after changing topology or vertex order.
+3. Place at least three pairs spread across the surface, away from a single straight line. Choose **+ Rigid Alignment** in Node Properties. The node fits rotation and translation to the pairs. Enable **Uniform scale** if the meshes differ in size.
+4. Choose **+ Soft Alignment** on the rigid node to fit local differences. This reuses the fixed mesh and pairs. Soft Alignment keeps the floating mesh’s topology, UVs and materials. Click the fixed mesh’s eye icon to compare the two surfaces.
+
+For meshes already close together, **Soft Alignment** also works without pairs. Each iteration finds nearby points on the fixed surface and smooths how far neighboring vertices move. **Start smooth** and **End smooth** control how much the mesh resists local changes during the fit. **Max distance** skips distant surface matches, with zero meaning unlimited. Increase **Point pairs** to favor landmarks, or set **Surface** to zero for a landmark-only fit. **Strength** and an optional floating **Vertex Attribute** on **Influence** blend the result without repeating the solve. For large changes in pose, fit rigidly first and place extra pairs near thin or overlapping surfaces.
+
+### Draw matching surface splines
+
+Select **Floating** first, then Shift-click **Fixed** and add **Splines To Point Pairs**. Both inputs need mesh faces. Select the node to open the two drawing panes. Each pane has its own orbit, pan, zoom and **F** framing controls.
+
+1. Click along a feature, such as a lip contour, to place controls. Right-click or press **Enter** to finish. For a closed loop, click the first point after placing at least three controls. You can also drag a freehand stroke and release to finish. **Esc** cancels the current drawing.
+2. Draw the same feature in the other pane, starting at the corresponding end. Matching numbers and colors identify each pair. The two splines may have different numbers of controls. Both must be open or both closed. If you draw several splines on one side first, the other side fills them in order. Select a specific pair in **Surface splines** to override that order.
+3. Drag a control to move it, drag a finished span to insert a control, or Ctrl-click a control to remove it. Shift-click an endpoint to continue the line. Alt-click starts a new spline over an existing one. Controls follow the underlying mesh triangles through deformations. Redraw affected pairs if the topology changes.
+4. Press **D** over a pane to switch between editing and the sampled point pairs. **Per spline** sets the number of equally spaced samples. **Reverse fixed spline** flips just the selected pair. **Reverse fixed** flips all pairs, and **Closed offset** shifts the starting sample on closed fixed curves.
+5. Click **+ Rigid Alignment** or **+ Soft Alignment** to connect both meshes and the purple pairs output automatically.
+
+You can still connect two existing curve outputs to **Splines To Point Pairs**. Place each guide on its mesh in world space. The node matches corresponding splines in input order. Select the two meshes and the pair node when adding an alignment, or wire its three inputs by hand.
+
 ## Shrinkwrap
 
 Select **Source** first and **Target** second, press **Tab** in the Node Editor and choose **Shrinkwrap**. Source moves onto Target and keeps its topology, UVs and materials. The meshes can have different topology. The third, orange **Influence** socket accepts a Vertex Attribute from Source. Use a Float attribute for a smooth blend. A weight of 0 pins a vertex and 1 applies the full wrap, including the offset. Leave Influence empty to wrap the whole Source.

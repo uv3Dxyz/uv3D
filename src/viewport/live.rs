@@ -4,7 +4,7 @@ use super::Viewport;
 use crate::{
     geometry::{Mesh, Primitive, Tube},
     graph::{Element, Part, Scene},
-    renderer::{DEPTH_BITS, Display, SAMPLES, install, paint},
+    renderer::{DEPTH_BITS, Display, SAMPLES, install, paint, paint_view},
 };
 use eframe::{
     egui,
@@ -47,11 +47,16 @@ struct Orbit {
     mesh: Arc<Mesh>,
     queries: QuerySet,
     starts: Vec<Instant>,
-    pixels: Arc<OnceLock<[egui::Color32; 2]>>,
+    pixels: Arc<OnceLock<[egui::Color32; 3]>>,
+    spline_pixels: Arc<OnceLock<[usize; 2]>>,
 }
 
 impl Orbit {
-    fn new(state: &RenderState, pixels: Arc<OnceLock<[egui::Color32; 2]>>) -> Self {
+    fn new(
+        state: &RenderState,
+        pixels: Arc<OnceLock<[egui::Color32; 3]>>,
+        spline_pixels: Arc<OnceLock<[usize; 2]>>,
+    ) -> Self {
         let shape = Primitive::Tube(Tube {
             segments: 512,
             sides: 64,
@@ -75,6 +80,7 @@ impl Orbit {
             queries,
             starts: Vec::with_capacity(TOTAL + 1),
             pixels,
+            spline_pixels,
         }
     }
 
@@ -89,7 +95,9 @@ impl Orbit {
             pitch: 0.,
             ..Default::default()
         };
-        let rect = ui.max_rect();
+        let mut rect = ui.max_rect();
+        rect.max.x = rect.center().x;
+        let fixed = rect.translate(egui::vec2(rect.width(), 0.));
         let mut scene = Scene::default();
         for (i, color) in [[255, 0, 0], [0, 0, 255]].into_iter().enumerate() {
             let mut p = Part::new(1, 1, vec![i], Primitive::CUBE, Default::default());
@@ -109,8 +117,8 @@ impl Orbit {
             .push(Part::new(2, 2, vec![], shape.clone(), Default::default()));
         let mesh = Arc::new(Mesh::join(&[Primitive::CUBE, Primitive::CUBE, shape]));
         let view = camera.view(rect);
-        paint(
-            ui.painter(),
+        paint_view(
+            &ui.painter().with_clip_rect(rect),
             rect,
             &scene,
             mesh,
@@ -124,17 +132,83 @@ impl Orbit {
                 edit: None,
                 domain: None,
             },
+            Some(0),
+        );
+        // The second side must have its own uniforms and geometry. Sharing
+        // uploads would replace the blue cube on the left with the green one.
+        let mut green = Part::new(3, 3, vec![], Primitive::CUBE, Default::default());
+        green.material.color = [0, 255, 0];
+        paint_view(
+            &ui.painter().with_clip_rect(fixed),
+            fixed,
+            &Scene { parts: vec![green] },
+            Arc::new(Mesh::join(&[Primitive::CUBE])),
+            Display {
+                view_proj: camera.view(fixed).vp,
+                eye: -Vec3::Y,
+                grid: false,
+                xray: false,
+                wire: false,
+                selected: &[],
+                edit: None,
+                domain: None,
+            },
+            Some(1),
         );
         if self.starts.len() == TOTAL + 1 {
             let pixels = self.pixels.clone();
             let pos = view.screen(point) * ui.ctx().pixels_per_point();
             ui.ctx().request_screenshot(move |img| {
                 let _ = pixels.set([
-                    img[(img.width() / 2, img.height() / 2)],
+                    img[(img.width() / 4, img.height() / 2)],
                     img[(pos.x as usize, pos.y as usize)],
+                    img[(img.width() * 3 / 4, img.height() / 2)],
                 ]);
             });
         }
+        ui.ctx().request_repaint();
+    }
+
+    fn check_splines(&self, ui: &mut egui::Ui) {
+        use crate::graph::{Graph, Kind};
+        let mut graph = Graph::empty();
+        let meshes = [0, 1].map(|_| graph.add(Kind::Source(Primitive::CUBE), None));
+        let id = graph.add_from_selection(Kind::SplinesToPointPairs(Default::default()), &meshes);
+        let scenes = graph.pair_scenes(graph.get(id).unwrap());
+        let lines = graph.models.draw_surfaces(id, &scenes).map(|surface| {
+            let surface = surface.unwrap();
+            let points = [(-0.75, -0.25), (0., 0.4), (0.75, -0.25)]
+                .map(|(x, z)| surface.hit(Vec3::new(x, -3., z), Vec3::Y).unwrap());
+            crate::modeling::SurfaceSpline {
+                points: points.into(),
+                closed: false,
+            }
+        });
+        let Kind::SplinesToPointPairs(s) = &mut graph.get_mut(id).unwrap().kind else {
+            unreachable!()
+        };
+        s.drawn.push(lines);
+        Viewport::default().show(
+            ui,
+            ui.max_rect(),
+            &mut graph,
+            &mut vec![id],
+            &mut Default::default(),
+        );
+        let counts = self.spline_pixels.clone();
+        ui.ctx().request_screenshot(move |img| {
+            let mut found = [0; 2];
+            let mint = crate::ui::MINT;
+            for (i, pixel) in img.pixels().iter().enumerate() {
+                if pixel.r().abs_diff(mint.r()) < 8
+                    && pixel.g().abs_diff(mint.g()) < 8
+                    && pixel.b().abs_diff(mint.b()) < 8
+                {
+                    found[usize::from(i % img.width() >= img.width() / 2)] += 1;
+                }
+            }
+            let _ = counts.set(found);
+        });
         ui.ctx().request_repaint();
     }
 
@@ -195,8 +269,10 @@ impl eframe::App for Orbit {
             if f == TOTAL {
                 self.report(frame.wgpu_render_state().unwrap());
             }
-            if self.pixels.get().is_some() || f > TOTAL + 120 {
+            if self.spline_pixels.get().is_some() || f > TOTAL + 120 {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            } else if self.pixels.get().is_some() {
+                self.check_splines(ui);
             } else {
                 self.check_zoom(ui);
             }
@@ -305,6 +381,8 @@ fn live_vulkan_viewport() {
     };
     let pixels = Arc::new(OnceLock::new());
     let result = pixels.clone();
+    let spline_pixels = Arc::new(OnceLock::new());
+    let counts = spline_pixels.clone();
     eframe::run_native(
         "uv3D Vulkan test",
         options,
@@ -314,12 +392,22 @@ fn live_vulkan_viewport() {
             assert_eq!(gpu.backend, Backend::Vulkan);
             println!("{} {}", gpu.name, gpu.driver_info);
             install(state);
-            Ok(Box::new(Orbit::new(state, result)))
+            Ok(Box::new(Orbit::new(state, result, counts)))
         }),
     )
     .unwrap();
-    let [pixel, point] = pixels.get().expect("missing orthographic capture");
-    println!("Orthographic center {pixel:?}, point {point:?}");
+    let [pixel, point, fixed] = pixels.get().expect("missing orthographic capture");
+    let counts = spline_pixels.get().expect("missing spline capture");
+    println!("Surface spline pixels {counts:?}");
+    assert!(
+        counts.iter().all(|&count| count > 150),
+        "missing spline overlay"
+    );
+    println!("Orthographic center {pixel:?}, point {point:?}, second view {fixed:?}");
+    assert!(
+        fixed.g() > fixed.b().saturating_add(50),
+        "second viewport was overwritten"
+    );
     assert!(point.r() > 200 && point.b() < 100, "selected point missing");
     assert!(
         pixel.b() > pixel.r().saturating_add(50),
