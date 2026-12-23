@@ -218,7 +218,11 @@ fn delete_modes_preserve_wires_and_handle_wholly_empty_results() {
     }
     g.disconnect(op, 1);
     assert_eq!(counts(&g, op), [0, 0, 0]);
-    assert_eq!(g.evaluate().bounds(), None);
+    let scene = g.evaluate();
+    assert_eq!(
+        scene.bounds(&MeshCache::default().update(&scene, None)),
+        None
+    );
     let sub = g.add(Kind::Subdivision(Default::default()), Some(op));
     assert_eq!(counts(&g, sub), [0, 0, 0]);
     let (mut g, _, mask) = cube_mask(Edge, &[0]);

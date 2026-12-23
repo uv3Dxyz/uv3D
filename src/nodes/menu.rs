@@ -33,12 +33,16 @@ impl NodeMenu {
         body: Rect,
         context_click: bool,
     ) -> Option<(Kind, bool)> {
-        divider(ui.painter(), head.left() + 148., head.center().y);
-        let width = add_width(head);
+        let (start, width) = if head.width() < 300. {
+            (46., if head.width() >= 250. { 88. } else { 46. })
+        } else {
+            divider(ui.painter(), head.left() + 148., head.center().y);
+            (158., add_width(head))
+        };
         let add = hit(
             ui,
             Rect::from_center_size(
-                head.left_center() + vec2(158. + width / 2., 0.),
+                head.left_center() + vec2(start + width / 2., 0.),
                 vec2(width, 28.),
             ),
             "add",
@@ -167,6 +171,7 @@ impl NodeMenu {
             Kind::TransferMorphs(Default::default()),
             Kind::TransferAttributes(Default::default()),
             Kind::Uv(Default::default()),
+            Kind::Sculpt(Default::default()),
             Kind::SmoothMesh(Default::default()),
             Kind::LaplacianSmooth(Default::default()),
             Kind::CorrectiveSmooth(Default::default()),

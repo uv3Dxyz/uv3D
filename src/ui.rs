@@ -190,6 +190,12 @@ pub fn hit(ui: &Ui, rect: Rect, id: impl std::hash::Hash + std::fmt::Debug) -> R
         .on_hover_cursor(CursorIcon::PointingHand)
 }
 
+// Keep the primary widgets addressable from the app's global shortcuts.
+pub fn panel_id(slot: u32, key: impl std::hash::Hash + std::fmt::Debug) -> Id {
+    let id = Id::unique(key);
+    if slot == 0 { id } else { id.with(slot) }
+}
+
 pub fn highlight(p: &Painter, response: &Response, active: bool) -> Color32 {
     if active || response.hovered() {
         p.rect_filled(response.rect, 5, if active { ACTIVE } else { HOVER });
@@ -210,18 +216,21 @@ pub fn tool(ui: &Ui, at: Pos2, icon: Icon, help: &str, active: bool) -> Response
     resp.on_hover_text(help)
 }
 
-pub fn header(ui: &Ui, rect: Rect, icon: Icon, title: &str) -> Rect {
-    let height = if matches!(icon, Icon::Sliders) {
+pub fn header_height(icon: Icon) -> f32 {
+    if matches!(icon, Icon::Sliders) {
         32.
     } else {
         HEADER_H
-    };
-    let head = Rect::from_min_size(rect.min, vec2(rect.width(), height));
+    }
+}
+
+pub fn header(ui: &Ui, rect: Rect, icon: Icon, title: &str) -> Rect {
+    let head = Rect::from_min_size(rect.min, vec2(rect.width(), header_height(icon)));
     let p = ui.painter();
     p.rect_filled(head, 0, HEADER);
     p.hline(head.x_range(), head.bottom() - 0.5, Stroke::new(1., BORDER));
-    icon.draw(p, head.left_center() + vec2(22., 0.), 18., LABEL);
-    label(p, head.left_center() + vec2(40., 0.), title, 15., TEXT);
+    // The panel picker occupies the first 40 points of every header.
+    label(p, head.left_center() + vec2(44., 0.), title, 15., TEXT);
     head
 }
 

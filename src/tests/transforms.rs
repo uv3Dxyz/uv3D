@@ -702,7 +702,9 @@ fn zero_scale_allows_subsequent_masked_edits_and_nonuniform_bounds_fit_all_axes(
     begin(&mut h, Key::S, Key::Y, false);
     h.frame(vec![Event::Text("10".into())]);
     h.key(Key::Enter, Modifiers::NONE);
-    assert!(h.studio.graph.evaluate().bounds().unwrap().1 >= 10.);
+    let scene = h.studio.graph.evaluate();
+    let mesh = h.studio.objects.mesh(&scene, None);
+    assert!(scene.bounds(&mesh).unwrap().1 >= 10.);
 }
 
 #[test]

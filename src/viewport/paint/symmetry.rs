@@ -2,7 +2,7 @@ use super::{Brush, Mesh, PartRange, Picker, Values};
 use crate::graph::{Element, Scene};
 use crate::modeling::symmetry_frame as frame;
 use crate::ui;
-use crate::viewport::pick::{SurfaceBrush, View};
+use crate::viewport::pick::{Contact, SurfaceBrush, View};
 use eframe::egui::*;
 use glam::{Mat4, Vec3};
 
@@ -47,27 +47,80 @@ impl Brush {
     }
 }
 
-pub(super) struct Mirrors {
-    views: Vec<Picker>,
+// A single brush contact in the original mesh's world coordinates.
+pub(in crate::viewport) struct Dab<'a> {
+    pub range: PartRange<'a>,
+    pub hits: &'a [(u32, f32)],
+    pub center: Vec3,
+    pub radius: f32,
+    pub reflection: Mat4,
+    symmetry_from_world: Mat4,
+}
+
+impl Dab<'_> {
+    // At a mirror plane both brush copies touch the same vertex. Discard
+    // motion across the plane even when one copy wins the distance test.
+    pub fn constrain_motion(&self, axes: [bool; 3]) -> impl Fn(Vec3, Vec3) -> Vec3 {
+        let frame = axes.contains(&true).then(|| {
+            let local = self.symmetry_from_world * self.range.part.model;
+            let tolerance = self.radius * 1e-5;
+            let rows = self.symmetry_from_world.transpose();
+            let epsilon = Vec3::new(
+                rows.x_axis.truncate().length(),
+                rows.y_axis.truncate().length(),
+                rows.z_axis.truncate().length(),
+            ) * tolerance;
+            (local, local.inverse(), epsilon)
+        });
+        move |point, delta| {
+            let Some((local, inverse, epsilon)) = frame else {
+                return delta;
+            };
+            let position = local.transform_point3(point);
+            let mut motion = local.transform_vector3(delta);
+            let mut locked = false;
+            for axis in 0..3 {
+                if axes[axis] && position[axis].abs() <= epsilon[axis] {
+                    motion[axis] = 0.;
+                    locked = true;
+                }
+            }
+            if locked {
+                inverse.transform_vector3(motion)
+            } else {
+                delta
+            }
+        }
+    }
+}
+
+pub(in crate::viewport) struct Mirrors {
+    parts: Vec<crate::graph::Part>,
+    views: Vec<(Mat4, Picker)>,
     surface: SurfaceBrush,
     inverse: Mat4,
     axes: [bool; 3],
 }
 
 impl Mirrors {
-    pub fn new(axes: [bool; 3], scene: &Scene, picker: &Picker) -> Self {
+    pub fn new(axes: [bool; 3], scene: &Scene, picker: &Picker, surface: SurfaceBrush) -> Self {
         let frame = frame(scene);
         // Reflect the evaluated mesh into the original brush projection. This
         // preserves depth tests and brush distance even on the far side.
         let views = reflections(axes, frame)
-            .map(|m| picker.reflected(scene, m))
+            .map(|m| (m, picker.reflected(scene, m)))
             .collect();
         Self {
             views,
-            surface: SurfaceBrush::new(picker.mesh()),
+            surface,
+            parts: scene.parts.clone(),
             inverse: frame.inverse(),
             axes,
         }
+    }
+
+    pub fn matches(&self, scene: &Scene) -> bool {
+        crate::modeling::same_geometry(&self.parts, &scene.parts)
     }
 
     pub fn sample(
@@ -81,7 +134,7 @@ impl Mirrors {
     ) -> Values {
         let mut hits = Values::new();
         if scene.parts.first().is_some_and(|p| p.spline.is_some()) {
-            for view in std::iter::once(source).chain(self.views.iter()) {
+            for view in std::iter::once(source).chain(self.views.iter().map(|(_, p)| p)) {
                 for (key, points) in view.paint_curves(scene, start, end, radius) {
                     let values = hits.entry(key).or_default();
                     for (i, w) in points {
@@ -92,6 +145,41 @@ impl Mirrors {
             }
             return hits;
         }
+        self.sweep(source, scene, domain, [start, end], radius, |dab| {
+            let values = hits.entry(dab.range.part.key.clone()).or_default();
+            for &(i, w) in dab.hits {
+                let value = values.entry(i).or_default();
+                *value = value.max(w);
+            }
+        });
+        hits
+    }
+
+    pub fn sweep(
+        &mut self,
+        source: &Picker,
+        scene: &Scene,
+        domain: Element,
+        [start, end]: [Pos2; 2],
+        radius: f32,
+        mut visit: impl FnMut(Dab<'_>),
+    ) {
+        let mut hits = Vec::new();
+        let mut emit = |picker: &Picker, contact: Contact, size: f32, reflection: Mat4| {
+            let range = self
+                .surface
+                .dab(picker, scene, domain, contact, size, &mut hits);
+            // Each reflection is its own inverse. The hit on the reflected
+            // mesh maps back to the real center, even across a join.
+            visit(Dab {
+                range,
+                hits: &hits,
+                center: reflection.transform_point3(contact.world),
+                radius: size,
+                reflection,
+                symmetry_from_world: self.inverse,
+            });
+        };
         let delta = start.distance(end);
         let steps = (delta / (radius * 0.35).min(8.)).ceil() as usize;
         for i in 0..=steps {
@@ -100,9 +188,8 @@ impl Mirrors {
                 continue;
             };
             let size = contact.scale * radius;
-            self.surface
-                .dab(source, scene, domain, contact, size, &mut hits);
-            for mirror in &self.views {
+            emit(source, contact, size, Mat4::IDENTITY);
+            for &(reflection, ref mirror) in &self.views {
                 if let Some(mut other) = mirror.contact(pos)
                     && other.world.distance(contact.world) <= size
                 {
@@ -111,12 +198,10 @@ impl Mirrors {
                     if other.world.distance(contact.world) < contact.scale * 0.001 {
                         other.world = contact.world;
                     }
-                    self.surface
-                        .dab(mirror, scene, domain, other, size, &mut hits);
+                    emit(mirror, other, size, reflection);
                 }
             }
         }
-        hits
     }
 
     // Fractional Boolean coverage should make the same choice at a point and

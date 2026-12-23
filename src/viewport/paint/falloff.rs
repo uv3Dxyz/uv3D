@@ -150,13 +150,15 @@ impl Falloff {
             Rect::from_center_size(field.left_center() + vec2(20., 0.), vec2(23., 12.)),
             data_type,
         );
-        ui::label(
-            p,
-            field.left_center() + vec2(40., 0.),
-            self.curve(data_type).name(),
-            13.5,
-            ui::TEXT,
-        );
+        if field.width() >= 118. {
+            ui::label(
+                p,
+                field.left_center() + vec2(40., 0.),
+                self.curve(data_type).name(),
+                13.5,
+                ui::TEXT,
+            );
+        }
         Icon::Down.draw(p, field.right_center() - vec2(13., 0.), 14., ui::MUTED);
         Popup::from_toggle_button_response(&response)
             .close_behavior(PopupCloseBehavior::CloseOnClickOutside)

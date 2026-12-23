@@ -291,7 +291,7 @@ impl EditMenu {
         };
         let size = vec2(width, 46. + step * count as f32 + gap);
         let center = body
-            .shrink2(size * 0.5 + Vec2::splat(6.))
+            .shrink2((size * 0.5 + Vec2::splat(6.)).min(body.size() * 0.49))
             .clamp(self.start + size * 0.5 - vec2(26., 20.));
         let rect = Rect::from_center_size(center, size);
         let row = |index: usize| {

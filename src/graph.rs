@@ -9,6 +9,9 @@ mod bone_deform;
 mod branches;
 pub use branches::{BranchPosition, SplineBranch, SplineRef};
 mod embedded;
+mod names;
+mod sculpt;
+pub use sculpt::Sculpt;
 mod weights;
 pub use blend_shape::BlendShape;
 pub use bone::BoneSpace;
@@ -268,8 +271,7 @@ pub struct Deformation {
     // Apply Subset and the deform nodes write part-local coordinates. Keeping these
     // in the edit stack preserves the original primitive and element IDs.
     pub positions: Arc<[[f32; 3]]>,
-    radius: f32,
-    same_layer: bool,
+    additive: bool,
 }
 
 impl Deformation {
@@ -277,7 +279,12 @@ impl Deformation {
     pub(crate) fn apply<T>(&self, vertices: &mut [T], position: impl Fn(&mut T) -> &mut [f32; 3]) {
         if !self.positions.is_empty() {
             for (&id, &p) in self.vertices.iter().zip(self.positions.iter()) {
-                *position(&mut vertices[id as usize]) = p;
+                let target = position(&mut vertices[id as usize]);
+                *target = if self.additive {
+                    (Vec3::from(*target) + Vec3::from(p)).into()
+                } else {
+                    p
+                };
             }
             return;
         }
@@ -294,18 +301,12 @@ impl Deformation {
     }
 
     pub(crate) fn replace(vertices: impl Into<Arc<[u32]>>, positions: Vec<[f32; 3]>) -> Self {
-        let radius = positions
-            .iter()
-            .map(|&p| Vec3::from(p).length_squared())
-            .fold(0., f32::max)
-            .sqrt();
         Self {
             vertices: vertices.into(),
             weights: Arc::default(),
             matrix: Mat4::IDENTITY,
             positions: positions.into(),
-            radius,
-            same_layer: false,
+            additive: false,
         }
     }
 }
@@ -313,7 +314,7 @@ impl Deformation {
 impl PartialEq for Deformation {
     fn eq(&self, other: &Self) -> bool {
         self.matrix == other.matrix
-            && self.same_layer == other.same_layer
+            && self.additive == other.additive
             && same_buffer(&self.positions, &other.positions)
             && same_buffer(&self.vertices, &other.vertices)
             && same_buffer(&self.weights, &other.weights)
@@ -419,7 +420,7 @@ impl Part {
                 return;
             };
             let inverse = self.model.inverse();
-            let mut deform = |vertices: &Arc<[u32]>, center, same_layer| {
+            let mut deform = |vertices: &Arc<[u32]>, center| {
                 let weights = if selection.weights.is_empty() || selection.islands.is_empty() {
                     selection.weights.clone()
                 } else {
@@ -433,15 +434,14 @@ impl Part {
                     weights,
                     matrix: inverse * t.matrix(basis, center) * self.model,
                     positions: Arc::default(),
-                    radius: 0.,
-                    same_layer,
+                    additive: false,
                 });
             };
             if selection.islands.is_empty() {
-                deform(&selection.vertices, pivot, false);
+                deform(&selection.vertices, pivot);
             } else {
-                for (i, group) in selection.islands.iter().enumerate() {
-                    deform(&group.vertices, pivot + group.offset, i != 0);
+                for group in selection.islands.iter() {
+                    deform(&group.vertices, pivot + group.offset);
                 }
             }
         } else {
@@ -476,23 +476,12 @@ impl Part {
                 weights: Arc::default(),
                 matrix: self.model.inverse() * model,
                 positions: Arc::default(),
-                radius: 0.,
-                same_layer: false,
+                additive: false,
             });
         } else {
             self.model = model;
         }
     }
-}
-
-// Bound the largest stretch by the row sum of AᵀA. This also covers
-// shear from successive rotations and nonuniform scales.
-fn stretch(matrix: Mat4) -> f32 {
-    let a = glam::Mat3::from_mat4(matrix);
-    let gram = a.transpose() * a;
-    (gram.x_axis.abs() + gram.y_axis.abs() + gram.z_axis.abs())
-        .max_element()
-        .sqrt()
 }
 
 impl Scene {
@@ -503,53 +492,28 @@ impl Scene {
         })
     }
 
-    pub fn bounds(&self) -> Option<(Vec3, f32)> {
-        let nonempty = self.parts.iter().filter(|part| part.shape.counts().0 > 0);
-        let mut spheres = nonempty.map(|part| {
-            if let Primitive::Obj(Some(data)) = &part.shape
-                && part.deformations.is_empty()
-            {
-                let (center, radius) = data.bounds();
-                return (
-                    part.model.transform_point3(center),
-                    radius * stretch(part.model),
-                );
-            }
-            let center = part.model.transform_point3(Vec3::ZERO);
-            let scale = stretch(part.model);
-            let mut radius = part.shape.radius();
-            let mut input = radius;
-            for op in &part.deformations {
-                if !op.positions.is_empty() {
-                    radius = radius.max(op.radius);
-                    continue;
-                }
-                // Disjoint islands in one mask all transform the same input mesh.
-                if !op.same_layer {
-                    input = radius;
-                }
-                radius =
-                    radius.max(op.matrix.w_axis.truncate().length() + input * stretch(op.matrix));
-            }
-            (center, radius * scale)
-        });
-        let (mut center, mut radius) = spheres.next()?;
-        for (c, r) in spheres {
-            let delta = c - center;
-            let dist = delta.length();
-            if dist + r <= radius {
+    // Frame the evaluated geometry. A sculpt, masked transform or deformation
+    // can move the entire surface away from its original pivot.
+    pub fn bounds(&self, mesh: &crate::geometry::Mesh) -> Option<(Vec3, f32)> {
+        let mut min = Vec3::splat(f32::INFINITY);
+        let mut max = -min;
+        for (i, vertex) in mesh.vertices.iter().enumerate() {
+            if mesh.hidden.get(Element::Vertex, i) {
                 continue;
             }
-            if dist + radius <= r {
-                center = c;
-                radius = r;
-            } else {
-                let expanded = (radius + dist + r) * 0.5;
-                center += delta * ((expanded - radius) / dist);
-                radius = expanded;
+            let point = self.parts[vertex.part as usize]
+                .model
+                .transform_point3(vertex.position.into());
+            if point.is_finite() {
+                min = min.min(point);
+                max = max.max(point);
             }
         }
-        Some((center, radius))
+        if !min.is_finite() {
+            return None;
+        }
+        let center = min.midpoint(max);
+        Some((center, center.distance(max)))
     }
 }
 
@@ -733,6 +697,7 @@ pub enum Kind {
     SoftAlignment(crate::modeling::SoftAlignment),
     FixSymmetry(crate::modeling::FixSymmetry),
     Uv(crate::modeling::uv::Uv),
+    Sculpt(Sculpt),
     SmoothMesh(crate::modeling::SmoothMesh),
     LaplacianSmooth(crate::modeling::LaplacianSmooth),
     CorrectiveSmooth(crate::modeling::CorrectiveSmooth),
@@ -797,8 +762,10 @@ impl Kind {
     }
 
     fn allows_repeated_inputs(&self) -> bool {
-        matches!(self, Self::AttributeMath(_) | Self::CurveToMesh { .. })
-            || self.weighted_deform()
+        matches!(
+            self,
+            Self::AttributeMath(_) | Self::CurveToMesh { .. } | Self::Sculpt(_)
+        ) || self.weighted_deform()
             || self.alignment()
             || self.point_pairs()
     }
@@ -1021,6 +988,7 @@ impl Kind {
             Self::SoftAlignment(_) => "Soft Alignment",
             Self::FixSymmetry(_) => "Fix Symmetry",
             Self::Uv(_) => "UV",
+            Self::Sculpt(_) => "Sculpt",
             Self::SmoothMesh(_) => "Smooth Mesh",
             Self::LaplacianSmooth(_) => "Laplacian Smooth",
             Self::CorrectiveSmooth(_) => "Corrective Smooth",
@@ -1076,6 +1044,7 @@ impl Kind {
             Self::SoftAlignment(_) => Self::SoftAlignment(Default::default()),
             Self::FixSymmetry(_) => Self::FixSymmetry(Default::default()),
             Self::Uv(_) => Self::Uv(Default::default()),
+            Self::Sculpt(_) => Self::Sculpt(Default::default()),
             Self::SmoothMesh(_) => Self::SmoothMesh(Default::default()),
             Self::LaplacianSmooth(_) => Self::LaplacianSmooth(Default::default()),
             Self::CorrectiveSmooth(_) => Self::CorrectiveSmooth(Default::default()),
@@ -1245,7 +1214,8 @@ impl Node {
     }
 
     fn hides_input(&self, slot: usize) -> bool {
-        (self.kind.alignment() && slot < 2)
+        matches!(self.kind, Kind::Sculpt(_))
+            || (self.kind.alignment() && slot < 2)
             || (slot == 1 && self.bone())
             || (slot == 0 && self.bone_deform())
             || matches!(self.kind, Kind::BlendShape(_))
@@ -1368,7 +1338,7 @@ impl Node {
         if self.kind.masked_modifier() || matches!(self.kind, Kind::AttributeMath(_)) {
             self.inputs.resize(2, None);
         }
-        if matches!(self.kind, Kind::Subdivision(_)) {
+        if matches!(self.kind, Kind::Subdivision(_) | Kind::Sculpt(_)) {
             self.inputs.resize(3, None);
         }
         if matches!(self.kind, Kind::Curve(_)) && self.inputs.iter().all(Option::is_none) {
@@ -1732,6 +1702,8 @@ impl Graph {
                 Kind::SoftAlignment(s) => slots == 4 && s.valid(),
                 Kind::FixSymmetry(s) => slots == 2 && s.valid(),
                 Kind::Uv(ref s) => slots == 1 && s.valid(),
+                // Older projects may omit Clone Source or both optional inputs.
+                Kind::Sculpt(ref s) => matches!(slots, 1..=3) && s.valid(),
                 Kind::SmoothMesh(s) => slots == 2 && s.valid(),
                 Kind::LaplacianSmooth(s) => slots == 2 && s.valid(),
                 Kind::CorrectiveSmooth(s) => slots == 2 && s.valid(),
@@ -1864,7 +1836,7 @@ impl Graph {
             }
             if matches!(
                 node.kind,
-                Kind::LoopCut(_) | Kind::SurfaceDeform(_) | Kind::Subdivision(_)
+                Kind::LoopCut(_) | Kind::SurfaceDeform(_) | Kind::Subdivision(_) | Kind::Sculpt(_)
             ) {
                 node.update_sockets();
             }
@@ -1891,34 +1863,7 @@ impl Graph {
                 }
             }
         }
-        for mut node in std::mem::take(&mut self.nodes) {
-            node.name = self.unique_name(node.name.trim(), None);
-            self.nodes.push(node);
-        }
-    }
-
-    // Wires and masks use stable IDs. Display names share one namespace even
-    // when an entire group is duplicated or a project is opened.
-    fn unique_name(&self, requested: &str, except: Option<NodeId>) -> String {
-        let used = |s: &str| {
-            self.nodes
-                .iter()
-                .any(|n| Some(n.id) != except && n.name == s)
-        };
-        if !used(requested) {
-            return requested.to_owned();
-        }
-        let (base, mut suffix) = requested
-            .rsplit_once('.')
-            .and_then(|(base, digits)| Some((base, digits.parse::<u64>().ok()?)))
-            .unwrap_or((requested, 0));
-        loop {
-            suffix = suffix.wrapping_add(1).max(1);
-            let candidate = format!("{base}.{suffix:03}");
-            if !used(&candidate) {
-                return candidate;
-            }
-        }
+        names::assign(&[], &mut self.nodes);
     }
 
     pub fn rename(&mut self, id: NodeId, requested: &str) {
@@ -2252,6 +2197,7 @@ impl Graph {
                 | Kind::BlendShape(_)
                 | Kind::Material(_)
                 | Kind::Uv(_)
+                | Kind::Sculpt(_)
                 | Kind::TransferAttributes(_)
                 | Kind::TransferMorphs(_)
                 | Kind::Subset
@@ -2328,6 +2274,7 @@ impl Graph {
                 | Kind::BlendShape(_)
                 | Kind::Material(_)
                 | Kind::Uv(_)
+                | Kind::Sculpt(_)
                 | Kind::TransferAttributes(_)
                 | Kind::TransferMorphs(_)
                 | Kind::ApplySubset(_)
@@ -2608,6 +2555,7 @@ impl Graph {
                 | Kind::BoneDeform(_)
                 | Kind::BlendShape(_)
                 | Kind::Uv(_)
+                | Kind::Sculpt(_)
                 | Kind::FixSymmetry(_)
                 | Kind::SmoothMesh(_)
                 | Kind::LaplacianSmooth(_)
@@ -2701,6 +2649,7 @@ impl Graph {
                             self.apply_bones(node, &mut parts, preview);
                         }
                         Kind::Uv(ref s) => self.models.uv(id, &mut parts, s),
+                        Kind::Sculpt(ref sculpt) => sculpt.apply(&mut parts),
                         Kind::FixSymmetry(settings) => {
                             if let Ok(mask) = self.modifier_mask(node) {
                                 self.models
@@ -3088,6 +3037,9 @@ impl Graph {
         let mut copies: Vec<_> = ids.iter().filter_map(|&id| self.get(id).cloned()).collect();
         let mut remap = HashMap::new();
         for node in &mut copies {
+            if node.attribute() && node.attribute_name.is_empty() {
+                node.attribute_name = node.name.clone();
+            }
             remap.insert(node.id, self.next_id);
             node.id = self.next_id;
             self.next_id += 1;
@@ -3109,15 +3061,12 @@ impl Graph {
                 self.next_id += 1;
             }
         }
+        names::assign(&self.nodes, &mut copies);
         // Keep external inputs shared. Only wires within the copied subgraph
         // should point to the new nodes, regardless of selection order.
         let mut selection = Vec::with_capacity(copies.len());
         for mut node in copies {
             node.viewport_transform = false;
-            if node.attribute() && node.attribute_name.is_empty() {
-                node.attribute_name = node.name.clone();
-            }
-            node.name = self.unique_name(&node.name, None);
             if let Some(attribute) = node.kind.attribute_data_mut() {
                 let remap_key = |mut key: MeshKey| {
                     if let Some(&source) = remap.get(&key.source) {
@@ -3129,6 +3078,9 @@ impl Graph {
                     .into_iter()
                     .map(|(k, v)| (remap_key(k), v))
                     .collect();
+            }
+            if let Kind::Sculpt(sculpt) = &mut node.kind {
+                sculpt.remap(&remap);
             }
             if let Some(mix) = node.kind.target_mix_mut() {
                 mix.remap_targets(&remap);
@@ -3230,8 +3182,10 @@ impl Graph {
                         input = old.inputs[0];
                         continue;
                     }
-                    if matches!(old.kind, Kind::ApplySubset(_) | Kind::BlendShape(_))
-                        || old.kind.weighted_deform()
+                    if matches!(
+                        old.kind,
+                        Kind::ApplySubset(_) | Kind::BlendShape(_) | Kind::Sculpt(_)
+                    ) || old.kind.weighted_deform()
                         || old.kind.alignment()
                     {
                         input = old.primary_input();
@@ -3477,6 +3431,17 @@ impl Graph {
         if kind.weighted_deform() {
             return self.add_deform(kind, selected);
         }
+        if matches!(kind, Kind::Sculpt(_)) {
+            let mut meshes = selected
+                .iter()
+                .copied()
+                .filter(|&id| self.get(id).is_some_and(Node::mesh));
+            let editable = meshes.next();
+            if let Some(reference) = meshes.next() {
+                return self.add_branch(kind, vec![editable, Some(reference), meshes.next()], 3, 0);
+            }
+            return self.add_node(kind, editable, None);
+        }
         if matches!(kind, Kind::TransferAttributes(_)) {
             let destination = selected
                 .iter()
@@ -3705,6 +3670,7 @@ impl Graph {
             Kind::Transform(_)
             | Kind::Material(_)
             | Kind::Uv(_)
+            | Kind::Sculpt(_)
             | Kind::TransferAttributes(_)
             | Kind::FixSymmetry(_)
             | Kind::SmoothMesh(_)

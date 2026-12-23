@@ -99,6 +99,41 @@ fn obj_menu_and_embedded_geometry_survive_a_missing_or_invalid_file() {
 }
 
 #[test]
+fn empty_geometry_cannot_replace_an_existing_obj() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut g = Graph::empty();
+    let source = load(&mut g, dir.path(), MIXED);
+    let deleted = g.add(Kind::Delete(crate::modeling::Delete::Auto), Some(source));
+    let save = g.add(Kind::SaveObj(None), Some(deleted));
+    let path = dir.path().join("output.obj");
+    fs::write(&path, MIXED).unwrap();
+    assert_eq!(g.evaluate_node(deleted).counts(), (0, 0));
+    assert!(g.save_obj(save, &path).is_err());
+    assert_eq!(fs::read_to_string(path).unwrap(), MIXED);
+    assert_eq!(g.get(save).unwrap().kind, Kind::SaveObj(None));
+}
+
+#[test]
+fn framing_a_sculpted_scan_uses_the_edited_surface_away_from_the_origin() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut g = Graph::empty();
+    let source = load(
+        &mut g,
+        dir.path(),
+        "v 1000 0 0\nv 1002 0 0\nv 1000 0 2\nf 1 2 3\n",
+    );
+    let key = g.evaluate_node(source).parts[0].key.clone();
+    let mut sculpt = crate::graph::Sculpt::default();
+    sculpt.set_offsets(&key, &[(1, glam::vec3(2., 0., 0.))].into());
+    let id = g.add(Kind::Sculpt(sculpt), Some(source));
+    let scene = g.evaluate_node(id);
+    let mesh = MeshCache::default().update(&scene, None);
+    let (center, radius) = scene.bounds(&mesh).unwrap();
+    assert_eq!(center, glam::vec3(1002., 0., 1.));
+    assert!((radius - 5f32.sqrt()).abs() < 1e-5);
+}
+
+#[test]
 fn triangle_domains_use_three_distinct_corners_and_edges() {
     let dir = tempfile::tempdir().unwrap();
     let mut g = Graph::empty();
@@ -261,6 +296,8 @@ fn invalid_obj_records_do_not_replace_the_last_successful_load() {
         "f 1//2 2 3",
         "f 1 1 2",
         "f 1 2 3 3",
+        "l 1/9 2/1",
+        "l 1/2/3 2/1",
         "f 1 2 3 \\",
     ] {
         fs::write(&path, format!("{MIXED}{invalid}")).unwrap();

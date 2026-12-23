@@ -24,6 +24,8 @@ mod merge;
 mod paths;
 mod poke;
 mod remove;
+mod sculpt_reference;
+pub(crate) use sculpt_reference::SculptReference;
 mod resample;
 pub use resample::{Sampling, TransferAttributes, TransferMorphs};
 mod shrinkwrap;
@@ -353,7 +355,7 @@ impl Entry {
     }
 }
 
-fn same_geometry(a: &[Part], b: &[Part]) -> bool {
+pub(crate) fn same_geometry(a: &[Part], b: &[Part]) -> bool {
     a.len() == b.len()
         && a.iter().zip(b).all(|(p, q)| {
             p.key == q.key

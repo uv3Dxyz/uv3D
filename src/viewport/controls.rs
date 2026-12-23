@@ -91,6 +91,8 @@ pub struct Overlays {
     #[serde(skip)]
     frames: u32,
     #[serde(skip)]
+    last_frame: u64,
+    #[serde(skip)]
     frame_ms: Option<f64>,
 }
 
@@ -103,6 +105,7 @@ impl Default for Overlays {
             performance: false,
             sample_start: None,
             frames: 0,
+            last_frame: 0,
             frame_ms: None,
         }
     }
@@ -150,7 +153,11 @@ impl Overlays {
         ctx.request_repaint();
         let now = ctx.input(|i| i.time);
         if let Some(start) = self.sample_start {
-            self.frames += 1;
+            let frame = ctx.cumulative_frame_nr();
+            if self.last_frame != frame {
+                self.frames += 1;
+                self.last_frame = frame;
+            }
             let elapsed = now - start;
             if elapsed >= 0.35 {
                 self.frame_ms = (elapsed < 1.).then(|| 1000. * elapsed / self.frames as f64);

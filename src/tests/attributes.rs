@@ -58,6 +58,20 @@ fn toggle_mirror(h: &mut Harness, name: &str) {
 }
 
 #[test]
+fn resizing_during_paint_restores_the_original_attribute() {
+    let (mut h, id) = float_paint_cube();
+    let before = h.studio.graph.clone();
+    let p = pos2(294., 420.);
+    h.pointer_button(PointerButton::Primary, p, true);
+    assert!(h.studio.graph.attribute(id).unwrap().count() > 0);
+    h.size.x += 120.;
+    h.frame(vec![]);
+    h.pointer_button(PointerButton::Primary, p, false);
+    assert_eq!(h.studio.graph, before);
+    assert!(!h.studio.objects.busy());
+}
+
+#[test]
 fn mirrored_vertex_strokes_combine_all_axes_and_undo_together() {
     let (mut h, id) = float_paint_cube();
     assert_eq!(h.studio.objects.brushes[&id].symmetry, [false; 3]);

@@ -21,9 +21,9 @@ pub struct Gizmo {
     // Older projects saved the gizmo independently of the selection tool.
     #[serde(rename = "tool")]
     pub(super) legacy: Option<Tool>,
-    // Use the handles from the last rendered frame for hit testing.
+    // Each camera projects the handles to different screen positions.
     #[serde(skip)]
-    handles: Option<Handles>,
+    handles: std::collections::HashMap<Id, Handles>,
 }
 
 struct Handles {
@@ -195,10 +195,17 @@ impl Handles {
 }
 
 impl Gizmo {
-    pub fn toolbar(&mut self, ui: &Ui, start: Pos2, selected: &mut ViewportTool, pivot_edit: bool) {
+    pub fn toolbar(
+        &mut self,
+        ui: &Ui,
+        start: Pos2,
+        direction: Vec2,
+        selected: &mut ViewportTool,
+        pivot_edit: bool,
+    ) {
         let height = if pivot_edit { 71. } else { 103. };
         ui.painter().rect_filled(
-            Rect::from_center_size(start + vec2(0., (height - 39.) / 2.), vec2(37., height)),
+            Rect::from_two_pos(start, start + direction * (height - 39.)).expand2(vec2(18.5, 19.5)),
             7,
             BAR,
         );
@@ -214,32 +221,32 @@ impl Gizmo {
                 continue;
             }
             let active = *selected == ViewportTool::Gizmo(mode);
-            if tool(ui, start + vec2(0., i as f32 * 32.), icon, help, active).clicked() {
+            if tool(ui, start + direction * (i as f32 * 32.), icon, help, active).clicked() {
                 *selected = if active {
                     ViewportTool::Box
                 } else {
                     ViewportTool::Gizmo(mode)
                 };
-                self.handles = None;
+                self.handles.clear();
                 ui.ctx().request_repaint();
             }
         }
     }
 
-    pub fn pick(&self, pos: Pos2, mode: Tool) -> Option<(Tool, Constraint)> {
-        Some((mode, self.handles.as_ref()?.pick(pos, mode)?))
+    pub fn pick(&self, id: Id, pos: Pos2, mode: Tool) -> Option<(Tool, Constraint)> {
+        Some((mode, self.handles.get(&id)?.pick(pos, mode)?))
     }
 
     pub fn show(
         &mut self,
         p: &Painter,
-        view: &View,
+        (id, view): (Id, &View),
         frame: Option<&TransformFrame>,
         orientation: Orientation,
         active: Option<Tool>,
         op: Option<&Operation>,
     ) {
-        self.handles = None;
+        self.handles.remove(&id);
         if let Some(op) = op {
             let base = Vec3::from(op.transform.pivot);
             let position = base + op.basis() * Vec3::from(op.transform.translation);
@@ -296,12 +303,13 @@ impl Gizmo {
             let hot = p
                 .ctx()
                 .pointer_hover_pos()
+                .filter(|&p| view.rect.contains(p))
                 .and_then(|pos| handles.pick(pos, tool));
             if hot.is_some() {
                 p.ctx().set_cursor_icon(CursorIcon::Grab);
             }
             handles.paint(p, tool, hot);
-            self.handles = Some(handles);
+            self.handles.insert(id, handles);
         }
     }
 }

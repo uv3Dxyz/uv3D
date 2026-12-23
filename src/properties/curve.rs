@@ -5,12 +5,7 @@ use crate::{
 };
 use eframe::egui::*;
 
-pub(super) fn editor(
-    ui: &mut Ui,
-    fields: &mut Parameters,
-    node: crate::graph::NodeId,
-    curve: &mut Curve,
-) {
+pub(super) fn editor(ui: &mut Ui, fields: &mut Parameters, id: Id, curve: &mut Curve) {
     fields.property_number(
         ui,
         "Factor",
@@ -19,7 +14,6 @@ pub(super) fn editor(
         0.0..=1.,
         (0.005, 3, ""),
     );
-    let id = Id::unique(("remap curve", node));
     let row = line(ui, 174.);
     let rect = row.shrink2(vec2(18., 5.));
     let graph = rect.shrink(10.);

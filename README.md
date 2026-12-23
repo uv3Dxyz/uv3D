@@ -1,6 +1,6 @@
 # uv3D
 
-uv3D is a native Rust prototype for procedural modeling. The first milestone connects a 3D viewport, a node editor and a properties panel in one resizable window.
+uv3D is a native Rust prototype for procedural modeling. Arrange 3D viewports, node editors and properties panels in one resizable window.
 
 ## Run
 
@@ -13,6 +13,23 @@ cargo run --release
 **View → VSync** synchronizes redraws with the monitor by default. Turn it off to test uncapped rendering where supported. This setting lasts for the current session. Disabling it can cause screen tearing and higher GPU use. Enable **Performance** in the viewport overlay menu to display frame timing.
 
 The starter graph is **Torus Knot → Transform → Material**. The eye on Material is on, so the viewport shows the shaded result. Drag **Tube radius** in Node Properties to reshape it. Select **Material** to change the color or roughness.
+
+## Arrange panels
+
+Each workspace tab (**Layout**, **Viewport** and **Nodes**) keeps its own arrangement in the project. Click the icon at the left of a panel header or right-click its title to open the panel menu.
+
+- **Change editors** by choosing **3D Viewport**, **Node Editor** or **Node Properties**.
+- **Split** by dragging a corner inward. Drag sideways for columns or up and down for rows. The menu also offers **Split Vertical** and **Split Horizontal** for equal halves. Enlarge the panel if a direction is unavailable.
+- **Resize** by dragging a divider. Double-click it to balance the two sides.
+- **Maximize** the panel under the pointer with **Ctrl+Space**. Press it again or click the layout icon in the top left to restore the previous arrangement. Maximizing is temporary and leaves the saved layout intact.
+- **Move** by dragging the header or its icon onto another panel. Drop near an edge to dock there or in the center to swap. The purple preview shows the drop location. Press **Esc** to cancel.
+- **Join** by dragging a corner across a shared divider until **Join panels** appears. The panel you dragged from closes. You can also choose **Close Panel** from its menu.
+
+All panels share the graph and selection. Split a 3D viewport to compare two camera angles, or split the Node Editor to work at two zoom levels. A split copies your manual pan and zoom. Each copy then navigates independently and keeps its view through resizing and reopening a project. Press **F** over a Node Editor to frame the graph and resume automatic fitting on resize.
+
+Scrolling stops at panel boundaries. In very narrow 3D views, open **Viewport display** to switch projection, and use the sliders icon beside the sculpt brush to adjust radius and strength. When a UV or point-pair node is active, the primary viewport hosts its specialized editor and extra viewports keep showing the scene.
+
+**View → Reset panel layout** restores the starting arrangement of all three tabs.
 
 ## Edit parameters
 
@@ -114,7 +131,7 @@ These nodes update when their inputs change.
 ## Load and save OBJ meshes
 
 1. Press **Tab** in the node editor, choose **Load OBJ**, then click **Load OBJ…** in Node Properties. The viewport frames the mesh. Use the green output for editing, attributes, transforms and joins.
-2. Select the mesh you want to export, add **Save OBJ**, then click **Save OBJ…** and choose a destination. The node exports its green input, including transforms, masked edits and joined parts. It only writes when you click the button.
+2. Select the mesh you want to export, add **Save OBJ**, then click **Save OBJ…** and choose a destination. The node exports its green input, including transforms, masked edits and joined parts. It only writes when you click the button. An input with no vertices leaves the destination file untouched.
 3. Save your **.uv** project to embed the imported mesh. **Reload** reads the original OBJ again. If loading fails, the existing mesh stays in place. Undo restores changes in the graph and leaves exported files on disk intact.
 
 Import combines object and group records into one mesh, preserving vertex order, triangles, quads, n-gons and UV seams. Each polygon remains a single editable face on import and export. The viewport triangulates faces for display and picking. Internal diagonals stay out of wireframes and edge selection. Export writes one object per joined part in world coordinates. The viewport recalculates normals. Meshes with only vertices or loose edges round-trip as OBJ vertex and line records. OBJ material libraries, custom normals and explicit point primitives are outside the current import and export support.
@@ -412,6 +429,46 @@ All parts share one mirror plane. The node matches opposite sides within a centr
 - With **Balance pose** enabled and nonzero dominance, raise **Joint bias** to follow the dominant side’s joint rotations more closely. Lower it to favor the average rotation while keeping the selected side’s shape.
 - **Preserve volume** reduces changes in local widths and edge lengths. It also corrects enclosed volume on closed central pieces when blending the two sides. Increase **Iterations** for more refinement.
 - Leave **Strength** at 1 and **Influence** empty for full symmetry. Lower Strength or connect a **Vertex Attribute** to blend the correction locally. For a local edit, turn off **Align to axis** to avoid partially moving the model to the origin.
+
+## Sculpt
+
+Select a mesh and use **Tab → Sculpt** in the Node Editor. The new node opens in **Sculpt Mode** and previews its own output. Press **Tab** over the viewport to switch between Sculpt and Object modes. You can also choose a mode from the viewport header.
+
+Choose a brush from the viewport brush menu or the buttons in Node Properties. Strokes follow connected faces.
+
+| Brush | Drag | Ctrl + drag |
+|---|---|---|
+| **Draw** | Raise the surface along the average normal under the brush | Push inward |
+| **Subtract** | Push inward | Raise the surface |
+| **Smooth** | Average neighboring vertices | Same |
+| **Grab** | Move the vertices under the initial circle, even when the pointer leaves the mesh | Same |
+| **Inflate** | Push each vertex outward along its own normal | Deflate |
+| **Flatten** | Bring peaks and valleys toward a local plane | Increase contrast |
+| **Crease** | Pinch the sides of the stroke together and cut a groove | Pinch and raise a ridge |
+| **Clay Strips** | Build a flat ribbon of clay along the stroke | Cut a strip into the surface |
+| **Pinch** | Pull vertices inward along the surface | Spread them apart |
+| **Scrape** | Shave peaks down to the local plane | Fill valleys up to the plane |
+| **Snake Hook** | Pull a tapered tip along the path of the pointer | Same |
+| **Clone** | Transfer local shape from a matching mesh | Same |
+| **Project** | Move vertices onto the reference surface | Same |
+| **CloneProject** | Clone a patch and project it onto the reference in one stroke | Same |
+
+- Hold **Shift** before dragging to temporarily smooth with any brush.
+- Use **F** for radius, **Shift+F** for strength, or **[** and **]** to resize the brush. The viewport and Node Properties both offer **X**, **Y** and **Z** symmetry and a **Falloff** curve.
+- Release to commit one stroke. **Esc** or right-click cancels a stroke. **Ctrl+Z** undoes a stroke and **Clear sculpt** removes all edits on this node.
+- Paint and Sculpt wait for a background mesh calculation to finish before accepting new strokes. If the view or input geometry changes during a stroke, the stroke is canceled.
+
+Sculpt moves existing vertices. Add **Subdivision** before Sculpt for finer detail, especially on a cube. The project saves vertex offsets on the Sculpt node. If the input source, join path or topology changes, incompatible edits stay inactive until the matching input returns.
+
+### Using a reference mesh
+
+Select the mesh to edit, Shift-select the **Reference** surface, then optionally Shift-select a separate **Clone Source** before adding **Sculpt**. On an existing node, connect the green inputs in that same order. Leave **Clone Source** empty to clone from **Reference**. Changing either input leaves earlier strokes intact.
+
+- **Clone** requires matching topology and vertex order. It aligns the source patch to the current surface before transferring detail. Enable **Copy positions** in Node Properties to use the source vertices' exact world positions as targets.
+- **Project** works across different topologies. It traces both directions along each vertex normal and takes the nearest triangle hit. **Max distance** defaults to zero, which uses the brush radius in world space. Enter a positive distance to set a fixed reach. Misses leave vertices untouched.
+- **CloneProject** uses both settings. It projects from each cloned position along the editable vertex's normal. Strength and falloff apply once to the combined movement. If no surface is within reach, the vertex stays in its original position.
+
+To repair a stretched patch while keeping it on a scan, connect the scan to **Reference** and an undeformed copy of your editable mesh to **Clone Source**. Paint with **CloneProject**. One **Ctrl+Z** undoes both changes.
 
 ## Smooth Mesh
 
@@ -784,7 +841,7 @@ Each mesh node remembers its mode when you switch nodes. Editing a hidden node t
 
 | Area | Action |
 | --- | --- |
-| Layout | The viewport fills the left side. The Node Editor sits above Node Properties on the right. Drag either divider to resize. Use **Viewport** or **Nodes** to focus on one editor, then **Layout** to return. |
+| [Panels](#arrange-panels) | Click a header icon to change editors. Drag a corner to split, a divider to resize or a header to dock or swap. |
 | 3D Viewport | Middle-drag to orbit, **Shift+middle-drag** to pan and scroll to zoom in either mode. Click an axis to align the camera. |
 | Viewport display | Use the projection menu to switch between perspective and orthographic. Press **Shift+G** for the grid or **W** for mesh edges. |
 | Node Editor | Nodes flow from top to bottom. Middle-drag or right-drag the background to pan. Scroll to zoom. |
@@ -809,14 +866,18 @@ Each mesh node remembers its mode when you switch nodes. Editing a hidden node t
 - `src/modeling.rs` caches generated meshes. `src/modeling/` implements subdivision, loop cuts, extrusion, insets and bevels, and `src/viewport/cut.rs` previews rings on the input mesh.
 - `src/viewport/` handles object and element picking, mesh selection and interactive transforms. The renderer and picker share the evaluated mesh.
 - `src/renderer.rs` and `src/viewport.wgsl` draw the grid, mesh, selection outlines, wire overlay and vertex handles. Geometry buffers are reused when only the camera, transform or material changes.
+- `src/panels.rs` and `src/panels/` manage the workspace trees, panel controls and editor views.
 - `src/main.rs`, `src/ui.rs`, `src/viewport.rs`, `src/nodes.rs`, `src/nodes/menu.rs` and `src/properties.rs` handle the window, layout and interaction.
 
 The [performance measurements](PERFORMANCE.md) cover OBJ files, attribute evaluation and interactive viewport redraws. Run the CPU and file benchmark with `cargo test --release benchmark_grid -- --ignored --nocapture`.
 
-The current renderer provides an interactive solid preview. Workbench, EEVEE, Cycles and 2D editing are future work.
+The renderer provides an interactive solid preview, wire overlays, and a UV checker alongside the 2D UV layout.
 
 ```sh
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+cargo build --locked --release
 ```
+
+For timing measurements and the two optional live GPU checks, see [Performance measurements](PERFORMANCE.md). The optional symmetry comparison also needs a base OBJ at `UV3D_SYMMETRY_OBJ` and matching `_wrap_0.obj`, `_wrap_1.obj` and `_wrap_-1.obj` reference files.

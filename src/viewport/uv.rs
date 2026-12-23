@@ -343,27 +343,50 @@ impl Editor {
         let mut row = ui.new_child(
             UiBuilder::new()
                 .max_rect(Rect::from_min_max(
-                    head.min + vec2(if wide { 126. } else { 38. }, 0.),
+                    head.min + vec2(if wide { 126. } else { 44. }, 0.),
                     head.max,
                 ))
                 .layout(Layout::left_to_right(Align::Center)),
         );
         row.spacing_mut().item_spacing.x = 3.;
-        for (mode, label) in [
+        let modes = [
             (Mode::Island, "Island"),
             (Mode::Face, "Face"),
             (Mode::Vertex, "Vertex"),
-        ] {
+        ];
+        let tools = [
+            (Tool::Move, "Move"),
+            (Tool::Rotate, "Rotate"),
+            (Tool::Scale, "Scale"),
+        ];
+        if area.width() < 580. {
+            row.menu_button("UV", |ui| {
+                for (mode, label) in modes {
+                    if ui.selectable_label(self.mode == mode, label).clicked() {
+                        self.choose_mode(mode);
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                for (tool, name) in tools {
+                    if ui.selectable_value(&mut self.tool, tool, name).clicked() {
+                        ui.close();
+                    }
+                }
+            });
+            if row.button("Fit").clicked() {
+                self.fit(true);
+            }
+            row.toggle_value(&mut self.solo, "UV only");
+            return;
+        }
+        for (mode, label) in modes {
             if row.selectable_label(self.mode == mode, label).clicked() {
                 self.choose_mode(mode);
             }
         }
         row.separator();
-        for (tool, name) in [
-            (Tool::Move, "Move"),
-            (Tool::Rotate, "Rotate"),
-            (Tool::Scale, "Scale"),
-        ] {
+        for (tool, name) in tools {
             row.selectable_value(&mut self.tool, tool, name);
         }
         row.separator();
@@ -374,11 +397,7 @@ impl Editor {
         {
             self.fit(true);
         }
-        if row.available_width() > 84. {
-            row.toggle_value(&mut self.solo, "UV only");
-        } else {
-            self.solo = false;
-        }
+        row.toggle_value(&mut self.solo, "UV only");
     }
 
     fn preview(&mut self, ui: &mut Ui, rect: Rect, scene: &Scene) {

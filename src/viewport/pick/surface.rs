@@ -1,6 +1,9 @@
-use super::{Element, Mesh, Picker, Pos2, Scene, Values, Vec3, ranges};
+use super::{Element, Mesh, Picker, Pos2, Scene, Vec3, ranges};
+use crate::viewport::elements::Range;
+use ahash::HashMap;
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::BinaryHeap;
+use std::sync::Arc;
 
 #[derive(Clone, Copy)]
 pub(in crate::viewport) struct Contact {
@@ -24,9 +27,15 @@ impl Picker {
 // the closest point on each boundary edge. The latter lets a dab wrap over
 // a long edge even when neither endpoint is inside the brush.
 pub(in crate::viewport) struct SurfaceBrush {
-    faces: Vec<smallvec::SmallVec<[usize; 8]>>,
-    incident: Vec<Vec<usize>>,
+    links: Arc<SurfaceLinks>,
     wave: Wave,
+}
+
+// Connectivity is independent of positions, camera and brush settings.
+// Four incident faces fit inline on a regular quad grid.
+pub(in crate::viewport) struct SurfaceLinks {
+    faces: Vec<smallvec::SmallVec<[usize; 8]>>,
+    incident: Vec<smallvec::SmallVec<[u32; 4]>>,
 }
 
 #[derive(Default)]
@@ -53,14 +62,11 @@ impl Wave {
                 return Some((site, distance));
             }
         }
-        for site in self.touched.drain(..) {
-            self.distances[site] = f32::INFINITY;
-        }
         None
     }
 }
 
-impl SurfaceBrush {
+impl SurfaceLinks {
     pub(in crate::viewport) fn new(mesh: &Mesh) -> Self {
         let vertices = mesh.vertices.len();
         let edges: HashMap<_, _> = mesh
@@ -71,7 +77,7 @@ impl SurfaceBrush {
             .enumerate()
             .map(|(i, &[a, b])| ((a.min(b), a.max(b)), vertices + i))
             .collect();
-        let mut incident = vec![vec![]; vertices + edges.len()];
+        let mut incident = vec![smallvec::SmallVec::new(); vertices + edges.len()];
         let faces = mesh
             .faces
             .iter()
@@ -82,47 +88,49 @@ impl SurfaceBrush {
                     let v = f[(j + 1) % f.len()];
                     sites.extend([u as usize, edges[&(u.min(v), u.max(v))]]);
                 }
-                if !mesh.hidden.get(Element::Face, i) {
-                    for &site in &sites {
-                        incident[site].push(i);
-                    }
+                for &site in &sites {
+                    incident[site].push(i as u32);
                 }
                 sites
             })
             .collect();
-        Self {
-            faces,
-            wave: Wave {
-                distances: vec![f32::INFINITY; incident.len()],
-                ..Default::default()
-            },
-            incident,
-        }
+        Self { faces, incident }
     }
 
-    pub(in crate::viewport) fn dab(
+    pub(in crate::viewport) fn brush(self: &Arc<Self>) -> SurfaceBrush {
+        SurfaceBrush {
+            links: self.clone(),
+            wave: Wave {
+                distances: vec![f32::INFINITY; self.incident.len()],
+                ..Default::default()
+            },
+        }
+    }
+}
+
+impl SurfaceBrush {
+    pub(in crate::viewport) fn dab<'a>(
         &mut self,
         picker: &Picker,
-        scene: &Scene,
+        scene: &'a Scene,
         domain: Element,
         contact: Contact,
         radius: f32,
-        hits: &mut Values,
-    ) {
+        hits: &mut Vec<(u32, f32)>,
+    ) -> Range<'a> {
         let mesh = &picker.mesh;
         let vertices = mesh.vertices.len();
-        let part = mesh.vertices[self.faces[contact.face][0]].part as usize;
+        let part = mesh.vertices[self.links.faces[contact.face][0]].part as usize;
         let range = ranges(scene).nth(part).unwrap();
         let offset = match domain {
             Element::Vertex => range.first,
             Element::Edge => range.edge,
             Element::Face => range.face,
         };
-        let values = hits.entry(range.part.key.clone()).or_default();
+        hits.clear();
         let mut mark = |index: usize, distance: f32| {
             if !mesh.hidden.get(domain, index) {
-                let value = values.entry((index - offset) as u32).or_default();
-                *value = value.max(1. - distance / radius);
+                hits.push(((index - offset) as u32, 1. - distance / radius));
             }
         };
         let position = |site: usize| {
@@ -139,34 +147,43 @@ impl SurfaceBrush {
             if domain == Element::Face {
                 mark(face, travelled);
             }
-            for &site in &self.faces[face] {
+            for &site in &self.links.faces[face] {
                 if wave.distances[site] <= travelled {
                     continue;
                 }
                 let distance = travelled + from.distance(position(site));
                 if distance < radius && distance < wave.distances[site] {
                     wave.visit(site, distance);
-                    match domain {
-                        Element::Vertex if site < vertices => mark(site, distance),
-                        Element::Edge if site >= vertices => mark(site - vertices, distance),
-                        _ => {}
-                    }
                 }
             }
         };
         expand(contact.face, contact.world, 0., &mut self.wave);
         while let Some((site, distance)) = self.wave.pop() {
             let point = position(site);
-            for &face in &self.incident[site] {
-                expand(face, point, distance, &mut self.wave);
+            for &face in &self.links.incident[site] {
+                if !mesh.hidden.get(Element::Face, face as usize) {
+                    expand(face as usize, point, distance, &mut self.wave);
+                }
             }
         }
+        // A shorter path can reach the same vertex via a later face. Emit
+        // just its final distance so it has one vote in a sculpt brush plane.
+        for site in self.wave.touched.drain(..) {
+            let distance = std::mem::replace(&mut self.wave.distances[site], f32::INFINITY);
+            match domain {
+                Element::Vertex if site < vertices => mark(site, distance),
+                Element::Edge if site >= vertices => mark(site - vertices, distance),
+                _ => {}
+            }
+        }
+        range
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::viewport::elements::Values;
     use crate::{geometry::Primitive, graph::Part, viewport::pick::View};
     use eframe::egui::{Rect, pos2, vec2};
     use glam::Mat4;
@@ -189,17 +206,26 @@ mod tests {
             scale: 0.01,
         };
         let picker = Picker::new(&view, &scene, Mesh::join(&[Primitive::CUBE; 2]).into());
-        let mut brush = SurfaceBrush::new(picker.mesh());
+        let mut brush = Arc::new(SurfaceLinks::new(picker.mesh())).brush();
         let mut values = Values::new();
         let contact = picker.contact(pos).unwrap();
-        brush.dab(
+        let mut hits = Vec::new();
+        let range = brush.dab(
             &picker,
             &scene,
             domain,
             contact,
             radius * contact.scale,
-            &mut values,
+            &mut hits,
         );
+        for (i, weight) in hits {
+            let best = values
+                .entry(range.part.key.clone())
+                .or_default()
+                .entry(i)
+                .or_default();
+            *best = best.max(weight);
+        }
         assert!(values.keys().all(|key| key.source == 1));
         values
     }

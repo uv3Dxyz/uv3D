@@ -15,14 +15,14 @@ use crate::{
         AttributeType, Element, Graph, Kind, Material, MathOperation, NodeId, Orientation, Smooth,
     },
     ui::*,
-    viewport::{Brush, Mode, Objects},
+    viewport::{Brush, BrushKind, Mode, Objects},
 };
 
 // A selection change can remove the text edit before it reports lost_focus.
 // Commit once after the panels run so a rename has one undo step.
 #[derive(Default)]
 pub struct Rename {
-    draft: Option<(NodeId, String)>,
+    draft: Option<(NodeId, String, Id)>,
 }
 
 impl Rename {
@@ -31,14 +31,11 @@ impl Rename {
     }
 
     pub fn finish(&mut self, ctx: &Context, graph: &mut Graph, selected: &[NodeId]) {
-        let Some((id, name)) = &self.draft else {
+        let Some((id, name, field)) = &self.draft else {
             return;
         };
         let cancel = ctx.input(|i| i.key_pressed(Key::Escape));
-        if !cancel
-            && selected.last() == Some(id)
-            && ctx.memory(|m| m.has_focus(Id::unique(("node name", *id))))
-        {
+        if !cancel && selected.last() == Some(id) && ctx.memory(|m| m.has_focus(*field)) {
             return;
         }
         if !cancel {
@@ -49,15 +46,16 @@ impl Rename {
     }
 }
 
-pub fn over_curve(ui: &Ui, node: NodeId) -> bool {
+pub fn over_curve(ui: &Ui, node: NodeId, slot: u32) -> bool {
     ui.ctx()
-        .read_response(Id::unique(("remap curve", node)))
+        .read_response(panel_id(slot, ("remap curve", node)))
         .is_some_and(|r| ui.rect_contains_pointer(r.interact_rect))
 }
 
 pub fn show(
     ui: &mut Ui,
     rect: Rect,
+    slot: u32,
     graph: &mut Graph,
     selected: &mut Vec<NodeId>,
     objects: &mut Objects,
@@ -80,7 +78,7 @@ pub fn show(
         return;
     };
     let current = node.id;
-    if selected.len() > 1 {
+    if selected.len() > 1 && rect.width() >= 300. {
         right(
             ui.painter(),
             head.right_center() - vec2(48., 0.),
@@ -158,12 +156,12 @@ pub fn show(
                 MUTED,
             );
 
-            let name_id = Id::unique(("node name", current));
+            let name_id = panel_id(slot, ("node name", current));
             let mut name = rename
                 .draft
                 .as_ref()
-                .filter(|(id, _)| *id == current)
-                .map(|(_, draft)| draft.clone())
+                .filter(|(id, _, _)| *id == current)
+                .map(|(_, draft, _)| draft.clone())
                 .unwrap_or_else(|| current_node.name.clone());
             let field = Rect::from_min_max(
                 pos2(at.x + 19., at.y - 12.),
@@ -186,7 +184,7 @@ pub fn show(
                     current_node.name
                 ));
             if response.changed() {
-                rename.draft = Some((current, name));
+                rename.draft = Some((current, name, name_id));
             }
             let filter = current_node.kind.attribute_filter();
             let wired = [0, 1].map(|i| current_node.inputs.get(i).is_some_and(Option::is_some));
@@ -205,7 +203,7 @@ pub fn show(
                     "Use the same name and domain to combine values in Join Mesh. Leave blank to use the node name."
                 };
                 let response=ui.place(field,TextEdit::singleline(&mut node.attribute_name)
-                    .id(Id::unique(("attribute name",current)))
+                    .id(panel_id(slot, ("attribute name",current)))
                     .hint_text(&node.name)
                     .desired_width(field.width()))
                     .on_hover_text(hint);
@@ -407,7 +405,7 @@ pub fn show(
                 }
                 Kind::RemapAttribute(curve) => {
                     section(ui, "Float curve", |ui| {
-                        curve::editor(ui, &mut fields, current, curve)
+                        curve::editor(ui, &mut fields, panel_id(slot, ("remap curve", current)), curve)
                     });
                 }
                 Kind::AttributeMath(math) => {
@@ -486,6 +484,7 @@ pub fn show(
                     });
                 }
                 Kind::Uv(_) => uv_properties(ui,graph,objects,current),
+                Kind::Sculpt(_) => sculpt_properties(ui,graph,objects,current,&mut fields),
                 Kind::TransferAttributes(_) => {
                     let members=graph.attribute_members(current);
                     let node=graph.get_mut(current).unwrap();
@@ -783,6 +782,132 @@ fn sampling_controls(
     filter_choice(ui, "Mapping", sampling, &Sampling::ALL, Sampling::name);
     fields.distance(ui, "Max distance", distance, 0., 0.0..=1e9);
     ui.weak("Zero distance removes the limit. By index requires matching element order.");
+}
+
+fn sculpt_properties(
+    ui: &mut Ui,
+    graph: &mut Graph,
+    objects: &mut Objects,
+    id: NodeId,
+    fields: &mut Parameters,
+) {
+    section(ui, "Sculpt", |ui| {
+        let active = objects.mode(id) == Mode::Sculpt;
+        ui.horizontal(|ui| {
+            ui.add_space(12.);
+            if ui.selectable_label(active, "Sculpt Mode").clicked() {
+                objects.set_mode(graph, id, Mode::Sculpt);
+            }
+            if active && ui.button("Done").clicked() {
+                objects.set_mode(graph, id, Mode::Object);
+            }
+        });
+        let brush = objects.brushes.entry(id).or_default();
+        Frame::NONE
+            .inner_margin(Margin::symmetric(12, 3))
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing = vec2(4., 4.);
+                ui.spacing_mut().button_padding.x = 5.;
+                ui.horizontal_wrapped(|ui| brush.sculpt_tools(ui));
+            });
+        brush_properties(ui, fields, brush, AttributeType::Float);
+        let inputs = &graph.get(id).unwrap().inputs;
+        let reference = inputs[1].and_then(|source| graph.get(source));
+        let source = inputs[2].and_then(|source| graph.get(source));
+        if brush.kind.uses_reference(source.is_some()) || reference.is_some() {
+            let rect = property(ui, "Reference");
+            let name = reference.map_or("Connect a mesh", |node| node.name.as_str());
+            let color = if reference.is_some() { MINT } else { PINK };
+            ui.place(
+                rect,
+                Label::new(RichText::new(name).color(color)).truncate(),
+            )
+            .on_hover_text("Connect the reference mesh to the second green input.");
+        }
+        if brush.kind.clones() || source.is_some() {
+            let rect = property(ui, "Clone Source");
+            let name = source.map_or("Uses Reference", |node| node.name.as_str());
+            let color = if source.is_some() { MINT } else { LABEL };
+            ui.place(rect, Label::new(RichText::new(name).color(color)).truncate())
+                .on_hover_text("Connect a mesh with matching topology and vertex order to the third green input. Leave it empty to clone from Reference.");
+        }
+        if brush.kind.clones() {
+            property_toggle(ui, "Copy positions", &mut brush.clone_positions, false);
+        }
+        if brush.kind.projects() {
+            fields.distance(
+                ui,
+                "Max distance",
+                &mut brush.project_distance,
+                0.,
+                0.0..=1e9,
+            );
+        }
+        let node = graph.get_mut(id).unwrap();
+        let Kind::Sculpt(sculpt) = &mut node.kind else {
+            return;
+        };
+        Frame::NONE
+            .inner_margin(Margin::symmetric(16, 5))
+            .show(ui, |ui| {
+                if node.inputs[0].is_none() {
+                    ui.colored_label(PINK, "Connect a mesh to sculpt.");
+                } else if brush.kind == BrushKind::Clone && brush.clone_positions {
+                    ui.weak("Copy corresponding vertex positions in world space. Turn off to align each patch locally.");
+                } else if brush.kind == BrushKind::CloneProject && brush.clone_positions {
+                    ui.weak("Project from the source vertices’ world positions. A distance of zero uses the brush radius.");
+                } else {
+                    ui.weak(brush.kind.sculpt_hint());
+                }
+                let count = sculpt.count();
+                ui.label(format!("{count} sculpted vertices"));
+                if ui
+                    .add_enabled(count > 0, Button::new("Clear sculpt"))
+                    .clicked()
+                {
+                    *sculpt = Default::default();
+                }
+            });
+    });
+}
+
+fn brush_properties(
+    ui: &mut Ui,
+    fields: &mut Parameters,
+    brush: &mut Brush,
+    data_type: AttributeType,
+) {
+    let defaults = Brush::default();
+    fields.property_number(
+        ui,
+        "Radius",
+        &mut brush.radius,
+        defaults.radius,
+        2.0..=300.,
+        (1., 0, " px"),
+    );
+    fields.property_number(
+        ui,
+        "Strength",
+        &mut brush.strength,
+        defaults.strength,
+        0.0..=1.,
+        (0.005, 2, ""),
+    );
+    let field = property(ui, "Symmetry");
+    brush.symmetry_buttons(ui, field);
+    if reset_field(ui, field) {
+        brush.symmetry = defaults.symmetry;
+    }
+    if let Some(text) = clipboard(ui, row_rect(ui, field), || {
+        serde_json::to_string(&brush.symmetry).unwrap()
+    }) && let Ok(axes) = serde_json::from_str::<[bool; 3]>(&text)
+    {
+        brush.symmetry = axes;
+    }
+    let field = property(ui, "Falloff");
+    brush.falloff.shortcuts(ui, row_rect(ui, field), data_type);
+    brush.falloff.button(ui, field, data_type);
 }
 
 fn uv_properties(ui: &mut Ui, graph: &mut Graph, objects: &mut Objects, id: NodeId) {
@@ -1267,36 +1392,7 @@ fn selection_properties(
                 (_, None) => {}
             }
             if mode == Mode::Paint {
-                fields.property_number(
-                    ui,
-                    "Radius",
-                    &mut brush.radius,
-                    defaults.radius,
-                    2.0..=300.,
-                    (1., 0, " px"),
-                );
-                fields.property_number(
-                    ui,
-                    "Strength",
-                    &mut brush.strength,
-                    defaults.strength,
-                    0.0..=1.,
-                    (0.005, 2, ""),
-                );
-                let field = property(ui, "Symmetry");
-                brush.symmetry_buttons(ui, field);
-                if reset_field(ui, field) {
-                    brush.symmetry = defaults.symmetry;
-                }
-                if let Some(text) = clipboard(ui, row_rect(ui, field), || {
-                    serde_json::to_string(&brush.symmetry).unwrap()
-                }) && let Ok(axes) = serde_json::from_str::<[bool; 3]>(&text)
-                {
-                    brush.symmetry = axes;
-                }
-                let field = property(ui, "Falloff");
-                brush.falloff.shortcuts(ui, row_rect(ui, field), data_type);
-                brush.falloff.button(ui, field, data_type);
+                brush_properties(ui, &mut fields, brush, data_type);
             } else {
                 let value = objects.assignment(current, attribute);
                 let default_value = attribute.settings.default_value.clone();

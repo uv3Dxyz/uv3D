@@ -187,7 +187,7 @@ pub(super) fn show(
         let p = ui.painter().with_clip_rect(rect);
         let camera = &pane.camera;
         let view = camera.view(rect);
-        renderer::paint_view(
+        renderer::paint(
             &p,
             rect,
             scene,
@@ -202,7 +202,6 @@ pub(super) fn show(
                 edit: None,
                 domain: None,
             },
-            Some(side),
         );
         if let Kind::SelectPointPairs(data) = &mut node.kind {
             pane.edit(&r, side, data, &view, scene, &mesh);
@@ -436,20 +435,13 @@ impl Pane {
             ortho: true,
             ..Default::default()
         };
-        if mesh.vertices.is_empty() {
+        let Some((center, radius)) = scene.bounds(mesh) else {
             self.radius = 0.;
             return;
-        }
-        let mut min = Vec3::splat(f32::INFINITY);
-        let mut max = -min;
-        for i in 0..mesh.vertices.len() {
-            let p = vertex(scene, mesh, i as u32).unwrap();
-            min = min.min(p);
-            max = max.max(p);
-        }
-        self.center = min.midpoint(max);
+        };
+        self.center = center;
         self.camera.target = self.center;
-        self.radius = (0.5 * min.distance(max)).max(1e-4);
+        self.radius = radius.max(1e-4);
         self.camera.distance =
             1.08 * self.radius / ((Viewport::FOV * 0.5).tan() * rect.aspect_ratio().min(1.));
     }

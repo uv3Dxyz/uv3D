@@ -65,26 +65,6 @@ impl Primitive {
             Self::Cube { .. } => (8, 12),
         }
     }
-
-    pub fn radius(&self) -> f32 {
-        match self {
-            Self::Obj(Some(data)) => data
-                .positions
-                .iter()
-                .map(|&v| Vec3::from(v).length())
-                .fold(0., f32::max),
-            Self::Obj(None) => 0.,
-            Self::Tube(tube) => {
-                let width = if tube.q == 0 {
-                    tube.radius
-                } else {
-                    tube.radius * 1.58
-                };
-                width.hypot(tube.height) + tube.thickness
-            }
-            Self::Cube { size } => size * 0.5 * 3f32.sqrt(),
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]

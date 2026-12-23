@@ -53,6 +53,7 @@ impl Kind {
             Self::TransferMorphs(_) => (Icon::BlendShape, MINT, "Morph transfer"),
             Self::TransferAttributes(_) => (Icon::SurfaceDeform, MASK, "Attribute transfer"),
             Self::Uv(_) => (Icon::Grid, BLUE, "UV mapping"),
+            Self::Sculpt(_) => (Icon::Brush, MINT, "Mesh deformation"),
             Self::SmoothMesh(_) => (Icon::SmoothMesh, MINT, "Geometry modifier"),
             Self::LaplacianSmooth(_) => (Icon::LaplacianSmooth, MINT, "Geometry modifier"),
             Self::CorrectiveSmooth(_) => (Icon::CorrectiveSmooth, MINT, "Geometry modifier"),
@@ -473,6 +474,10 @@ pub struct NodeEditor {
     reveal: Option<NodeId>,
     #[serde(with = "editor_vec")]
     last_size: Vec2,
+    #[serde(default)]
+    manual_view: bool,
+    #[serde(skip)]
+    pub(crate) maximized: bool,
     pub(crate) grid: SnapGrid,
 }
 
@@ -491,10 +496,26 @@ impl NodeEditor {
     }
 
     pub fn reset_view(&mut self) {
+        self.manual_view = false;
         self.last_size = Vec2::ZERO;
         self.drag = None;
         self.cut = Default::default();
         self.marquee = None;
+    }
+
+    pub(crate) fn navigation(&self) -> Option<(Vec2, f32)> {
+        self.manual_view.then_some((self.pan, self.zoom))
+    }
+
+    pub(crate) fn copy_view(&self) -> Self {
+        Self {
+            pan: self.pan,
+            zoom: self.zoom,
+            last_size: self.last_size,
+            manual_view: self.manual_view,
+            grid: self.grid,
+            ..Default::default()
+        }
     }
 
     pub fn placing(&self) -> bool {
@@ -620,6 +641,7 @@ impl NodeEditor {
     }
 
     fn fit(&mut self, graph: &Graph, size: Vec2) {
+        self.manual_view = false;
         if graph.nodes.is_empty() {
             self.pan = Vec2::ZERO;
             self.zoom = 1.;
@@ -640,17 +662,28 @@ impl NodeEditor {
         &mut self,
         ui: &mut Ui,
         rect: Rect,
+        slot: u32,
         graph: &mut Graph,
         selected: &mut Vec<NodeId>,
         objects: &mut Objects,
     ) -> bool {
-        let head = header(ui, rect, Icon::Graph, "Node Editor");
+        let title = if rect.width() < 300. {
+            ""
+        } else {
+            "Node Editor"
+        };
+        let head = header(ui, rect, Icon::Graph, title);
         let body = Rect::from_min_max(head.left_bottom(), rect.max);
-        let mut fit = self.last_size != body.size();
-        self.last_size = body.size();
+        // Keep a manually chosen center and zoom through splits, docking and
+        // window resizes. F returns the editor to automatic framing.
+        let mut fit = self.last_size == Vec2::ZERO
+            || (!self.manual_view && !self.maximized && self.last_size != body.size());
+        if !self.maximized || self.last_size == Vec2::ZERO {
+            self.last_size = body.size();
+        }
         let menu_open = Popup::is_any_open(ui.ctx());
         let already_placing = self.placing();
-        let canvas = ui.interact(body, Id::unique("canvas"), Sense::click_and_drag());
+        let canvas = ui.interact(body, panel_id(slot, "canvas"), Sense::click_and_drag());
         self.cut.update(
             ui,
             body,
@@ -672,7 +705,7 @@ impl NodeEditor {
             && (canvas.secondary_clicked()
                 || graph.nodes.iter().any(|node| {
                     ui.ctx()
-                        .read_response(Id::unique(("node", node.id)))
+                        .read_response(panel_id(slot, ("node", node.id)))
                         .is_some_and(|r| r.secondary_clicked())
                 }));
         if let Some((mut kind, interactive)) = self.menu.show(ui, head, body, context_click) {
@@ -723,6 +756,9 @@ impl NodeEditor {
             } else {
                 graph.add_from_selection(kind, selected)
             };
+            if matches!(graph.get(id).unwrap().kind, Kind::Sculpt(_)) {
+                objects.set_mode(graph, id, crate::viewport::Mode::Sculpt);
+            }
             let previous = std::mem::replace(selected, vec![id]);
             if let Some(before) = before {
                 self.start_placement(before, previous, graph, selected);
@@ -748,9 +784,11 @@ impl NodeEditor {
                 || canvas.dragged_by(PointerButton::Secondary))
         {
             self.pan += canvas.drag_delta();
+            self.manual_view = true;
         }
         let pointer = ui.input(|i| i.pointer.interact_pos());
-        if ui.rect_contains_pointer(body)
+        if ui.is_enabled()
+            && ui.rect_contains_pointer(body)
             && !cutting
             && !ui.ctx().egui_wants_keyboard_input()
             && !menu_open
@@ -758,9 +796,7 @@ impl NodeEditor {
             && !ui.input(|i| i.pointer.any_down())
         {
             fit |= ui.input(|i| i.key_pressed(Key::F));
-            if ui.is_enabled()
-                && let Some(command) = SelectionCommand::shortcut(ui.ctx())
-            {
+            if let Some(command) = SelectionCommand::shortcut(ui.ctx()) {
                 command.apply_to_nodes(selected, graph.nodes.iter().map(|n| n.id));
             }
             if let Some(pos) = pointer
@@ -768,6 +804,7 @@ impl NodeEditor {
             {
                 let scroll = ui.input(|i| i.smooth_scroll_delta().y);
                 let zoom = (self.zoom * (scroll * 0.0025).exp()).clamp(0.15, 2.0);
+                self.manual_view |= zoom != self.zoom;
                 self.pan += (pos - body.center() - self.pan) * (1. - zoom / self.zoom);
                 self.zoom = zoom;
             }
@@ -870,7 +907,7 @@ impl NodeEditor {
             let drag = ui
                 .interact(
                     area.intersect(body),
-                    Id::unique(("node", node.id)),
+                    panel_id(slot, ("node", node.id)),
                     Sense::click_and_drag(),
                 )
                 .on_hover_cursor(CursorIcon::Grab);
@@ -923,7 +960,7 @@ impl NodeEditor {
                 let toggle = ui
                     .interact(
                         Rect::from_center_size(eye, Vec2::splat(27. * z)).intersect(body),
-                        Id::unique(("visibility", node.id)),
+                        panel_id(slot, ("visibility", node.id)),
                         Sense::click(),
                     )
                     .on_hover_cursor(CursorIcon::PointingHand)
@@ -979,7 +1016,7 @@ impl NodeEditor {
                 let hit_size = Vec2::splat(20. * z.max(0.5)) + vec2(extra_width, 0.);
                 let region = Rect::from_center_size(pos, hit_size).intersect(body);
                 let port = ui
-                    .interact(region, Id::unique(socket), Sense::click_and_drag())
+                    .interact(region, panel_id(slot, socket), Sense::click_and_drag())
                     .on_hover_cursor(CursorIcon::Crosshair);
                 if port.drag_started_by(PointerButton::Primary) {
                     self.drag = Some(socket);
@@ -1176,6 +1213,15 @@ impl NodeEditor {
                         "Mesh to smooth"
                     } else {
                         "Smoothed mesh"
+                    });
+                } else if matches!(node.kind, Kind::Sculpt(_)) {
+                    port.on_hover_text(match input {
+                        Some(0) => "Mesh · Geometry to sculpt",
+                        Some(1) => "Reference · Projection surface and default clone source",
+                        Some(_) => {
+                            "Clone Source · Optional matching mesh for Clone and CloneProject"
+                        }
+                        None => "Sculpted mesh",
                     });
                 } else if matches!(node.kind, Kind::Shrinkwrap(_)) {
                     port.on_hover_text(match input {

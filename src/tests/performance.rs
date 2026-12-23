@@ -61,6 +61,12 @@ fn benchmark_graph_and_branches() {
     measure("800-node graph evaluation", 51, || {
         std::hint::black_box(g.evaluate_node(source));
     });
+    let ids = g.nodes.iter().map(|n| n.id).collect::<Vec<_>>();
+    measure("duplicate 800-node chain", 5, || {
+        let mut copy = g.clone();
+        assert_eq!(copy.duplicate(&ids).len(), ids.len());
+        std::hint::black_box(copy);
+    });
 }
 
 #[test]
@@ -99,6 +105,25 @@ fn benchmark_grid() {
     h.frame(vec![Event::PointerMoved(pos2(340., 410.))]);
     h.key(Key::F, Modifiers::NONE);
     measure("object frame", 31, || h.frame(vec![]));
+    {
+        let mut sculpt = Harness::new(h.size);
+        sculpt.studio.graph = h.studio.graph.clone();
+        sculpt.studio.camera = h.studio.camera.clone();
+        let g = &mut sculpt.studio.graph;
+        let id = g.add(Kind::Sculpt(Default::default()), Some(source));
+        sculpt.studio.selected = vec![id];
+        sculpt
+            .studio
+            .objects
+            .set_mode(g, id, viewport::Mode::Sculpt);
+        sculpt.studio.objects.brushes.get_mut(&id).unwrap().strength = 0.05;
+        sculpt.frame(vec![]);
+        let point = sculpt.rect("orbit").center();
+        measure("sculpt dab", 9, || sculpt.click(point));
+        assert!(
+            matches!(&sculpt.studio.graph.get(id).unwrap().kind, Kind::Sculpt(s) if s.count() > 0)
+        );
+    }
     h.key(Key::Tab, Modifiers::NONE);
     h.key(Key::Num3, Modifiers::NONE);
     h.key(Key::A, Modifiers::NONE);

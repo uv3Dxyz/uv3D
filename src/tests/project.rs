@@ -53,6 +53,32 @@ fn unique_names_survive_group_duplicates_and_reuse_available_suffixes() {
 }
 
 #[test]
+fn batch_naming_preserves_gaps_and_numeric_suffixes_in_selection_order() {
+    let mut g = Graph::empty();
+    let ids = [
+        "Part",
+        "Part.004",
+        "Part.005",
+        "Part.001",
+        "Part.18446744073709551615",
+    ]
+    .map(|name| {
+        let id = g.add(Kind::Source(Primitive::CUBE), None);
+        g.rename(id, name);
+        id
+    });
+    let copies = g.duplicate(&[ids[1], ids[2], ids[0], ids[4], ids[3]]);
+    let names = copies
+        .iter()
+        .map(|&id| g.get(id).unwrap().name.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        names,
+        ["Part.006", "Part.007", "Part.002", "Part.003", "Part.008"]
+    );
+}
+
+#[test]
 fn old_transforms_default_to_unrotated_pivots_and_nonfinite_angles_are_rejected() {
     let original = Transform {
         pivot: [1., 2., -3.],
@@ -253,6 +279,7 @@ fn invalid_projects_do_not_replace_the_graph_or_save_target() {
     for (field, invalid) in [
         ("/format", json!("uv3d.attribute")),
         ("/version", json!(20)),
+        ("/studio/selected", json!([1, 1])),
         ("/studio/graph/nodes/0/id", json!(2)),
         ("/studio/graph/nodes/1/inputs", json!([999, null])),
         ("/studio/graph/nodes/1/inputs", json!([3, null])),

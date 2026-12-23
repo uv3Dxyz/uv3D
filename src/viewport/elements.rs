@@ -19,6 +19,8 @@ pub type FieldChanges = BTreeMap<MeshKey, BTreeMap<u32, Value>>;
 pub struct Edit {
     pub domain: Element,
     pub painting: bool,
+    #[serde(default)]
+    pub sculpting: bool,
     #[serde(with = "selection_pairs")]
     pub selected: Selection,
     #[serde(
@@ -565,6 +567,7 @@ impl Edit {
 
 #[derive(Default)]
 pub struct MeshCache {
+    surface: Option<Arc<super::pick::SurfaceLinks>>,
     shapes: Vec<Primitive>,
     material_ranges: Vec<Arc<[crate::graph::MaterialRange]>>,
     base: Arc<Mesh>,
@@ -762,6 +765,12 @@ impl MeshCache {
         self.selection_center
     }
 
+    pub(super) fn surface_brush(&mut self) -> super::pick::SurfaceBrush {
+        self.surface
+            .get_or_insert_with(|| Arc::new(super::pick::SurfaceLinks::new(&self.base)))
+            .brush()
+    }
+
     pub fn update(&mut self, scene: &Scene, editing: Option<(NodeId, &Arc<Edit>)>) -> Arc<Mesh> {
         let rebuild = !scene.parts.iter().map(|p| &p.shape).eq(self.shapes.iter())
             || !scene
@@ -797,6 +806,7 @@ impl MeshCache {
                 .collect(),
         });
         if rebuild {
+            self.surface = None;
             self.preview = None;
             self.visible = None;
             let shapes: Vec<_> = scene.parts.iter().map(|p| p.shape.clone()).collect();

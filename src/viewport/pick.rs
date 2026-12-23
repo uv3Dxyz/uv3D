@@ -139,7 +139,7 @@ struct Hit {
 }
 
 mod surface;
-pub(super) use surface::SurfaceBrush;
+pub(super) use surface::{Contact, SurfaceBrush, SurfaceLinks};
 
 // Index projected triangles in small tiles once per pick. A box can then
 // test thousands of elements against the same visible surface.

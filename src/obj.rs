@@ -282,17 +282,6 @@ impl ObjMesh {
             uv_faces: vec![],
         }
     }
-
-    pub fn bounds(&self) -> (Vec3, f32) {
-        let mut min = Vec3::splat(f32::INFINITY);
-        let mut max = -min;
-        for &p in &self.positions {
-            min = min.min(p.into());
-            max = max.max(p.into());
-        }
-        let center = (max + min) * 0.5;
-        (center, center.distance(max))
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -370,8 +359,17 @@ fn read_obj(path: &Path) -> Result<ObjMesh, String> {
                     normals += 1;
                 }
                 Some("l") => {
-                    let mut line =
-                        fields.map(|s| index(s.split('/').next().unwrap(), positions.len()));
+                    let mut line = fields.map(|s| {
+                        // Loose edges store position indices only. Check any
+                        // supplied texture index before discarding it.
+                        let vertex = if let Some((v, t)) = s.split_once('/') {
+                            index(t, uv.len())?;
+                            v
+                        } else {
+                            s
+                        };
+                        index(vertex, positions.len())
+                    });
                     let mut prev = line.next().ok_or("A line needs two vertices.")??;
                     let mut line = line.peekable();
                     if line.peek().is_none() {
@@ -471,6 +469,9 @@ fn coordinates(out: &mut impl Write, prefix: &[u8], values: &[f32]) -> std::io::
 fn write_obj(scene: &Scene, path: &Path) -> Result<(), String> {
     if scene.parts.is_empty() {
         return Err("Connect a mesh to Save OBJ.".into());
+    }
+    if scene.parts.iter().all(|part| part.shape.counts().0 == 0) {
+        return Err("Cannot save an OBJ without vertices. Check the input mesh.".into());
     }
     // A transformed OBJ still has the original corner indices and positions.
     // Only procedural shapes or vertex deformations need the evaluated buffers.

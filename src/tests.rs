@@ -20,11 +20,13 @@ mod join_curve;
 mod modal_tools;
 mod modeling_nodes;
 mod obj_files;
+mod panels;
 mod parameters;
 pub(crate) mod performance;
 mod project;
 mod proportional;
 mod remap;
+mod sculpt;
 mod selection;
 mod snapping;
 mod splines;
@@ -1094,7 +1096,8 @@ fn join_preserves_each_branch_and_composes_downstream_changes() {
         scene.parts[1].model.transform_point3(glam::Vec3::ZERO),
         glam::Vec3::X * 8.
     );
-    let (center, radius) = scene.bounds().unwrap();
+    let mesh = viewport::MeshCache::default().update(&scene, None);
+    let (center, radius) = scene.bounds(&mesh).unwrap();
     assert!(center.x > 0. && radius > 8. - center.x);
     g.remove(&[scale]);
     assert_eq!(g.evaluate().parts, joined.parts);

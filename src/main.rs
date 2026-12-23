@@ -8,6 +8,7 @@ mod graph;
 mod modeling;
 mod nodes;
 mod obj;
+mod panels;
 mod project;
 mod properties;
 mod renderer;
@@ -22,6 +23,7 @@ use eframe::{
 };
 use graph::{Graph, NodeId};
 use nodes::NodeEditor;
+use panels::{Editor, Layouts};
 use project::{ProjectAction, ProjectSession};
 use ui::*;
 use viewport::{Objects, Viewport};
@@ -93,6 +95,14 @@ struct Studio {
     objects: Objects,
     editor: NodeEditor,
     workspace: Workspace,
+    #[serde(skip)]
+    maximized: Option<panels::Pane>,
+    #[serde(skip)]
+    scroll_panel: Option<(Workspace, panels::Pane)>,
+    #[serde(default)]
+    layouts: Layouts,
+    #[serde(default)]
+    extra_editors: std::collections::BTreeMap<u32, NodeEditor>,
     sidebar_width: Option<f32>,
     editor_fraction: Option<f32>,
     #[serde(skip)]
@@ -103,7 +113,10 @@ struct Studio {
 
 impl Studio {
     fn reset_layout(&mut self) {
+        self.maximized = None;
         self.workspace = Workspace::Layout;
+        self.layouts = Layouts::default();
+        self.extra_editors.clear();
         self.sidebar_width = None;
         self.editor_fraction = None;
         self.editor.reset_view();
@@ -116,8 +129,8 @@ impl Studio {
             self.history.undo(&self.graph)
         };
         if let Some(graph) = previous {
-            if self.graph.nodes.len() != graph.nodes.len() {
-                self.editor.reset_view();
+            let changed_count = self.graph.nodes.len() != graph.nodes.len();
+            if changed_count {
                 let restored: Vec<_> = graph
                     .nodes
                     .iter()
@@ -162,6 +175,9 @@ impl Studio {
                 self.objects.select_model_result(graph, id);
             }
             self.graph.clone_from(graph);
+            if changed_count {
+                self.reset_node_views();
+            }
             self.selected.retain(|&id| self.graph.get(id).is_some());
         }
     }
@@ -230,14 +246,15 @@ impl Studio {
             if ui.button("Reset demo scene").clicked() {
                 self.graph = Graph::default();
                 self.camera = Viewport::default();
+                self.reset_extra_cameras();
                 self.objects = Objects::default();
-                self.editor.reset_view();
+                self.reset_node_views();
                 self.selected = vec![1];
             }
             if ui.button("Clear graph").clicked() {
                 self.graph.clear();
                 self.selected.clear();
-                self.editor.reset_view();
+                self.reset_node_views();
             }
             ui.separator();
             if ui.button("Quit").clicked() {
@@ -267,12 +284,12 @@ impl Studio {
             ui.separator();
             if ui
                 .add_enabled(
-                    self.workspace != Workspace::Viewport && !self.selected.is_empty(),
+                    self.has_panel(Editor::Nodes) && !self.selected.is_empty(),
                     Button::new("Duplicate selection     Shift+D"),
                 )
                 .clicked()
             {
-                self.editor.duplicate(&mut self.graph, &mut self.selected);
+                self.duplicate_nodes(ui);
             }
             if ui
                 .add_enabled(
@@ -287,6 +304,7 @@ impl Studio {
         menu(292., 50., "View").show(|ui| {
             if ui.button("Reset camera").clicked() {
                 self.camera = Viewport::default();
+                self.reset_extra_cameras();
             }
             if ui.button("Reset panel layout").clicked() {
                 self.reset_layout();
@@ -332,6 +350,7 @@ impl Studio {
             icon.draw(p, r.left_center() + vec2(18., 0.), 16., col);
             label(p, r.left_center() + vec2(34., 0.), text, 14., col);
             if res.clicked() {
+                self.maximized = None;
                 self.workspace = space;
             }
         }
@@ -380,10 +399,14 @@ impl Studio {
         p.rect_filled(rect, 0, BAR);
         let start = rect.left_center() + vec2(20., 0.);
         Icon::Mouse.draw(p, start, 14., MUTED);
-        let operation = self.editor.cut_hint().or_else(|| self.objects.hint());
+        let operation = self
+            .editor
+            .cut_hint()
+            .or_else(|| self.extra_editors.values().find_map(NodeEditor::cut_hint))
+            .or_else(|| self.objects.hint());
         let hints = if let Some(hint) = operation.as_deref() {
             hint
-        } else if self.editor.placing() {
+        } else if self.placing_nodes() {
             "Left click  Place nodes     •     Right click or Esc  Cancel"
         } else if let Some(hint) = panel_hint {
             hint
@@ -409,6 +432,12 @@ impl Studio {
             .is_some_and(|node| node.kind.attribute_filter())
         {
             "Middle drag  Orbit     •     Shift + Middle drag  Pan     •     Scroll  Zoom     •     F  Frame preview"
+        } else if self
+            .selected
+            .last()
+            .is_some_and(|&id| self.objects.mode(id) == viewport::Mode::Sculpt)
+        {
+            "Drag  Sculpt     •     Shift  Smooth     •     F  Radius     •     Shift + F  Strength     •     Esc  Cancel stroke     •     Tab  Object Mode"
         } else if let Some(hint) = self.objects.selection.hint()
             && self
                 .selected
@@ -426,7 +455,7 @@ impl Studio {
                 viewport::Mode::Edit => {
                     "B  Box    •    C  Circle    •    Shift + L  Lasso    •    L  Linked    •    H  Hide    •    Enter  Assign    •    Delete  Remove"
                 }
-                viewport::Mode::Object => {
+                viewport::Mode::Object | viewport::Mode::Sculpt => {
                     "Choose Edit Mode to assign values or Paint Mode to brush them onto the input geometry."
                 }
             }
@@ -458,122 +487,6 @@ impl Studio {
         let vk = right(p, name.left_center() - vec2(28., 0.), "Vulkan", 12.5, LABEL);
         p.circle_filled(vk.left_center() - vec2(10., 0.), 3.5, MINT);
     }
-
-    fn viewport(&mut self, ui: &mut Ui, area: Rect) {
-        let active = self.selected.last().copied();
-        let count = self.graph.nodes.len();
-        self.camera.show(
-            ui,
-            area,
-            &mut self.graph,
-            &mut self.selected,
-            &mut self.objects,
-        );
-        if self.graph.nodes.len() != count {
-            self.editor.reset_view();
-        } else if active != self.selected.last().copied()
-            && let Some(&id) = self.selected.last()
-        {
-            self.editor.reveal(id);
-        }
-    }
-
-    fn panels(&mut self, ui: &mut Ui, area: Rect) -> Option<&'static str> {
-        if self.workspace == Workspace::Viewport {
-            self.viewport(ui, area);
-            return None;
-        }
-
-        let width = self
-            .sidebar_width
-            .unwrap_or((area.width() * 0.35).clamp(360., 540.))
-            .clamp(310., (area.width() - 510.).max(310.));
-        let mut sidebar = area;
-        sidebar.set_left(area.right() - width);
-        let mut left = area;
-        left.set_right(sidebar.left() - 3.);
-        let split = Rect::from_min_max(
-            pos2(left.right() - 2., area.top()),
-            pos2(sidebar.left() + 2., area.bottom()),
-        );
-        let response = ui
-            .interact(split, Id::unique("width"), Sense::drag())
-            .on_hover_cursor(CursorIcon::ResizeHorizontal);
-        if response.dragged() {
-            self.sidebar_width = Some(width - response.drag_delta().x);
-        }
-        if response.hovered() || response.dragged() {
-            ui.painter().rect_filled(split, 0, PURPLE);
-        }
-
-        // The focused Nodes workspace can use the entire left pane for the graph.
-        let mut props = sidebar;
-        let nodes = if self.workspace == Workspace::Layout {
-            let height = (sidebar.height() * self.editor_fraction.unwrap_or(0.5))
-                .clamp(210., (sidebar.height() - 210.).max(210.));
-            let mut nodes = sidebar;
-            nodes.set_bottom(sidebar.top() + height);
-            props.set_top(nodes.bottom() + 3.);
-            let split =
-                Rect::from_min_size(nodes.left_bottom() - vec2(0., 2.), vec2(nodes.width(), 7.));
-            let response = ui
-                .interact(split, Id::unique("height"), Sense::drag())
-                .on_hover_cursor(CursorIcon::ResizeVertical);
-            if response.dragged() {
-                self.editor_fraction = Some((height + response.drag_delta().y) / sidebar.height());
-            }
-            if response.hovered() || response.dragged() {
-                ui.painter().rect_filled(split, 0, PURPLE);
-            }
-            nodes
-        } else {
-            left
-        };
-        let changed_visibility = self.editor.show(
-            ui,
-            nodes,
-            &mut self.graph,
-            &mut self.selected,
-            &mut self.objects,
-        );
-        // An explicit visibility choice takes priority over a local edit preview.
-        if changed_visibility
-            && let Some(&id) = self.selected.last()
-            && self.objects.editing(id)
-            && self.graph.get(id).is_some_and(|n| !n.visible)
-        {
-            self.objects.toggle(id);
-        }
-        properties::show(
-            ui,
-            props,
-            &mut self.graph,
-            &mut self.selected,
-            &mut self.objects,
-            &mut self.rename,
-        );
-        if self.objects.picking_cut() && self.workspace == Workspace::Nodes {
-            self.workspace = Workspace::Layout;
-            ui.ctx().request_repaint();
-        } else if self.workspace == Workspace::Layout {
-            self.viewport(ui, left);
-        }
-        if ui.rect_contains_pointer(nodes) {
-            Some(
-                "Drag  Box select     •     Shift + Click  Toggle     •     Ctrl + Right drag  Cut wires     •     Middle drag  Pan     •     Tab or right click  Add",
-            )
-        } else if ui.rect_contains_pointer(props) && !self.selected.is_empty() {
-            if ui.ctx().text_edit_focused() {
-                Some("Enter  Confirm     •     Esc  Cancel")
-            } else {
-                Some(
-                    "Ctrl+C  Copy     •     Ctrl+V  Paste     •     Backspace  Reset     •     Drag vertically  Select values",
-                )
-            }
-        } else {
-            None
-        }
-    }
 }
 
 impl eframe::App for Studio {
@@ -595,7 +508,7 @@ impl eframe::App for Studio {
         ui.painter().rect_filled(full, 0, BORDER);
         if self.project.pending.is_none()
             && !self.objects.busy()
-            && !self.editor.placing()
+            && !self.placing_nodes()
             && !ctx.egui_wants_keyboard_input()
             && !Popup::is_any_open(&ctx)
             && !ui.input(|i| i.pointer.any_down())
@@ -610,15 +523,13 @@ impl eframe::App for Studio {
                 .selected
                 .last()
                 .is_some_and(|&id| self.objects.editing(id))
-                && ctx
-                    .read_response(Id::unique("orbit"))
-                    .is_some_and(|view| ui.rect_contains_pointer(view.rect));
-            if self.workspace != Workspace::Viewport && !self.selected.is_empty() && !editing_mesh {
+                && self.over_viewport(ui);
+            if self.has_panel(Editor::Nodes) && !self.selected.is_empty() && !editing_mesh {
                 if ui.input(|i| i.key_pressed(Key::Delete))
                     && !self
                         .selected
                         .last()
-                        .is_some_and(|&id| properties::over_curve(ui, id))
+                        .is_some_and(|&id| self.over_curve(ui, id))
                 {
                     self.delete();
                 } else if ui.input(|i| {
@@ -629,7 +540,7 @@ impl eframe::App for Studio {
                         )
                     })
                 }) {
-                    self.editor.duplicate(&mut self.graph, &mut self.selected);
+                    self.duplicate_nodes(ui);
                 }
             }
             if ui.input(|i| i.key_pressed(Key::F1)) {
@@ -637,7 +548,7 @@ impl eframe::App for Studio {
             }
         }
 
-        if self.editor.placing() || self.objects.busy() || self.project.pending.is_some() {
+        if self.placing_nodes() || self.objects.busy() || self.project.pending.is_some() {
             // Modal placement owns the next click, including over sockets and other panels.
             ui.disable();
             ui.set_opacity(1.);
@@ -649,6 +560,9 @@ impl eframe::App for Studio {
         if close_requested {
             self.editor
                 .cancel_placement(&mut self.graph, &mut self.selected);
+            for editor in self.extra_editors.values_mut() {
+                editor.cancel_placement(&mut self.graph, &mut self.selected);
+            }
             self.objects.end_interaction();
         }
         let action = self
@@ -703,6 +617,11 @@ impl eframe::App for Studio {
                 ui.spacing_mut().item_spacing.y = 3.;
                 ui.label("Ctrl+N starts a blank project. Ctrl+O opens a project. File lists recent projects.");
                 ui.label("Ctrl+S saves the project. Ctrl+Shift+S saves to a new .uv file.");
+                ui.strong("Panels");
+                ui.label("Click a header icon to change editors, split or close a panel. Drag a corner inward to split.");
+                ui.label("Drag a header to an edge to dock or to the center to swap. Esc cancels the drag.");
+                ui.label("Drag dividers to resize. View → Reset panel layout restores all three workspaces.");
+                ui.label("Ctrl+Space maximizes the panel under the pointer. Press it again to restore the layout.");
                 ui.strong("Node Editor");
                 ui.label("Use Tab or right-click to add a node. Ctrl + right drag cuts connections.");
                 ui.strong("Node Properties");
@@ -752,6 +671,13 @@ impl eframe::App for Studio {
                 ui.label("In Attribute Edit Mode, Enter assigns a value and Delete removes it.");
                 ui.label("Paint Mode offers Draw, Add, Subtract and Smooth. Hold Shift to smooth or Ctrl to erase.");
                 ui.label("Paint follows connected faces around corners. A gap stops the brush.");
+                ui.label("Add Sculpt to a mesh. Choose a brush in the viewport or Node Properties. Hold Shift to smooth.");
+                ui.label("Grab pulls the starting patch. Inflate expands the surface along each vertex normal. Ctrl deflates.");
+                ui.label("Flatten levels the surface. Ctrl increases contrast. Crease pinches a groove. Ctrl raises a ridge.");
+                ui.label("Clay Strips builds ribbons. Pinch draws edges together. Scrape removes peaks. Snake Hook pulls a curved tip.");
+                ui.label("CloneProject clones detail and projects it onto Reference along vertex normals in one stroke.");
+                ui.label("Clone and CloneProject need matching vertex order. Connect a separate Clone Source or use Reference for both steps.");
+                ui.label("Sculpt moves existing vertices. Add Subdivision before Sculpt for finer detail.");
                 ui.label("Combine X, Y and Z to mirror strokes. Open Falloff to choose or edit a curve.");
                 ui.label("F adjusts brush radius and Shift+F adjusts strength. Click to accept or Esc to cancel.");
                 ui.label("Choose a pivot beside Global / Local. Shift-right-click places the 3D cursor.");
@@ -804,7 +730,7 @@ impl eframe::App for Studio {
                 ui.label("F frames the graph or the viewport in Object Mode. Ctrl+Z / Ctrl+Y undo and redo.");
             });
         // A pause during a drag should never split a group move into two undos.
-        if !self.objects.busy() && !self.editor.placing() && !ui.input(|i| i.pointer.any_down()) {
+        if !self.objects.busy() && !self.placing_nodes() && !ui.input(|i| i.pointer.any_down()) {
             self.history.feed_state(ui.input(|i| i.time), &self.graph);
             self.history.add_undo(&self.graph);
         }

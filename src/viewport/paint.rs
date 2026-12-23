@@ -13,7 +13,7 @@ use eframe::egui::*;
 use falloff::Falloff;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use symmetry::Mirrors;
+pub(super) use symmetry::{Dab, Mirrors};
 
 // A click-only button above the viewport can share hover with the canvas,
 // which is still the drag target. Don't begin a stroke underneath that button.
@@ -28,6 +28,17 @@ pub enum BrushKind {
     Add,
     Subtract,
     Smooth,
+    Grab,
+    Inflate,
+    Flatten,
+    Crease,
+    ClayStrips,
+    Pinch,
+    Scrape,
+    SnakeHook,
+    Clone,
+    Project,
+    CloneProject,
 }
 
 impl BrushKind {
@@ -51,6 +62,17 @@ impl BrushKind {
             Self::Add => "Add",
             Self::Subtract => "Subtract",
             Self::Smooth => "Smooth",
+            Self::Grab => "Grab",
+            Self::Inflate => "Inflate",
+            Self::Flatten => "Flatten",
+            Self::Crease => "Crease",
+            Self::ClayStrips => "Clay Strips",
+            Self::Pinch => "Pinch",
+            Self::Scrape => "Scrape",
+            Self::SnakeHook => "Snake Hook",
+            Self::Clone => "Clone",
+            Self::Project => "Project",
+            Self::CloneProject => "CloneProject",
         }
     }
 
@@ -96,6 +118,10 @@ pub struct Brush {
     pub strength: f32,
     pub symmetry: [bool; 3],
     pub falloff: Falloff,
+    #[serde(default)]
+    pub project_distance: f32,
+    #[serde(default)]
+    pub clone_positions: bool,
 }
 
 impl Default for Brush {
@@ -108,6 +134,8 @@ impl Default for Brush {
             strength: 1.,
             symmetry: [false; 3],
             falloff: Falloff::default(),
+            project_distance: 0.,
+            clone_positions: false,
         }
     }
 }
@@ -125,9 +153,9 @@ impl Brush {
             _ if matches!(data_type, AttributeType::String | AttributeType::Quaternion) => {
                 Action::Draw
             }
-            BrushKind::Draw => Action::Draw,
             BrushKind::Add => Action::Add(1.),
             BrushKind::Subtract => Action::Add(-1.),
+            _ => Action::Draw,
         }
     }
 
@@ -170,6 +198,7 @@ impl Brush {
     ) {
         let data_type = attribute.data_type;
         let limits = attribute.settings.limits(data_type);
+        let available = ui.clip_rect().right() - at.x - 8.;
         let control = |x: f32, width: f32, id, text: &str| {
             let origin = at + vec2(x, 0.);
             let rect = Rect::from_center_size(origin + vec2(width * 0.5, 0.), vec2(width, 28.));
@@ -198,7 +227,13 @@ impl Brush {
                 AttributeType::Float => format!("{:.3}", self.weight),
                 _ => data_type.name().to_owned(),
             };
-            let button = control(x, 114., "Attribute value", &format!("{title} {value}"));
+            let width = (available - x).min(114.);
+            let text = if width < 114. {
+                value
+            } else {
+                format!("{title} {value}")
+            };
+            let button = control(x, width, "Attribute value", &text);
             match data_type {
                 AttributeType::Boolean => {
                     ui::toggle_shortcuts(ui, button.rect, &mut self.boolean, true)
@@ -259,7 +294,9 @@ impl Brush {
                 0.0..=1.,
             );
         }
-        ui::divider(ui.painter(), at.x + x + 117., at.y);
+        if available >= x + 117. {
+            ui::divider(ui.painter(), at.x + x + 117., at.y);
+        }
         if !painting {
             ui::label(
                 ui.painter(),
@@ -270,13 +307,34 @@ impl Brush {
             );
             return;
         }
-        let button = control(
-            214.,
-            79.,
-            "Brush settings",
-            &format!("{:.0} px", self.radius),
-        )
+        let button = if available < 293. {
+            // Share the wrapped row with the viewport overlay controls.
+            ui::tool(
+                ui,
+                at + vec2(132., 34.),
+                Icon::Sliders,
+                "Brush settings",
+                false,
+            )
+        } else {
+            control(
+                214.,
+                79.,
+                "Brush settings",
+                &format!("{:.0} px", self.radius),
+            )
+        }
         .on_hover_text("Radius  (F)\nStrength  (Shift+F)");
+        self.settings_popup(ui, button, data_type, "Shift to smooth   •   Ctrl to erase");
+    }
+
+    pub(super) fn settings_popup(
+        &mut self,
+        ui: &Ui,
+        button: Response,
+        data_type: AttributeType,
+        hint: &str,
+    ) {
         ui::numeric_shortcuts(
             ui,
             button.rect,
@@ -317,11 +375,18 @@ impl Brush {
                 if data_type == AttributeType::Boolean {
                     ui.weak("Strength controls mask coverage");
                 }
-                ui.weak("Shift to smooth   •   Ctrl to erase");
+                ui.weak(hint);
             });
     }
 
-    pub fn cursor(self, p: &Painter, response: &Response, data_type: AttributeType, active: bool) {
+    pub fn cursor(
+        self,
+        p: &Painter,
+        response: &Response,
+        data_type: AttributeType,
+        active: bool,
+        sculpt: bool,
+    ) {
         let ctx = &response.ctx;
         if !(over_canvas(response) || active) {
             return;
@@ -333,7 +398,19 @@ impl Brush {
             return;
         };
         ctx.set_cursor_icon(CursorIcon::None);
-        let action = self.action(data_type, ctx.input(|i| i.modifiers));
+        let mods = ctx.input(|i| i.modifiers);
+        let action = if sculpt && active && self.kind.pulls() {
+            // A grab stays anchored until release, even if Shift changes.
+            Action::Draw
+        } else if sculpt {
+            match self.sculpt_action(mods) {
+                (BrushKind::Smooth, _) => Action::Smooth,
+                (_, true) => Action::Add(-1.),
+                _ => Action::Draw,
+            }
+        } else {
+            self.action(data_type, mods)
+        };
         let color = match action {
             Action::Smooth => ui::MINT,
             Action::Erase => ui::PINK,
@@ -574,7 +651,7 @@ impl Stroke {
         attribute: &Attribute,
         brush: Brush,
         target: Value,
-        scene: &Scene,
+        mirrors: Mirrors,
         picker: Arc<Picker>,
     ) -> Self {
         Self {
@@ -584,7 +661,7 @@ impl Stroke {
             action: None,
             neighbors: BTreeMap::new(),
             brush,
-            mirrors: Mirrors::new(brush.symmetry, scene, &picker),
+            mirrors,
             picker,
             previous: None,
             applied: Values::new(),
@@ -594,18 +671,13 @@ impl Stroke {
     pub fn update(
         &mut self,
         ctx: &Context,
+        view: &super::pick::View,
         scene: &Scene,
         attribute: &mut Attribute,
         id: NodeId,
     ) -> bool {
-        let cancel = ctx.input(|i| {
-            i.key_pressed(Key::Escape)
-                || i.pointer.secondary_pressed()
-                || i.events
-                    .iter()
-                    .any(|e| matches!(e, Event::WindowFocused(false)))
-        });
-        if cancel {
+        if super::modal_cancelled(ctx) || !self.picker.matches(view) || !self.mirrors.matches(scene)
+        {
             attribute.clone_from(&self.before);
             ctx.request_repaint();
             return true;

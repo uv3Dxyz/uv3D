@@ -3,7 +3,7 @@
 mod recent;
 
 use crate::{
-    Graph, Studio, Viewport, Workspace, files,
+    Graph, Layouts, Studio, Viewport, Workspace, files,
     nodes::SnapGrid,
     ui::{MINT, PINK},
     viewport::SavedTools,
@@ -34,7 +34,9 @@ pub struct ProjectSession {
     saved: Graph,
     camera: Viewport,
     layout: (Workspace, Option<f32>, Option<f32>),
+    layouts: Layouts,
     grid: SnapGrid,
+    node_views: Vec<(u32, (Vec2, f32))>,
     tools: SavedTools,
     recent: Recent,
     pub pending: Option<ProjectAction>,
@@ -136,13 +138,25 @@ impl ProjectAction {
 }
 
 impl Studio {
+    // An automatic fit depends on the window size and is not a user edit.
+    fn node_views(&self) -> impl Iterator<Item = (u32, (Vec2, f32))> {
+        std::iter::once((0, &self.editor))
+            .chain(self.extra_editors.iter().map(|(&slot, e)| (slot, e)))
+            .filter_map(|(slot, e)| e.navigation().map(|view| (slot, view)))
+    }
+
     fn validate_project(&self) -> Result<(), &'static str> {
         self.graph.validate()?;
         self.camera.validate()?;
         self.editor.validate()?;
+        self.layouts.validate(&self.extra_editors)?;
         self.objects.validate(&self.graph)?;
         if self.selected.iter().any(|&id| self.graph.get(id).is_none()) {
             return Err("Selection refers to a missing node.");
+        }
+        let mut selected = ahash::HashSet::default();
+        if self.selected.iter().any(|&id| !selected.insert(id)) {
+            return Err("The same node is selected more than once.");
         }
         if self.sidebar_width.is_some_and(|v| !v.is_finite())
             || self.editor_fraction.is_some_and(|v| !v.is_finite())
@@ -238,7 +252,9 @@ impl Studio {
         self.project.saved.clone_from(&self.graph);
         self.project.camera.clone_from(&self.camera);
         self.project.layout = (self.workspace, self.sidebar_width, self.editor_fraction);
+        self.project.layouts.clone_from(&self.layouts);
         self.project.grid = self.editor.grid;
+        self.project.node_views = self.node_views().collect();
         self.project.tools = SavedTools::capture(&self.objects);
     }
 
@@ -246,7 +262,11 @@ impl Studio {
         self.project.saved != self.graph
             || self.project.camera != self.camera
             || self.project.layout != (self.workspace, self.sidebar_width, self.editor_fraction)
+            || self.project.layouts != self.layouts
             || self.project.grid != self.editor.grid
+            || !self
+                .node_views()
+                .eq(self.project.node_views.iter().copied())
             || !self.project.tools.matches(&self.objects)
     }
 

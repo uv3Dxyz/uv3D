@@ -3,7 +3,7 @@ use super::{
     elements::{Edit, MeshCache},
     gizmo::Gizmo,
     operation::{Frame as TransformFrame, NodeTransform, Operation, Pivot, Settings, Target, Tool},
-    paint::{Adjustment, Brush, Stroke as PaintStroke},
+    paint::{Adjustment, Brush, Mirrors, Stroke as PaintStroke},
     pick::{Picker, View},
     selection::{EditCommand, Gesture, SelectionTools, ViewportTool},
     snap::Snapping,
@@ -24,6 +24,7 @@ pub enum Mode {
     Object,
     Edit,
     Paint,
+    Sculpt,
 }
 
 impl Mode {
@@ -32,12 +33,16 @@ impl Mode {
             Self::Object => "Object Mode",
             Self::Edit => "Edit Mode",
             Self::Paint => "Paint Mode",
+            Self::Sculpt => "Sculpt Mode",
         }
     }
 }
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct Objects {
+    // Modal tools continue to use their starting view even across a divider.
+    #[serde(skip)]
+    pub tool_view: u32,
     #[serde(skip)]
     pub preview_output: Option<NodeId>,
     #[serde(default)]
@@ -57,6 +62,10 @@ pub struct Objects {
     projection: Option<(Arc<Picker>, Vec<glam::Mat4>)>,
     #[serde(skip)]
     stroke: Option<PaintStroke>,
+    #[serde(skip)]
+    pub(super) sculpt: Option<Box<super::sculpt::Stroke>>,
+    #[serde(skip)]
+    pub(super) sculpt_inputs: super::sculpt::SculptInputs,
     #[serde(skip)]
     pub(super) adjustment: Option<Adjustment>,
     #[serde(skip)]
@@ -173,6 +182,7 @@ impl Objects {
         self.pie = None;
         self.edit_menu = None;
         self.stroke = None;
+        self.sculpt = None;
         self.operation = None;
         self.adjustment = None;
         self.marquee = None;
@@ -185,6 +195,13 @@ impl Objects {
         for (&id, edit) in &self.editing {
             if edit.painting && graph.attribute(id).is_none() {
                 return Err("Paint mode requires an attribute.");
+            }
+            if edit.sculpting
+                && !graph
+                    .get(id)
+                    .is_some_and(|n| matches!(n.kind, Kind::Sculpt(_)))
+            {
+                return Err("Sculpt mode requires a Sculpt node.");
             }
             edit.validate()?;
         }
@@ -209,6 +226,7 @@ impl Objects {
                 !b.weight.is_finite()
                     || !(0.0..=1.).contains(&b.strength)
                     || !(2.0..=300.).contains(&b.radius)
+                    || !(0.0..=1e9).contains(&b.project_distance)
                     || !b.falloff.valid()
             })
         {
@@ -223,11 +241,23 @@ impl Objects {
         {
             self.selection.active = ViewportTool::Gizmo(tool);
         }
-        self.brushes.retain(|id, _| graph.attribute(*id).is_some());
+        self.brushes.retain(|id, _| {
+            graph.attribute(*id).is_some()
+                || graph
+                    .get(*id)
+                    .is_some_and(|n| matches!(n.kind, Kind::Sculpt(_)))
+        });
         self.typed_values
             .retain(|id, _| graph.attribute(*id).is_some());
         if self.brushes.is_empty() {
             self.projection = None;
+        }
+        if !self
+            .brushes
+            .values()
+            .any(|brush| brush.kind.uses_sculpt_inputs())
+        {
+            self.sculpt_inputs = Default::default();
         }
         self.editing.retain(|id, edit| {
             let Some(node) = graph.get(*id) else {
@@ -269,6 +299,7 @@ impl Objects {
             || self.menu_open()
             || self.operation.is_some()
             || self.stroke.is_some()
+            || self.sculpt.is_some()
             || self.adjustment.is_some()
             || self.selecting()
     }
@@ -314,6 +345,7 @@ impl Objects {
     pub fn mode(&self, id: NodeId) -> Mode {
         match self.editing.get(&id) {
             None => Mode::Object,
+            Some(edit) if edit.sculpting => Mode::Sculpt,
             Some(edit) if edit.painting => Mode::Paint,
             Some(_) => Mode::Edit,
         }
@@ -342,6 +374,10 @@ impl Objects {
                 }
             }
             let edit = Arc::make_mut(self.editing.entry(id).or_default());
+            edit.sculpting = mode == Mode::Sculpt;
+            if edit.sculpting {
+                self.brushes.entry(id).or_default();
+            }
             if let Some(attribute) = graph.attribute(id) {
                 edit.domain = attribute.domain;
                 edit.painting = mode == Mode::Paint;
@@ -843,6 +879,7 @@ impl Objects {
     pub fn overlay(
         &mut self,
         p: &Painter,
+        view_id: Id,
         view: &View,
         scene: &Scene,
         selected: &[NodeId],
@@ -880,7 +917,7 @@ impl Objects {
         };
         self.gizmo.show(
             p,
-            view,
+            (view_id, view),
             frame.as_ref(),
             self.settings.orientation,
             self.selection.gizmo(),
@@ -959,12 +996,12 @@ impl Objects {
                     graph.attribute(id).unwrap(),
                     brush,
                     self.assignment(id, graph.attribute(id).unwrap()),
-                    scene,
+                    Mirrors::new(brush.symmetry, scene, &picker, self.cache.surface_brush()),
                     picker,
                 ));
             }
             if let Some(stroke) = &mut self.stroke {
-                if stroke.update(ctx, scene, graph.attribute_mut(id).unwrap(), id) {
+                if stroke.update(ctx, view, scene, graph.attribute_mut(id).unwrap(), id) {
                     self.stroke = None;
                 }
                 return true;
@@ -1153,7 +1190,7 @@ impl Objects {
         }
         let handle = press
             .filter(|_| !tip && start && !shift && !ctrl && attribute.is_none())
-            .and_then(|pos| self.gizmo.pick(pos, self.selection.gizmo()?));
+            .and_then(|pos| self.gizmo.pick(response.id, pos, self.selection.gizmo()?));
         let mut drag = tip || handle.is_some();
         // Delay a Ctrl stroke until it moves, so Ctrl+click can pick a path.
         let circle_press = active == ViewportTool::Circle

@@ -1,0 +1,350 @@
+//! Docked editors share the graph, selection and tools, but keep their own views.
+mod controls;
+mod layout;
+
+use crate::{NodeEditor, Studio, Viewport, Workspace, properties, ui::*};
+use eframe::egui::*;
+use layout::Tile;
+pub(crate) use layout::{Editor, Layouts, Pane};
+
+impl Studio {
+    fn root(&self) -> &Tile {
+        self.layouts.root(self.workspace)
+    }
+
+    pub(crate) fn has_panel(&self, editor: Editor) -> bool {
+        self.maximized
+            .map_or_else(|| self.root().has(editor), |p| p.editor == editor)
+    }
+
+    pub(crate) fn placing_nodes(&self) -> bool {
+        self.editor.placing() || self.extra_editors.values().any(NodeEditor::placing)
+    }
+
+    pub(crate) fn reset_node_views(&mut self) {
+        self.editor.reset_view();
+        for editor in self.extra_editors.values_mut() {
+            editor.reset_view();
+        }
+    }
+
+    pub(crate) fn reset_extra_cameras(&mut self) {
+        for camera in self.layouts.cameras.values_mut() {
+            *camera = Viewport::default();
+        }
+    }
+
+    pub(crate) fn over_viewport(&self, ui: &Ui) -> bool {
+        self.root().any(|p| {
+            self.maximized.is_none_or(|visible| visible == p)
+                && p.editor == Editor::Viewport
+                && ui
+                    .ctx()
+                    .read_response(panel_id(p.slot, "orbit"))
+                    .is_some_and(|view| ui.rect_contains_pointer(view.rect))
+        })
+    }
+
+    pub(crate) fn over_curve(&self, ui: &Ui, node: crate::NodeId) -> bool {
+        self.root().any(|p| {
+            self.maximized.is_none_or(|visible| visible == p)
+                && p.editor == Editor::Properties
+                && properties::over_curve(ui, node, p.slot)
+        })
+    }
+
+    pub(crate) fn duplicate_nodes(&mut self, ui: &Ui) {
+        let slot = self
+            .maximized
+            .or_else(|| {
+                self.root().first(|p| {
+                    p.editor == Editor::Nodes
+                        && ui
+                            .ctx()
+                            .read_response(panel_id(p.slot, "canvas"))
+                            .is_some_and(|canvas| ui.rect_contains_pointer(canvas.rect))
+                })
+            })
+            .map_or(0, |p| p.slot);
+        let editor = self
+            .extra_editors
+            .get_mut(&slot)
+            .unwrap_or(&mut self.editor);
+        editor.duplicate(&mut self.graph, &mut self.selected);
+    }
+
+    fn add_copy(&mut self, pane: Pane, from: Pane) {
+        match pane.editor {
+            Editor::Viewport => {
+                let camera = self.layouts.cameras.get(&from.slot).unwrap_or(&self.camera);
+                self.layouts.cameras.insert(pane.slot, camera.clone());
+            }
+            Editor::Nodes => {
+                let editor = self
+                    .extra_editors
+                    .get(&from.slot)
+                    .unwrap_or(&self.editor)
+                    .copy_view();
+                self.extra_editors.insert(pane.slot, editor);
+            }
+            Editor::Properties => (),
+        }
+    }
+
+    // Keep a primary view for shortcuts, the focused tabs and node-specific
+    // tools when the user closes the original and keeps a copy.
+    fn retire(&mut self, pane: Pane) {
+        let removed = if pane.slot == 0 {
+            let root = &mut self.layouts.roots[self.workspace as usize];
+            let Some(copy) = root.first(|p| p.editor == pane.editor) else {
+                return;
+            };
+            *root.find(copy).unwrap() = Tile::Leaf(pane);
+            copy
+        } else {
+            pane
+        };
+        match pane.editor {
+            Editor::Viewport => {
+                let camera = self.layouts.cameras.remove(&removed.slot).unwrap();
+                if pane.slot == 0 {
+                    self.camera = camera;
+                }
+            }
+            Editor::Nodes => {
+                let editor = self.extra_editors.remove(&removed.slot).unwrap();
+                if pane.slot == 0 {
+                    let grid = self.editor.grid;
+                    self.editor = editor;
+                    self.editor.grid = grid;
+                }
+            }
+            Editor::Properties => (),
+        }
+    }
+
+    fn nodes_panel(&mut self, ui: &mut Ui, area: Rect, slot: u32) {
+        let grid = self.editor.grid;
+        let editor = self
+            .extra_editors
+            .get_mut(&slot)
+            .unwrap_or(&mut self.editor);
+        editor.grid = grid;
+        editor.maximized = self.maximized.is_some();
+        let changed_visibility = editor.show(
+            ui,
+            area,
+            slot,
+            &mut self.graph,
+            &mut self.selected,
+            &mut self.objects,
+        );
+        if grid != editor.grid {
+            self.editor.grid = editor.grid;
+            for other in self.extra_editors.values_mut() {
+                other.grid = self.editor.grid;
+            }
+        }
+        // An explicit visibility choice takes priority over a local edit preview.
+        if changed_visibility
+            && let Some(&id) = self.selected.last()
+            && self.objects.editing(id)
+            && self.graph.get(id).is_some_and(|n| !n.visible)
+        {
+            self.objects.toggle(id);
+        }
+    }
+
+    fn viewport(&mut self, ui: &mut Ui, area: Rect, slot: u32) {
+        let active = self.selected.last().copied();
+        let count = self.graph.nodes.len();
+        let busy = self.objects.busy();
+        let camera = self
+            .layouts
+            .cameras
+            .get_mut(&slot)
+            .unwrap_or(&mut self.camera);
+        camera.show(
+            ui,
+            area,
+            slot,
+            &mut self.graph,
+            &mut self.selected,
+            &mut self.objects,
+        );
+        if !busy && self.objects.busy() {
+            self.objects.tool_view = slot;
+        }
+        if self.graph.nodes.len() != count {
+            self.reset_node_views();
+        } else if active != self.selected.last().copied()
+            && let Some(&id) = self.selected.last()
+        {
+            self.editor.reveal(id);
+            for editor in self.extra_editors.values_mut() {
+                editor.reveal(id);
+            }
+        }
+    }
+
+    pub(crate) fn panels(&mut self, ui: &mut Ui, area: Rect) -> Option<&'static str> {
+        if !area.is_positive() {
+            return None;
+        }
+        let legacy = (self.sidebar_width, self.editor_fraction);
+        let mut geometry = self.root().geometry(area, legacy);
+        if ui.is_enabled()
+            && !ui.ctx().egui_wants_keyboard_input()
+            && !Popup::is_any_open(ui.ctx())
+            && ui.input(|i| !i.pointer.any_down() && pressed_once(i, Key::Space, Modifiers::CTRL))
+        {
+            self.maximized = if self.maximized.is_some() {
+                None
+            } else {
+                geometry
+                    .panes
+                    .iter()
+                    .find(|(_, rect)| ui.rect_contains_pointer(*rect))
+                    .map(|&(pane, _)| pane)
+            };
+        }
+        if let Some(pane) = self.maximized {
+            geometry = Tile::Leaf(pane).geometry(area, legacy);
+        }
+        let mut hint = None;
+        let mut controls = controls::Controls::default();
+        if !self.objects.busy() {
+            self.objects.tool_view = 0;
+        }
+        // A window resize during placement must not hide the owner of Esc.
+        let collapsed = |rect: Rect| rect.width() < 210. || rect.height() < 100.;
+        if let Some(&(owner, _)) = geometry.panes.iter().find(|(pane, rect)| {
+            collapsed(*rect)
+                && match pane.editor {
+                    Editor::Viewport => self.objects.busy() && pane.slot == self.objects.tool_view,
+                    Editor::Nodes => self
+                        .extra_editors
+                        .get(&pane.slot)
+                        .unwrap_or(&self.editor)
+                        .placing(),
+                    Editor::Properties => false,
+                }
+        }) {
+            geometry = Tile::Leaf(owner).geometry(area, legacy);
+        }
+        // A wheel notch can generate several frames of smoothed input. End
+        // the gesture at the panel boundary, even when crossing workspaces.
+        ui.input_mut(|i| {
+            let hovered = i.pointer.hover_pos().and_then(|pos| {
+                geometry
+                    .panes
+                    .iter()
+                    .find(|(_, rect)| rect.contains(pos))
+                    .map(|(pane, _)| (self.workspace, *pane))
+            });
+            if i.events
+                .iter()
+                .any(|e| matches!(e, Event::MouseWheel { .. }))
+            {
+                self.scroll_panel = hovered;
+            } else if hovered != self.scroll_panel {
+                self.scroll_panel = None;
+                i.smooth_scroll_delta = Vec2::ZERO;
+            }
+        });
+        // Evaluate graph edits before drawing the views, regardless of docking order.
+        for kind in [Editor::Nodes, Editor::Properties, Editor::Viewport] {
+            for &(pane, rect) in &geometry.panes {
+                if pane.editor != kind || rect.width() < 1. || rect.height() < 1. {
+                    continue;
+                }
+                let mut child =
+                    ui.new_child(UiBuilder::new().id_salt(("panel", pane)).max_rect(rect));
+                child.set_clip_rect(rect.intersect(ui.clip_rect()));
+                if self.maximized.is_none() {
+                    controls.header(&child, pane, rect);
+                }
+                // A very densely split project can open in a much smaller window.
+                // Leave the picker and close command accessible even then.
+                if collapsed(rect) {
+                    child.painter().rect_filled(rect, 0, HEADER);
+                    label(
+                        child.painter(),
+                        rect.min + vec2(44., 18.),
+                        kind.title(),
+                        14.,
+                        LABEL,
+                    );
+                    continue;
+                }
+                match kind {
+                    Editor::Nodes => self.nodes_panel(&mut child, rect, pane.slot),
+                    Editor::Properties => properties::show(
+                        &mut child,
+                        rect,
+                        pane.slot,
+                        &mut self.graph,
+                        &mut self.selected,
+                        &mut self.objects,
+                        &mut self.rename,
+                    ),
+                    Editor::Viewport => self.viewport(&mut child, rect, pane.slot),
+                }
+                if ui.rect_contains_pointer(rect) {
+                    hint = match kind {
+                        Editor::Nodes => Some(
+                            "Drag  Box select     •     Shift + Click  Toggle     •     Ctrl + Right drag  Cut wires     •     Middle drag  Pan     •     Tab or right click  Add",
+                        ),
+                        Editor::Properties if !self.selected.is_empty() => {
+                            Some(if ui.ctx().text_edit_focused() {
+                                "Enter  Confirm     •     Esc  Cancel"
+                            } else {
+                                "Ctrl+C  Copy     •     Ctrl+V  Paste     •     Backspace  Reset     •     Drag vertically  Select values"
+                            })
+                        }
+                        _ => None,
+                    };
+                }
+            }
+        }
+        let panel_hint = if let Some(pane) = self.maximized {
+            let center = area.min + vec2(22., header_height(pane.editor.icon()) * 0.5);
+            if tool(
+                ui,
+                center,
+                Icon::Layout,
+                "Restore panel layout (Ctrl+Space)",
+                true,
+            )
+            .clicked()
+            {
+                self.maximized = None;
+                ui.ctx().request_repaint();
+            }
+            None
+        } else {
+            controls.show(self, ui, area, &geometry, legacy)
+        };
+        if self.objects.picking_cut() && !self.has_panel(Editor::Viewport) {
+            self.maximized = None;
+            ui.ctx().request_repaint();
+            if self.has_panel(Editor::Viewport) {
+                return panel_hint.or(hint);
+            }
+            // A cut started in Properties needs a visible 3D view to finish.
+            self.workspace = [Workspace::Layout, Workspace::Viewport, Workspace::Nodes]
+                .into_iter()
+                .find(|&w| self.layouts.root(w).has(Editor::Viewport))
+                .unwrap_or(Workspace::Viewport);
+            if !self.has_panel(Editor::Viewport) {
+                let from = if self.has_panel(Editor::Nodes) {
+                    Editor::Nodes
+                } else {
+                    Editor::Properties
+                };
+                self.change_editor(Pane::primary(from), Editor::Viewport);
+            }
+        }
+        panel_hint.or(hint)
+    }
+}

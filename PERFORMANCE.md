@@ -4,7 +4,7 @@ The test mesh is a 300 × 300 grid of quads, with 90,601 vertices and 180,000 tr
 
 ## Editing, graph evaluation and curve previews
 
-Run all three release benchmarks serially to keep them from competing for CPU time.
+Run the release benchmarks serially to keep them from competing for CPU time.
 
 ```sh
 cargo test --locked --release benchmark_ -- --ignored --nocapture --test-threads=1
@@ -26,6 +26,19 @@ Each row compares the local baseline taken before optimizing that operation with
 | Prepare colored NURBS segments for rendering | 5.775 | 2.447 | 21 |
 
 The scalar tests change a constant operand and evaluate the resulting attribute without preparing a frame. The two NURBS tests use 1,024 controls and 64 samples per span. The attachment test places a polyline at 61.2% along the parent curve. The preview test rebuilds every colored segment. Times are rounded to the nearest microsecond.
+
+## Sculpting and duplicating nodes
+
+These are median CPU times from two local release builds on the same PC. Both tests run once to warm up before collecting samples. They exclude GPU rendering and presentation.
+
+| Operation | Before (ms) | After (ms) | Samples |
+| --- | ---: | ---: | ---: |
+| Apply one Draw brush dab to the 90,601-vertex grid | 44.163 | 8.234 | 9 |
+| Duplicate a graph containing a chain of 800 Material nodes | 1098.477 | 0.751 | 5 |
+
+The sculpt test simulates a full click at the center of the viewport in a 1440 × 920 headless editor, using a brush radius of 42 and strength of 0.05. Repeated strokes reuse the mesh connectivity built during warm-up. The first stroke on a new mesh still builds that data.
+
+The duplication test clones the graph for each trial, then duplicates every node together, including the cube and curve nodes. Resolving names in a batch lets the editor skip suffixes it has already checked.
 
 ## Loading and saving a geometry-only OBJ
 
@@ -70,13 +83,14 @@ Changing Slide took 21.767 ms with a full ring and mesh rebuild on each change. 
 
 ## Live Vulkan GPU measurements
 
-On Windows, run this opt-in test with a Vulkan adapter that supports timestamps inside render passes. It opens a temporary window and closes after reading the results.
+On Windows, run these opt-in tests with a Vulkan adapter that supports timestamps inside render passes. Each test opens a temporary window and closes it after reading the results.
 
 ```sh
 cargo test --locked --release live_vulkan_viewport -- --ignored --nocapture --test-threads=1
+cargo test --locked --release live_uv_checker -- --ignored --nocapture --test-threads=1
 ```
 
-The test orbits three torus knots totaling 98,304 quads in an 1180 × 806 viewport with 4× MSAA and VSync off. The hardware was an NVIDIA GeForce RTX 4090 on driver 621.24. Timestamps bracket the viewport callback inside the running egui render pass. They exclude CPU work, buffer uploads, the rest of the interface and presentation.
+The first test orbits three torus knots totaling 98,304 quads in an 1180 × 806 viewport with 4× MSAA and VSync off. The hardware was an NVIDIA GeForce RTX 4090 on driver 621.24. Timestamps bracket the viewport callback inside the running egui render pass. They exclude CPU work, buffer uploads, the rest of the interface and presentation.
 
 Each mode runs for 120 frames with the first 24 excluded. Results below are the median of three run medians. GPU clocks and other workloads can affect these numbers.
 
@@ -92,7 +106,7 @@ Each mode runs for 120 frames with the first 24 excluded. Results below are the 
 
 The final phase changes 128 adjacent vertex weights each frame. Skipping unchanged 4 KiB blocks at each end of the buffer reduced the vertex transfer from 4.5 MiB to 8 KiB in this case. Median frame intervals stayed near 1.05 ms. Scattered changes can still span most of the buffer.
 
-After timing, the test reads pixels from the rendered window to verify that an orthographic close-up shows the front cube and a selected vertex-only object. The regular test suite also validates the shader and its buffer layouts without a GPU.
+After timing, the first test reads pixels from the rendered window to verify that an orthographic close-up shows the front cube and a selected vertex-only object, and that a second viewport renders its own scene. The second test checks pixels from the checker texture and UV overlay. The regular test suite also validates the shader and its buffer layouts without a GPU.
 
 ## Interactive Vulkan viewport
 

@@ -274,6 +274,13 @@ fn best_rotation(s: [[f64; 3]; 3]) -> DQuat {
 }
 
 impl RigidAlignment {
+    pub(super) fn local_transform(points: &[[Vec3; 2]]) -> Option<Mat4> {
+        match Self::default().fit(points).ok()? {
+            Fit::Rigid(matrix, _) => Some(matrix),
+            _ => None,
+        }
+    }
+
     fn fit(self, points: &[[Vec3; 2]]) -> ResultOf<Fit> {
         if points.is_empty() || (self.rotation && points.len() < 3) {
             return Err("Connect point pairs. Rotation needs at least three non-collinear pairs.");

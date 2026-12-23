@@ -151,10 +151,10 @@ impl SelectionTools {
         }
     }
 
-    pub fn toolbar(&mut self, ui: &mut Ui, start: Pos2, editing: bool) {
+    pub fn toolbar(&mut self, ui: &mut Ui, start: Pos2, direction: Vec2, editing: bool) {
         let p = ui.painter();
         p.rect_filled(
-            Rect::from_center_size(start + vec2(0., 48.), vec2(37., 135.)),
+            Rect::from_two_pos(start, start + direction * 96.).expand2(vec2(18.5, 19.5)),
             7,
             BAR,
         );
@@ -164,13 +164,18 @@ impl SelectionTools {
             } else {
                 name
             };
-            let at = start + vec2(0., i as f32 * 32.);
+            let at = start + direction * (i as f32 * 32.);
             if ui::tool(ui, at, icon, name, self.active == tool).clicked() {
                 self.active = tool;
                 ui.ctx().request_repaint();
             }
             if self.active == ViewportTool::Circle && tool == self.active {
-                let area = Rect::from_center_size(at + vec2(58., 0.), vec2(68., 26.));
+                let center = if direction == Vec2::X {
+                    start + vec2(156., 0.)
+                } else {
+                    at + vec2(58., 0.)
+                };
+                let area = Rect::from_center_size(center, vec2(68., 26.));
                 ui::numeric_shortcuts(
                     ui,
                     area,

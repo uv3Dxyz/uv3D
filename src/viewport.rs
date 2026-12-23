@@ -18,6 +18,7 @@ mod paint;
 mod pairs;
 mod pick;
 pub(crate) mod proportional;
+mod sculpt;
 mod selection;
 mod smooth;
 mod snap;
@@ -27,7 +28,7 @@ mod visibility;
 use eframe::egui::*;
 use glam::{Mat4, Vec3};
 pub use objects::{Mode, Objects, SavedTools};
-pub(crate) use paint::Brush;
+pub(crate) use paint::{Brush, BrushKind};
 use pick::View;
 use std::f32::consts::FRAC_PI_2;
 
@@ -92,8 +93,8 @@ impl Viewport {
         (right, back.cross(right), back)
     }
 
-    fn frame(&mut self, scene: &Scene, aspect: f32) {
-        let Some((center, radius)) = scene.bounds() else {
+    fn frame(&mut self, scene: &Scene, mesh: &crate::geometry::Mesh, aspect: f32) {
+        let Some((center, radius)) = scene.bounds(mesh) else {
             return;
         };
         self.target = center;
@@ -136,11 +137,15 @@ impl Viewport {
         &mut self,
         ui: &mut Ui,
         rect: Rect,
+        slot: u32,
         graph: &mut Graph,
         selected: &mut Vec<NodeId>,
         objects: &mut Objects,
     ) {
-        if let Some(&id) = selected.last()
+        // The primary view hosts node-specific editors. Extra cameras keep
+        // showing the scene alongside the UV or correspondence editor.
+        if slot == 0
+            && let Some(&id) = selected.last()
             && graph
                 .get(id)
                 .is_some_and(|node| matches!(node.kind, Kind::Uv(_)))
@@ -150,7 +155,9 @@ impl Viewport {
             uv::show(ui, rect, graph, id, objects);
             return;
         }
-        objects.uv = None;
+        if slot == 0 {
+            objects.uv = None;
+        }
         let compact = rect.width() < 580.;
         let head = header(
             ui,
@@ -159,16 +166,20 @@ impl Viewport {
             if compact { "" } else { "3D Viewport" },
         );
         let body = Rect::from_min_max(head.left_bottom(), rect.max);
-        if let Some(id) = selected
-            .last()
-            .copied()
-            .filter(|&id| graph.get(id).is_some_and(|n| n.kind.point_pairs()))
+        if slot == 0
+            && let Some(id) = selected
+                .last()
+                .copied()
+                .filter(|&id| graph.get(id).is_some_and(|n| n.kind.point_pairs()))
         {
             objects.preview_output = None;
             pairs::show(ui, head, body, graph, id, objects);
             return;
         }
-        objects.pairs = None;
+        if slot == 0 {
+            objects.pairs = None;
+        }
+        let owns_tools = !objects.busy() || objects.tool_view == slot;
         let aspect = body.aspect_ratio();
         objects.preview_output = objects.preview_output.filter(|&pin| {
             selected
@@ -194,7 +205,10 @@ impl Viewport {
                     objects.pie = Some(mode_pie::ModePie::new(id, pos));
                     ui.ctx().request_repaint();
                 }
-            } else if graph.is_curve(id) || graph.get(id).is_some_and(|n| n.bone()) {
+            } else if objects.mode(id) == Mode::Sculpt
+                || graph.is_curve(id)
+                || graph.get(id).is_some_and(|n| n.bone())
+            {
                 // Topology shortcuts below operate on meshes only.
             } else if ui.input(|i| pressed_once(i, Key::R, Modifiers::CTRL))
                 && graph.get(id).is_some_and(|node| node.mesh())
@@ -229,7 +243,7 @@ impl Viewport {
                     model_tool::Preview::begin(graph, objects, id, kind, &self.view(body), pos);
             }
         }
-        if let Some(preview) = objects.modeling.take() {
+        if owns_tools && let Some(preview) = objects.modeling.take() {
             if !selected.is_empty() && !modal_cancelled(ui.ctx()) {
                 self.model_preview(ui, [head, body], graph, selected, objects, preview);
                 return;
@@ -237,7 +251,7 @@ impl Viewport {
             // Render the original scene immediately on cancellation.
             ui.ctx().request_repaint();
         }
-        if let Some(mut cut) = objects.cut.take() {
+        if owns_tools && let Some(mut cut) = objects.cut.take() {
             if !self.pick_cut(ui, [head, body], graph, selected, objects, &mut cut) {
                 objects.cut = Some(cut);
             }
@@ -246,34 +260,40 @@ impl Viewport {
         let p = ui.painter();
         let y = head.center().y;
         let start = if compact { 42. } else { 133. };
+        let narrow = head.width() < 450.;
+        let tiny = head.width() < 250.;
+        let projection_width = if narrow { 46. } else { 112. };
         divider(p, head.left() + start, y);
-        let projection = hit(
-            ui,
-            Rect::from_center_size(head.left_center() + vec2(start + 62., 0.), vec2(112., 28.)),
-            "projection",
-        );
-        let color = highlight(p, &projection, false);
-        label(
-            p,
-            projection.rect.left_center() + vec2(8., 0.),
-            if self.ortho {
-                "Orthographic"
-            } else {
-                "Perspective"
-            },
-            14.,
-            color,
-        );
-        Icon::Down.draw(
-            p,
-            projection.rect.right_center() - vec2(13., 0.),
-            14.,
-            color,
-        );
-        Popup::menu(&projection).show(|ui| {
-            ui.selectable_value(&mut self.ortho, false, "Perspective");
-            ui.selectable_value(&mut self.ortho, true, "Orthographic");
-        });
+        let mut mode_start = head.left_center() + vec2(start + 6., -14.);
+        if !tiny {
+            let projection = hit(
+                ui,
+                Rect::from_min_size(mode_start, vec2(projection_width, 28.)),
+                "projection",
+            )
+            .on_hover_text("Camera projection");
+            let color = highlight(p, &projection, false);
+            label(
+                p,
+                projection.rect.left_center() + vec2(8., 0.),
+                match (self.ortho, narrow) {
+                    (true, true) => "O",
+                    (false, true) => "P",
+                    (true, false) => "Orthographic",
+                    (false, false) => "Perspective",
+                },
+                14.,
+                color,
+            );
+            Icon::Down.draw(
+                p,
+                projection.rect.right_center() - vec2(13., 0.),
+                14.,
+                color,
+            );
+            Popup::menu(&projection).show(|ui| self.projection_options(ui));
+            mode_start = projection.rect.right_top() + vec2(6., 0.);
+        }
 
         let filter_id = objects.preview_output.or_else(|| {
             selected.last().copied().filter(|&id| {
@@ -296,8 +316,7 @@ impl Viewport {
         let mode = active.map_or(Mode::Object, |id| objects.mode(id));
         let editing = mode != Mode::Object;
         let mut next = mode;
-        let mode_rect =
-            Rect::from_center_size(head.left_center() + vec2(start + 185., 0.), vec2(122., 28.));
+        let mode_rect = Rect::from_min_size(mode_start, vec2(if narrow { 84. } else { 122. }, 28.));
         if filter_id.is_some() {
             label(
                 p,
@@ -322,7 +341,11 @@ impl Viewport {
             label(
                 p,
                 button.rect.left_center() + vec2(9., 0.),
-                mode.name(),
+                if narrow {
+                    mode.name().trim_end_matches(" Mode")
+                } else {
+                    mode.name()
+                },
                 14.,
                 color,
             );
@@ -337,7 +360,8 @@ impl Viewport {
             && ui.rect_contains_pointer(rect)
             && !Popup::is_any_open(ui.ctx())
             && !ui.ctx().text_edit_focused();
-        let snap_toggle = !objects.menu_open()
+        let snap_toggle = owns_tools
+            && !objects.menu_open()
             && (objects.busy() || shortcuts)
             && objects.adjustment.is_none()
             && ui.input_mut(|i| {
@@ -363,7 +387,13 @@ impl Viewport {
                 }
             });
             if mode_toggle && editable {
-                next = if editing { Mode::Object } else { Mode::Edit };
+                next = if editing {
+                    Mode::Object
+                } else if modes.contains(&Mode::Sculpt) {
+                    Mode::Sculpt
+                } else {
+                    Mode::Edit
+                };
             }
         }
         if next != mode
@@ -372,9 +402,10 @@ impl Viewport {
             objects.set_mode(graph, id, next);
             ui.ctx().request_repaint();
         }
-        let edit = active.filter(|&id| editable && objects.editing(id));
+        let sculpt = active.filter(|_| next == Mode::Sculpt);
+        let edit = active.filter(|&id| editable && sculpt.is_none() && objects.editing(id));
         let attribute = edit.filter(|_| is_attribute);
-        let painting = attribute.is_some() && next == Mode::Paint;
+        let painting = sculpt.is_some() || attribute.is_some() && next == Mode::Paint;
         let pivot_edit = edit.is_some_and(|id| {
             matches!(
                 graph.get(id).unwrap().kind,
@@ -383,6 +414,7 @@ impl Viewport {
         });
         let bone_edit = edit.is_some_and(|id| graph.get(id).unwrap().bone());
         let proportional = filter_id.is_none()
+            && sculpt.is_none()
             && attribute.is_none()
             && !pivot_edit
             && !selected
@@ -402,12 +434,15 @@ impl Viewport {
             let node = graph.get(id).unwrap();
             (node.visible || edit == Some(id)) && matches!(node.kind, Kind::LoopCut(_))
         });
-        let mut scene = graph.models.preview(|| {
-            if let Some(pin) = objects.preview_output {
+        let (mut scene, pending) = graph.models.preview(|| {
+            let scene = if let Some(id) = sculpt {
+                graph.evaluate_node(id)
+            } else if let Some(pin) = objects.preview_output {
                 graph.attribute_preview(pin)
             } else {
                 graph.interaction_scene(edit.or(filter_id), selected.iter().copied(), &[])
-            }
+            };
+            (scene, graph.models.preview_incomplete())
         });
         let expose = !pivot_edit
             && attribute.is_none()
@@ -427,7 +462,21 @@ impl Viewport {
             objects.toggle_expose();
         }
         let pos = |dx| head.right_center() - vec2(dx, 0.);
-        if tool(
+        let small = head.width() < 350.;
+        if small {
+            let display = tool(ui, pos(48.), Icon::Sliders, "Viewport display", false);
+            Popup::menu(&display).show(|ui| {
+                if tiny {
+                    self.projection_options(ui);
+                    ui.separator();
+                }
+                ui.checkbox(&mut self.grid, "Grid");
+                ui.checkbox(&mut self.wire, "Wire overlay");
+                if !painting {
+                    ui.checkbox(&mut objects.selection.xray, "X-Ray");
+                }
+            });
+        } else if tool(
             ui,
             pos(141.),
             Icon::Grid,
@@ -439,48 +488,48 @@ impl Viewport {
             self.grid = !self.grid;
         }
         if !painting {
-            let button = tool(
-                ui,
-                pos(110.),
-                Icon::Xray,
-                "X-Ray · Select through meshes  (Alt+Z)",
-                objects.selection.xray,
-            );
+            let clicked = !small
+                && tool(
+                    ui,
+                    pos(110.),
+                    Icon::Xray,
+                    "X-Ray · Select through meshes  (Alt+Z)",
+                    objects.selection.xray,
+                )
+                .clicked();
             let toggle = shortcuts
                 && !objects.busy()
                 && ui.input(|i| !i.pointer.any_down() && pressed_once(i, Key::Z, Modifiers::ALT));
-            if button.clicked() || toggle {
+            if clicked || toggle {
                 objects.selection.xray = !objects.selection.xray;
                 ui.ctx().request_repaint();
             }
         }
         let xray = objects.selection.xray && !painting;
-        if tool(ui, pos(79.), Icon::Solid, "Solid shading", !self.wire).clicked() {
+        if !small && tool(ui, pos(79.), Icon::Solid, "Solid shading", !self.wire).clicked() {
             self.wire = false;
         }
-        if tool(ui, pos(48.), Icon::Cube, "Wire overlay  (W)", self.wire).clicked() {
+        if !small && tool(ui, pos(48.), Icon::Cube, "Wire overlay  (W)", self.wire).clicked() {
             self.wire = true;
         }
-        let fit_hint = if edit.is_some() {
+        let fit_hint = if edit.is_some() || sculpt.is_some() {
             "Frame visible geometry"
         } else {
             "Frame visible geometry  (F)"
         };
         let fit = tool(ui, pos(17.), Icon::Fit, fit_hint, false);
-        let response = ui.interact(body, Id::unique("orbit"), Sense::click_and_drag());
-        if ui
+        let response = ui.interact(body, panel_id(slot, "orbit"), Sense::click_and_drag());
+        let mut frame_requested = ui
             .data_mut(|d| d.remove_temp::<bool>(Id::unique("frame imported mesh")))
             .unwrap_or(false)
             || fit.clicked()
             || (edit.is_none()
+                && sculpt.is_none()
                 && !matches!(
                     objects.selection.active,
                     selection::ViewportTool::Circle | selection::ViewportTool::Lasso
                 )
-                && response.double_clicked())
-        {
-            self.frame(&scene, aspect);
-        }
+                && response.double_clicked());
         if response.hovered() && ui.is_enabled() {
             let shortcuts = !ui.ctx().egui_wants_keyboard_input();
             ui.input(|i| {
@@ -490,9 +539,12 @@ impl Viewport {
                     self.grid = !self.grid;
                 }
                 if !i.modifiers.any() && shortcuts {
-                    if edit.is_none() && !objects.busy() && pressed_once(i, Key::F, Modifiers::NONE)
+                    if edit.is_none()
+                        && sculpt.is_none()
+                        && !objects.busy()
+                        && pressed_once(i, Key::F, Modifiers::NONE)
                     {
-                        self.frame(&scene, aspect);
+                        frame_requested = true;
                     }
                     if i.key_pressed(Key::W) {
                         self.wire = !self.wire;
@@ -500,10 +552,28 @@ impl Viewport {
                 }
             });
         }
+        if frame_requested {
+            let mesh = objects.mesh(&scene, edit.filter(|_| !painting));
+            self.frame(&scene, &mesh, aspect);
+        }
         let delta = response.drag_delta();
-        let interacting = objects.menu_open()
-            || filter_id.is_none()
-                && objects.interact(&response, &self.view(body), &mut scene, graph, selected);
+        let interacting = if !owns_tools || objects.menu_open() {
+            if sculpt.is_some()
+                && let Some(stroke) = &objects.sculpt
+            {
+                stroke.preview.apply(&mut scene.parts);
+            }
+            true
+        } else if painting && pending && !objects.busy() {
+            // A background fit is showing its input. Allow camera navigation,
+            // but do not record brush hits against this temporary geometry.
+            false
+        } else if let Some(id) = sculpt {
+            objects.sculpt_interact(&response, &self.view(body), &mut scene, graph, id)
+        } else {
+            filter_id.is_none()
+                && objects.interact(&response, &self.view(body), &mut scene, graph, selected)
+        };
         if !interacting && response.dragged_by(PointerButton::Middle) {
             if ui.input(|i| i.modifiers.shift) {
                 let (right, up, _) = self.axes();
@@ -524,11 +594,13 @@ impl Viewport {
             self.target + back * self.distance
         };
         let overlays = objects.overlays.enabled;
-        // Sparse meshes need visible vertex targets even in Paint Mode.
+        // Make sparse brush targets visible, especially on unsubdivided meshes.
         let show_points = painting
-            && edit.is_some_and(|id| objects.domain(id) == Element::Vertex)
+            && (sculpt.is_some() || edit.is_some_and(|id| objects.domain(id) == Element::Vertex))
             && (self.wire || scene.counts().0 <= 128);
-        let visible_edit = edit.filter(|_| !bone_edit && overlays && (!painting || show_points));
+        let visible_edit = edit
+            .or(sculpt)
+            .filter(|_| !bone_edit && overlays && (!painting || show_points));
         let filtered = filter_id.and_then(|id| graph.evaluated_attribute(id).ok());
         let preview = attribute
             .and_then(|id| graph.attribute(id))
@@ -560,23 +632,35 @@ impl Viewport {
                     &[]
                 },
                 edit: visible_edit,
-                domain: visible_edit.map(|id| objects.domain(id)).or_else(|| {
-                    preview
-                        .filter(|a| a.domain == Element::Edge)
-                        .map(|a| a.domain)
-                }),
+                domain: visible_edit
+                    .map(|id| {
+                        if sculpt.is_some() {
+                            Element::Vertex
+                        } else {
+                            objects.domain(id)
+                        }
+                    })
+                    .or_else(|| {
+                        preview
+                            .filter(|a| a.domain == Element::Edge)
+                            .map(|a| a.domain)
+                    }),
             },
         );
-        if filter_id.is_none() {
-            objects.overlay(&p, &view, &scene, selected, graph);
+        if owns_tools && filter_id.is_none() && sculpt.is_none() {
+            objects.overlay(&p, response.id, &view, &scene, selected, graph);
         }
         let menus_in_header = head.width() >= 930.;
+        let wrap = head.width() < 408.;
         let menus = if menus_in_header {
             head.left_center() + vec2(420., 0.)
         } else {
             let at = body.left_top() + vec2(12., 52.);
             p.rect_filled(
-                Rect::from_min_size(at - vec2(4., 18.), vec2(397., 36.)),
+                Rect::from_min_size(
+                    at - vec2(4., 18.),
+                    vec2(397_f32.min(body.width() - 16.), 36.),
+                ),
                 7,
                 BAR,
             );
@@ -593,14 +677,22 @@ impl Viewport {
             };
             paint::legend(&p, body.right_bottom() - vec2(16., height), a);
         }
-        if let Some(id) = attribute {
-            let a = graph.attribute(id).unwrap();
-            let brush = objects.brushes.get_mut(&id).unwrap();
-            brush.menu(ui, menus, a, painting, &mut objects.typed_values, id);
-            if let Some(control) = &objects.adjustment {
+        if let Some(id) = attribute.or(sculpt) {
+            let brush = objects.brushes.entry(id).or_default();
+            let data_type = if let Some(a) = graph.attribute(id) {
+                brush.menu(ui, menus, a, painting, &mut objects.typed_values, id);
+                a.data_type
+            } else {
+                brush.sculpt_menu(ui, menus);
+                crate::graph::AttributeType::Float
+            };
+            if owns_tools && let Some(control) = &objects.adjustment {
                 control.show(&p, *brush);
-            } else if painting && objects.pie.is_none() {
-                let brush = *brush;
+            } else if owns_tools && painting && objects.pie.is_none() {
+                let brush = objects
+                    .sculpt
+                    .as_ref()
+                    .map_or(*brush, |stroke| stroke.brush);
                 if brush.symmetry.contains(&true)
                     && (paint::over_canvas(&response) || objects.busy())
                     && let Some(pos) = ui.ctx().pointer_interact_pos()
@@ -608,7 +700,7 @@ impl Viewport {
                 {
                     brush.mirror_cursors(&p, &scene, &view, hit);
                 }
-                brush.cursor(&p, &response, a.data_type, objects.busy());
+                brush.cursor(&p, &response, data_type, objects.busy(), sculpt.is_some());
             }
         } else if filter_id.is_some() {
             label(
@@ -644,22 +736,37 @@ impl Viewport {
                     .proportional
                     .menu(ui, left + vec2(235., 0.), edit.is_some());
             }
-            objects
-                .snapping
-                .menu(ui, left + vec2(290., 0.), objects.busy());
+            let snap = if wrap { vec2(15., 34.) } else { vec2(290., 0.) };
+            objects.snapping.menu(ui, left + snap, objects.busy());
         }
-        let overlay_x = if !menus_in_header && attribute.is_none() && filter_id.is_none() {
-            345.
+        let overlay_x =
+            if !menus_in_header && attribute.is_none() && sculpt.is_none() && filter_id.is_none() {
+                345.
+            } else {
+                316.
+            };
+        let overlay = if wrap {
+            vec2(70., 34.)
         } else {
-            316.
+            vec2(overlay_x, 0.)
         };
-        objects.overlays.menu(ui, menus + vec2(overlay_x, 0.));
-        let extra_row = !menus_in_header && edit.is_some();
-        let tools = body.left_top() + vec2(30., if extra_row { 128. } else { 94. });
-        if filter_id.is_none() && attribute.is_none() {
-            objects
-                .gizmo
-                .toolbar(ui, tools, &mut objects.selection.active, pivot_edit);
+        objects.overlays.menu(ui, menus + overlay);
+        let extra_row = !menus_in_header && (edit.is_some() || sculpt.is_some());
+        let wrap_y = if wrap { 34. } else { 0. };
+        let tools = body.left_top() + vec2(30., wrap_y + if extra_row { 128. } else { 94. });
+        let direction = if tools.y + 265. > body.bottom() {
+            Vec2::X
+        } else {
+            Vec2::Y
+        };
+        if filter_id.is_none() && attribute.is_none() && sculpt.is_none() {
+            objects.gizmo.toolbar(
+                ui,
+                tools,
+                direction,
+                &mut objects.selection.active,
+                pivot_edit,
+            );
         }
         if !painting && filter_id.is_none() {
             let offset = if attribute.is_some() {
@@ -671,9 +778,16 @@ impl Viewport {
             };
             objects
                 .selection
-                .toolbar(ui, tools + vec2(0., offset), edit.is_some());
+                .toolbar(ui, tools + direction * offset, direction, edit.is_some());
             if expose {
-                let at = tools + vec2(0., offset + 142.);
+                let extra = if direction == Vec2::X
+                    && objects.selection.active == selection::ViewportTool::Circle
+                {
+                    76.
+                } else {
+                    0.
+                };
+                let at = tools + direction * (offset + 142. + extra);
                 p.rect_filled(Rect::from_center_size(at, vec2(37., 39.)), 7, BAR);
                 if tool(
                     ui,
@@ -688,7 +802,7 @@ impl Viewport {
                     ui.ctx().request_repaint();
                 }
             }
-            if !objects.busy() || objects.selecting() {
+            if owns_tools && (!objects.busy() || objects.selecting()) {
                 objects.selection.cursor(&p, &response, objects.selecting());
             }
         }
@@ -728,6 +842,23 @@ impl Viewport {
                     .map_or(node.name.as_str(), |id| graph.field_name(id));
                 let domain = field_domain.map_or(a.domain.name(), |d| d.name());
                 format!("{}   •   {}   •   {count}", name, domain)
+            } else if let Kind::Sculpt(settings) = &node.kind
+                && sculpt.is_some()
+            {
+                let inactive = settings.inactive_count(&scene.parts);
+                let kind = objects.brushes[&node.id].kind;
+                if kind.uses_reference(node.inputs[2].is_some()) && node.inputs[1].is_none() {
+                    format!("{}   •   Connect a Reference mesh", node.name)
+                } else if inactive > 0 {
+                    format!(
+                        "{}   •   {inactive} edits inactive (input topology changed)",
+                        node.name
+                    )
+                } else if scene.counts().0 <= 128 {
+                    format!("{}   •   Subdivide for finer detail", node.name)
+                } else {
+                    format!("{}   •   {} sculpted vertices", node.name, settings.count())
+                }
             } else if edit == Some(node.id) {
                 let info = if node.visible {
                     ""
@@ -769,21 +900,27 @@ impl Viewport {
                 if edit.is_some() { MINT } else { LABEL },
             );
         }
-        let mut row = body.left_top() + vec2(12., if extra_row { 86. } else { 52. });
-        if painting && let Some(id) = attribute {
+        let mut row = body.left_top() + vec2(12., wrap_y + if extra_row { 86. } else { 52. });
+        if painting && let Some(id) = attribute.or(sculpt) {
             let brush = objects.brushes.get_mut(&id).unwrap();
+            let width = 318_f32.min(body.width() - 16.);
             p.rect_filled(
-                Rect::from_min_size(row - vec2(4., 17.), vec2(318., 34.)),
+                Rect::from_min_size(row - vec2(4., 17.), vec2(width, 34.)),
                 6,
                 BAR,
             );
-            label(&p, row + vec2(5., 0.), "Symmetry", 13., LABEL);
-            brush.symmetry_buttons(
-                ui,
-                Rect::from_min_size(row + vec2(74., -13.), vec2(94., 26.)),
-            );
-            let field = Rect::from_min_size(row + vec2(176., -13.), vec2(134., 26.));
-            let data_type = graph.attribute(id).unwrap().data_type;
+            let mut x = 0.;
+            if width >= 318. {
+                label(&p, row + vec2(5., 0.), "Symmetry", 13., LABEL);
+                x = 74.;
+            }
+            brush.symmetry_buttons(ui, Rect::from_min_size(row + vec2(x, -13.), vec2(94., 26.)));
+            x += 102.;
+            let field =
+                Rect::from_min_size(row + vec2(x, -13.), vec2((width - x - 8.).min(134.), 26.));
+            let data_type = graph
+                .attribute(id)
+                .map_or(crate::graph::AttributeType::Float, |a| a.data_type);
             brush.falloff.shortcuts(ui, field, data_type);
             brush.falloff.button(ui, field, data_type);
             row += if body.width() > 660. {
@@ -846,7 +983,16 @@ impl Viewport {
                 }
             }
         }
-        self.orientation(ui, &p, body.right_top() + vec2(-60., 60.));
+        let axis_y = if painting && body.width() < 510. {
+            154. + wrap_y
+        } else if body.width() < 510. {
+            124.
+        } else {
+            60.
+        };
+        if body.width() >= 380. && body.height() >= axis_y + 50. {
+            self.orientation(ui, &p, body.right_top() + vec2(-60., axis_y));
+        }
 
         objects.overlays.performance(&p, body);
         if overlays && objects.overlays.statistics && !scene.parts.is_empty() {
@@ -880,7 +1026,9 @@ impl Viewport {
             p.text(
                 body.center(),
                 Align2::CENTER_CENTER,
-                if selected
+                if sculpt.is_some() {
+                    "Connect a mesh to sculpt"
+                } else if selected
                     .last()
                     .and_then(|&id| graph.get(id))
                     .is_some_and(|n| n.empty_curve())
@@ -896,10 +1044,9 @@ impl Viewport {
             );
         }
         if let Some((message, until)) = objects.edit_warning {
-            if edit.is_none()
-                || painting
+            if (sculpt.is_none() && (edit.is_none() || painting))
                 || objects.busy()
-                || ui.input(|i| i.time >= until || i.pointer.any_pressed())
+                || ui.input(|i| i.time >= until || (sculpt.is_none() && i.pointer.any_pressed()))
             {
                 objects.edit_warning = None;
             } else {
@@ -915,12 +1062,17 @@ impl Viewport {
                 p.galley(rect.min, text, PINK);
             }
         }
-        if let Some(menu) = objects.pie.take() {
+        if owns_tools && let Some(menu) = objects.pie.take() {
             menu.show(ui, body, graph, objects);
         }
-        if let Some(menu) = objects.edit_menu.take() {
+        if owns_tools && let Some(menu) = objects.edit_menu.take() {
             menu.show(ui, body, graph, selected, objects);
         }
+    }
+
+    fn projection_options(&mut self, ui: &mut Ui) {
+        ui.selectable_value(&mut self.ortho, false, "Perspective");
+        ui.selectable_value(&mut self.ortho, true, "Orthographic");
     }
 
     fn orientation(&mut self, ui: &Ui, p: &Painter, center: Pos2) {

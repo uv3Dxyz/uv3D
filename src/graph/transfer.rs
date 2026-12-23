@@ -45,6 +45,8 @@ impl Node {
             ["Floating", "Fixed", "Point pairs", "Influence"][link.index]
         } else if matches!(self.kind, Kind::Shrinkwrap(_)) {
             ["Source", "Target", "Influence"][link.index]
+        } else if matches!(self.kind, Kind::Sculpt(_)) {
+            ["Mesh", "Reference", "Clone Source"][link.index]
         } else if self.kind.deform() {
             ["Source", "Target", "Deform", "Influence"][link.index]
         } else if matches!(self.kind, Kind::ApplySubset(_)) {
@@ -559,6 +561,7 @@ impl Graph {
                             | Kind::SoftAlignment(_)
                             | Kind::FixSymmetry(_)
                             | Kind::Uv(_)
+                            | Kind::Sculpt(_)
                             | Kind::SmoothMesh(_)
                             | Kind::LaplacianSmooth(_)
                             | Kind::CorrectiveSmooth(_)

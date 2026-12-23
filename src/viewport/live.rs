@@ -4,7 +4,7 @@ use super::Viewport;
 use crate::{
     geometry::{Mesh, Primitive, Tube},
     graph::{Element, Part, Scene},
-    renderer::{DEPTH_BITS, Display, SAMPLES, install, paint, paint_view},
+    renderer::{DEPTH_BITS, Display, SAMPLES, install, paint},
 };
 use eframe::{
     egui,
@@ -48,14 +48,14 @@ struct Orbit {
     mesh: Arc<Mesh>,
     queries: QuerySet,
     starts: Vec<Instant>,
-    pixels: Arc<OnceLock<[egui::Color32; 3]>>,
+    pixels: Arc<OnceLock<[egui::Color32; 4]>>,
     spline_pixels: Arc<OnceLock<[usize; 2]>>,
 }
 
 impl Orbit {
     fn new(
         state: &RenderState,
-        pixels: Arc<OnceLock<[egui::Color32; 3]>>,
+        pixels: Arc<OnceLock<[egui::Color32; 4]>>,
         spline_pixels: Arc<OnceLock<[usize; 2]>>,
     ) -> Self {
         let shape = Primitive::Tube(Tube {
@@ -118,7 +118,7 @@ impl Orbit {
             .push(Part::new(2, 2, vec![], shape.clone(), Default::default()));
         let mesh = Arc::new(Mesh::join(&[Primitive::CUBE, Primitive::CUBE, shape]));
         let view = camera.view(rect);
-        paint_view(
+        paint(
             &ui.painter().with_clip_rect(rect),
             rect,
             &scene,
@@ -133,29 +133,37 @@ impl Orbit {
                 edit: None,
                 domain: None,
             },
-            Some(0),
         );
-        // The second side must have its own uniforms and geometry. Sharing
-        // uploads would replace the blue cube on the left with the green one.
-        let mut green = Part::new(3, 3, vec![], Primitive::CUBE, Default::default());
-        green.material.color = [0, 255, 0];
-        paint_view(
-            &ui.painter().with_clip_rect(fixed),
-            fixed,
-            &Scene { parts: vec![green] },
-            Arc::new(Mesh::join(&[Primitive::CUBE])),
-            Display {
-                view_proj: camera.view(fixed).vp,
-                eye: -Vec3::Y,
-                grid: false,
-                xray: false,
-                wire: false,
-                selected: &[],
-                edit: None,
-                domain: None,
-            },
-            Some(1),
-        );
+        // A nested split requires three independent uploads in the same pass.
+        for (area, color) in [
+            (
+                egui::Rect::from_min_max(fixed.min, fixed.right_center()),
+                [0, 255, 0],
+            ),
+            (
+                egui::Rect::from_min_max(fixed.left_center(), fixed.max),
+                [255, 0, 0],
+            ),
+        ] {
+            let mut cube = Part::new(3, 3, vec![], Primitive::CUBE, Default::default());
+            cube.material.color = color;
+            paint(
+                &ui.painter().with_clip_rect(area),
+                area,
+                &Scene { parts: vec![cube] },
+                Arc::new(Mesh::join(&[Primitive::CUBE])),
+                Display {
+                    view_proj: camera.view(area).vp,
+                    eye: -Vec3::Y,
+                    grid: false,
+                    xray: false,
+                    wire: false,
+                    selected: &[],
+                    edit: None,
+                    domain: None,
+                },
+            );
+        }
         if self.starts.len() == TOTAL + 1 {
             let pixels = self.pixels.clone();
             let pos = view.screen(point) * ui.ctx().pixels_per_point();
@@ -163,7 +171,8 @@ impl Orbit {
                 let _ = pixels.set([
                     img[(img.width() / 4, img.height() / 2)],
                     img[(pos.x as usize, pos.y as usize)],
-                    img[(img.width() * 3 / 4, img.height() / 2)],
+                    img[(img.width() * 3 / 4, img.height() / 4)],
+                    img[(img.width() * 3 / 4, img.height() * 3 / 4)],
                 ]);
             });
         }
@@ -192,6 +201,7 @@ impl Orbit {
         Viewport::default().show(
             ui,
             ui.max_rect(),
+            0,
             &mut graph,
             &mut vec![id],
             &mut Default::default(),
@@ -397,7 +407,7 @@ fn live_vulkan_viewport() {
         }),
     )
     .unwrap();
-    let [pixel, point, fixed] = pixels.get().expect("missing orthographic capture");
+    let [pixel, point, fixed, lower] = pixels.get().expect("missing orthographic capture");
     let counts = spline_pixels.get().expect("missing spline capture");
     println!("Surface spline pixels {counts:?}");
     assert!(
@@ -408,6 +418,10 @@ fn live_vulkan_viewport() {
     assert!(
         fixed.g() > fixed.b().saturating_add(50),
         "second viewport was overwritten"
+    );
+    assert!(
+        lower.r() > lower.g().saturating_add(50),
+        "third viewport was overwritten"
     );
     assert!(point.r() > 200 && point.b() < 100, "selected point missing");
     assert!(

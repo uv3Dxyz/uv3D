@@ -7,7 +7,9 @@ impl Mode {
         let Some(node) = graph.get(id) else {
             return &[];
         };
-        if node.displayable() {
+        if matches!(node.kind, Kind::Sculpt(_)) {
+            &[Self::Object, Self::Edit, Self::Sculpt]
+        } else if node.displayable() {
             &[Self::Object, Self::Edit]
         } else if node.kind.attribute_data().is_some() {
             if node.inputs[0].is_some() {
@@ -22,7 +24,7 @@ impl Mode {
 
     fn direction(self, count: usize) -> f32 {
         match (self, count) {
-            (_, 1) | (Self::Paint, _) => -PI / 2.,
+            (_, 1) | (Self::Paint | Self::Sculpt, _) => -PI / 2.,
             (Self::Object, 2) => PI,
             (Self::Edit, 2) => 0.,
             (Self::Object, _) => 5. * PI / 6.,
@@ -34,7 +36,7 @@ impl Mode {
         match self {
             Self::Object => Icon::Cube,
             Self::Edit => Icon::Grid,
-            Self::Paint => Icon::Brush,
+            Self::Paint | Self::Sculpt => Icon::Brush,
         }
     }
 }
