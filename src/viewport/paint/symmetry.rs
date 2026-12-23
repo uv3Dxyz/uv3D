@@ -1,27 +1,10 @@
 use super::{Brush, Mesh, PartRange, Picker, Values};
 use crate::graph::{Element, Scene};
+use crate::modeling::symmetry_frame as frame;
 use crate::ui;
 use crate::viewport::pick::{SurfaceBrush, View};
 use eframe::egui::*;
 use glam::{Mat4, Vec3};
-
-// Use the same origin and axes as the viewport's object transform. A Join
-// has one shared frame, so reflections can reach a different input part.
-fn frame(scene: &Scene) -> Mat4 {
-    let Some(first) = scene.parts.first() else {
-        return Mat4::IDENTITY;
-    };
-    if scene.parts.len() == 1 {
-        return first.model;
-    }
-    let origin = scene
-        .parts
-        .iter()
-        .map(|p| p.model.w_axis.truncate())
-        .sum::<Vec3>()
-        / scene.parts.len() as f32;
-    Mat4::from_rotation_translation(first.orientation, origin)
-}
 
 fn reflections(axes: [bool; 3], frame: Mat4) -> impl Iterator<Item = Mat4> {
     let enabled = axes[0] as u8 | (axes[1] as u8) << 1 | (axes[2] as u8) << 2;

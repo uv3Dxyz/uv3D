@@ -17,22 +17,35 @@ pub(super) fn show(
     match &mut node.kind {
         Kind::SelectPointPairs(data) => {
             section(ui, "Landmarks", |ui| {
+                let field = property(ui, "Symmetry");
+                data.symmetry_controls(ui, field, |ui, value| {
+                    property_toggle(ui, "Topology", value, false);
+                });
                 let [left, right] = data.points.each_ref().map(Vec::len);
                 let rect = property(ui, "Complete pairs");
                 right_value(ui, rect, left.min(right));
-                Frame::NONE.inner_margin(Margin::symmetric(16,4)).show(ui,|ui| {
-                    ui.weak("Click each mesh in matching order. Drag a marker to move it. Ctrl-click removes both points of a pair.");
-                    if left!=right {
-                        ui.colored_label(PINK,format!("Pick {} more on {}.",left.abs_diff(right),if left<right {"Floating"} else {"Fixed"}));
+                Frame::NONE.inner_margin(Margin::symmetric(16, 4)).show(ui, |ui| {
+                    ui.weak("Click each mesh in matching order. Drag to move. Ctrl-click removes the pair and its linked mirrors.");
+                    if data.topology {
+                        ui.weak("Topology follows matching polygon connections on each mesh.");
                     }
-                    ui.horizontal(|ui|{
-                        if ui.add_enabled(left+right>0,Button::new("Remove last")).clicked() {
-                            data.remove(left.max(right)-1);
+                    if left != right {
+                        let pane = if left < right { "Floating" } else { "Fixed" };
+                        ui.colored_label(PINK, format!("{pane} needs {} more landmarks.", left.abs_diff(right)));
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(left + right > 0, Button::new("Remove last")).clicked() {
+                            data.remove(left.max(right) - 1);
                         }
-                        if ui.add_enabled(left+right>0,Button::new("Clear pairs")).clicked() {
-                            *data = Default::default();
+                        if ui.add_enabled(left + right > 0, Button::new("Clear pairs")).clicked() {
+                            data.points = Default::default();
+                            data.mirrors.clear();
                         }
                     });
+                    if !data.mirrors.is_empty() && ui.button("Unlink mirrors")
+                        .on_hover_text("Keep all existing landmarks and edit them independently.").clicked() {
+                        data.mirrors.clear();
+                    }
                 });
             });
         }
@@ -93,6 +106,8 @@ pub(super) fn show(
         }
         Kind::SoftAlignment(s) => {
             section(ui, "Surface fitting", |ui| {
+                property_toggle(ui, "Initial pose", &mut s.initial_pose, true);
+                fields.integer(ui, "Fit levels", &mut s.levels, 4, 1..=6);
                 fields.integer(ui, "Iterations", &mut s.iterations, 8, 1..=64);
                 fields.property_number(
                     ui,
@@ -103,7 +118,19 @@ pub(super) fn show(
                     (0.01, 2, ""),
                 );
                 fields.distance(ui, "Max distance", &mut s.distance, 0., 0.0..=1e9);
-                ui.weak("Zero distance allows any match. Use a floating vertex attribute to limit the result.");
+                fields.property_number(
+                    ui,
+                    "Normal angle",
+                    &mut s.normal_angle,
+                    85.,
+                    0.0..=180.,
+                    (0.5, 1, "°"),
+                );
+                property_toggle(ui, "Prevent folds", &mut s.prevent_folds, true);
+                if s.initial_pose {
+                    ui.weak("Three or more widely spaced pairs can set the starting position, rotation and scale.");
+                }
+                ui.weak("Iterations run at each level. Zero distance removes the limit. Use 180° for scans with inconsistent normals.");
             });
             section(ui, "Weights", |ui| {
                 for (title, v, default) in [
@@ -114,7 +141,13 @@ pub(super) fn show(
                 ] {
                     fields.property_number(ui, title, v, default, 0.0..=10000., (0.05, 2, ""));
                 }
-                ui.weak("Higher smoothness keeps neighboring vertices moving together. Set Surface to zero for a landmark-only fit.");
+                if s.smooth_start == 0. && s.smooth_end == 0. {
+                    ui.weak(
+                        "Zero smoothness uses direct projection without normal or fold checks.",
+                    );
+                } else {
+                    ui.weak("Higher smoothness preserves local shape. Lower End smooth for a closer fit. Set Surface to zero to use only point pairs.");
+                }
             });
         }
         _ => unreachable!(),

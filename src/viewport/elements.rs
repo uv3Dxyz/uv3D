@@ -596,6 +596,10 @@ struct Preview {
 }
 
 impl MeshCache {
+    pub(super) fn base(&self) -> &Mesh {
+        &self.base
+    }
+
     pub fn visible(&mut self, source: Arc<Mesh>) -> Arc<Mesh> {
         if source.hidden.vertices.is_empty() {
             self.visible = None;

@@ -1,9 +1,22 @@
 use super::*;
 use spatial::Tree;
+mod contacts;
+mod sampling;
+mod solver;
+use contacts::{Contact, Target};
+use sampling::{Adjacency, Controls};
+use solver::{Pin, Solver, System};
+#[cfg(test)]
+mod quality;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SoftAlignment {
+    pub levels: u32,
     pub iterations: u32,
+    pub initial_pose: bool,
+    pub normal_angle: f32,
+    pub prevent_folds: bool,
     pub smooth_start: f32,
     pub smooth_end: f32,
     pub surface: f32,
@@ -15,7 +28,11 @@ pub struct SoftAlignment {
 impl Default for SoftAlignment {
     fn default() -> Self {
         Self {
+            levels: 4,
             iterations: 8,
+            initial_pose: true,
+            normal_angle: 85.,
+            prevent_folds: true,
             smooth_start: 10.,
             smooth_end: 0.2,
             surface: 1.,
@@ -84,6 +101,8 @@ impl<P: AsRef<[Vec3]>> Surface<P> {
 impl SoftAlignment {
     pub fn valid(self) -> bool {
         (1..=64).contains(&self.iterations)
+            && (1..=6).contains(&self.levels)
+            && (0.0..=180.).contains(&self.normal_angle)
             && (0.0..=1.).contains(&self.strength)
             && (0.0..=1e9).contains(&self.distance)
             && [
@@ -112,169 +131,313 @@ impl SoftAlignment {
                     Correspondences::Picks(data) => data.points[0][i],
                     Correspondences::Guides(_) => surface.as_ref().unwrap().nearest(from)?.0,
                 };
-                constraints.push((anchor, to - anchor.resolve(rest)?));
+                constraints.push((anchor, to));
             }
         }
-        let fixed = (self.surface > 0.).then(|| Surface::new(target));
-        if fixed.is_none() && constraints.is_empty() {
+        if self.surface == 0. && constraints.is_empty() {
             return Err("Enable surface fitting or supply weighted point pairs.");
         }
-        let n = rest.len();
-        let mut delta = vec![Vec3::ZERO; n];
-        let mut contacts = vec![None; n];
         let edges = mesh.edges.as_chunks::<2>().0;
-        let mut solver = Solver::new(n);
-        for step in 0..self.iterations {
-            let t = if self.iterations == 1 {
-                1.
-            } else {
-                step as f32 / (self.iterations - 1) as f32
-            };
-            let smooth = self.smooth_end + (self.smooth_start - self.smooth_end) * (1. - t).powi(2);
-            if let Some(fixed) = &fixed {
-                for (i, c) in contacts.iter_mut().enumerate() {
-                    let p = rest[i] + delta[i];
-                    let (_, q) = fixed.nearest(p)?;
-                    *c = (self.distance == 0. || p.distance(q) <= self.distance)
-                        .then_some(q - rest[i]);
+        let mut positions = rest.to_vec();
+        if self.initial_pose && self.landmarks >= self.surface && constraints.len() >= 3 {
+            initialize_pose(&mut positions, edges, &constraints)?;
+        }
+        let mut lengths: Vec<_> = edges
+            .iter()
+            .map(|&[a, b]| positions[a as usize].distance(positions[b as usize]))
+            .filter(|&d| d > 0.)
+            .collect();
+        let lo = positions.iter().copied().reduce(Vec3::min).unwrap();
+        let hi = positions.iter().copied().reduce(Vec3::max).unwrap();
+        let extent = lo.distance(hi);
+        if !extent.is_finite() {
+            return Err("Soft alignment exceeded the coordinate range.");
+        }
+        let spacing = if lengths.is_empty() {
+            extent
+        } else {
+            let mid = lengths.len() / 2;
+            *lengths.select_nth_unstable_by(mid, f32::total_cmp).1
+        };
+        let fixed = (self.surface > 0.).then(|| Target::new(target, self, extent));
+        let registration = Registration {
+            settings: self,
+            mesh,
+            fixed,
+            constraints,
+        };
+        let mut offsets = vec![Vec3::ZERO; rest.len()];
+        // Each stage fits a residual warp. The previous fit becomes the new
+        // reference, so fine levels don't pull the coarse deformation back.
+        let mut radii = Vec::new();
+        if self.smooth_start.max(self.smooth_end) > 0. && !lengths.is_empty() {
+            let mut radius = extent * 0.095;
+            while radii.len() + 1 < self.levels as usize && radius >= spacing * 1.9 {
+                radii.push(radius);
+                radius *= 0.4;
+            }
+        }
+        let levels = radii.len() + 1;
+        if !radii.is_empty() {
+            let reference = positions.clone();
+            let topo = Adjacency::new(&reference, edges);
+            for (level, radius) in radii.into_iter().enumerate() {
+                let graph = topo.sample(&reference, edges, radius);
+                registration.fit_level(
+                    &positions,
+                    &mut offsets,
+                    Some(&graph),
+                    radius,
+                    level,
+                    levels,
+                )?;
+                if self.prevent_folds {
+                    protect(mesh, &reference, &positions, &mut offsets);
+                }
+                for (p, d) in positions.iter_mut().zip(&offsets) {
+                    *p += *d;
                 }
             }
-            solver.relax(
-                &mut delta,
+        }
+        registration.fit_level(&positions, &mut offsets, None, spacing, levels - 1, levels)?;
+        for ((d, p), r) in offsets.iter_mut().zip(positions).zip(rest) {
+            *d += p - *r;
+            if !d.is_finite() {
+                return Err("Soft alignment exceeded the coordinate range.");
+            }
+        }
+        Ok(offsets)
+    }
+}
+
+// Estimate the broad motion before comparing normals. Work per connected
+// component so pins on one shell cannot move another in a landmark-only fit.
+fn initialize_pose(
+    positions: &mut [Vec3],
+    edges: &[[u32; 2]],
+    constraints: &[(Anchor, Vec3)],
+) -> ResultOf<()> {
+    let mut groups = Groups((0..positions.len()).collect());
+    for &[a, b] in edges {
+        groups.join(a as usize, b as usize);
+    }
+    let mut sets = HashMap::<usize, Vec<[Vec3; 2]>>::new();
+    for &(a, to) in constraints {
+        let from = a.resolve(positions)?;
+        let id = groups.root(a.indices[0] as usize);
+        sets.entry(id).or_default().push([from, to]);
+    }
+    sets.retain(|_, p| p.len() >= 3);
+    if sets.is_empty() {
+        return Ok(());
+    }
+    let mut bounds = HashMap::new();
+    for (i, &p) in positions.iter().enumerate() {
+        let id = groups.root(i);
+        if sets.contains_key(&id) {
+            let (lo, hi) = bounds.entry(id).or_insert((p, p));
+            *lo = lo.min(p);
+            *hi = hi.max(p);
+        }
+    }
+    let mut poses = HashMap::new();
+    for (id, pairs) in sets {
+        let (lo, hi) = bounds[&id];
+        let center = pairs.iter().map(|p| p[0].as_dvec3()).sum::<DVec3>() / pairs.len() as f64;
+        let spread = pairs
+            .iter()
+            .map(|p| p[0].as_dvec3().distance_squared(center))
+            .sum::<f64>();
+        let error = |m: Mat4| {
+            pairs
+                .iter()
+                .map(|[a, b]| {
+                    m.transform_point3(*a)
+                        .as_dvec3()
+                        .distance_squared(b.as_dvec3())
+                })
+                .sum::<f64>()
+        };
+        let initial = error(Mat4::IDENTITY);
+        // A small local feature, a weak improvement, or inconsistent pairs
+        // should deform just their neighborhood, never rescale the object.
+        if spread < 0.025 * lo.as_dvec3().distance_squared(hi.as_dvec3()) * pairs.len() as f64
+            || initial < 1e-6 * spread
+        {
+            continue;
+        }
+        let rigid = RigidAlignment {
+            scale: true,
+            ..Default::default()
+        };
+        if let Ok(Fit::Rigid(m, _)) = rigid.fit(&pairs)
+            && error(m) < (0.1 * initial).min(0.04 * spread)
+        {
+            poses.insert(id, m);
+        }
+    }
+    if !poses.is_empty() {
+        for (i, p) in positions.iter_mut().enumerate() {
+            if let Some(m) = poses.get(&groups.root(i)) {
+                *p = m.transform_point3(*p);
+            }
+        }
+    }
+    Ok(())
+}
+
+struct Registration<'a> {
+    settings: SoftAlignment,
+    mesh: &'a Mesh,
+    fixed: Option<Target<'a>>,
+    constraints: Vec<(Anchor, Vec3)>,
+}
+
+struct State {
+    rest: Vec<Vec3>,
+    delta: Vec<Vec3>,
+    rotations: Vec<Quat>,
+    normals: Vec<Vec3>,
+}
+
+impl Registration<'_> {
+    fn fit_level(
+        &self,
+        rest: &[Vec3],
+        out: &mut [Vec3],
+        graph: Option<&Controls>,
+        spacing: f32,
+        level: usize,
+        levels: usize,
+    ) -> ResultOf<()> {
+        let settings = self.settings;
+        let edges = graph.map_or(self.mesh.edges.as_chunks::<2>().0, |g| &g.edges);
+        let sample = |v: &[Vec3]| match graph {
+            Some(g) => g.ids.iter().map(|&i| v[i]).collect::<Vec<_>>(),
+            None => v.to_vec(),
+        };
+        let positions = sample(rest);
+        let n = positions.len();
+        let mut state = State {
+            rest: positions,
+            delta: vec![Vec3::ZERO; n],
+            rotations: vec![Quat::IDENTITY; n],
+            normals: sample(&contacts::normals(self.mesh, rest)),
+        };
+        let pins = self
+            .constraints
+            .iter()
+            .map(|&(a, to)| Pin::new(rest, graph, a, to))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut solver = Solver::new(n);
+        let mut contacts = vec![Contact::default(); n];
+        let mut distances = Vec::new();
+        let project = settings.smooth_start == 0. && settings.smooth_end == 0.;
+        let protect_steps = settings.prevent_folds && graph.is_none() && !project;
+        let mut previous = vec![Vec3::ZERO; if protect_steps { n } else { 0 }];
+        let steps = settings.iterations as usize;
+        for step in 0..steps {
+            let t = if levels * steps == 1 {
+                1.
+            } else {
+                (step + level * steps) as f32 / (levels * steps - 1) as f32
+            };
+            let smooth = settings.smooth_end
+                + (settings.smooth_start - settings.smooth_end) * (1. - t).powi(2);
+            if let Some(target) = &self.fixed {
+                target.update(&state, &mut contacts, project, spacing, &mut distances);
+            }
+            if step == 0
+                && pins.iter().all(|p| p.satisfied(spacing))
+                && contacts
+                    .iter()
+                    .all(|c| c.offset.length_squared() <= (spacing * 1e-6).powi(2))
+            {
+                out.fill(Vec3::ZERO);
+                return Ok(());
+            }
+            if protect_steps {
+                previous.copy_from_slice(&state.delta);
+            }
+            let reference =
+                if graph.is_none() && self.fixed.is_some() && step > 0 && step + 2 >= steps {
+                    smooth / (smooth + settings.surface)
+                } else {
+                    1.
+                };
+            solver.solve(
+                &mut state,
                 &System {
                     edges,
                     contacts: &contacts,
-                    constraints: &constraints,
+                    pins: &pins,
                     smooth,
-                    surface: self.surface,
-                    landmarks: self.landmarks,
+                    reference,
+                    landmarks: settings.landmarks,
                 },
             )?;
-        }
-        Ok(delta)
-    }
-}
-
-// Solve for displacements, so edge regularization preserves the original
-// edge vectors. A landmark contributes a rank-one term across its triangle.
-// Keep the sparse system implicit instead of allocating a matrix per step.
-struct System<'a> {
-    edges: &'a [[u32; 2]],
-    contacts: &'a [Option<Vec3>],
-    constraints: &'a [(Anchor, Vec3)],
-    smooth: f32,
-    surface: f32,
-    landmarks: f32,
-}
-
-impl System<'_> {
-    fn multiply(&self, x: &[Vec3], out: &mut [Vec3]) {
-        for (i, y) in out.iter_mut().enumerate() {
-            *y = if self.contacts[i].is_some() {
-                x[i] * self.surface
-            } else {
-                Vec3::ZERO
-            };
-        }
-        for &[a, b] in self.edges {
-            let (a, b) = (a as usize, b as usize);
-            let diff = (x[a] - x[b]) * self.smooth;
-            out[a] += diff;
-            out[b] -= diff;
-        }
-        for &(anchor, _) in self.constraints {
-            let v = anchor.position(|i| Some(x[i as usize])).unwrap() * self.landmarks;
-            for (i, w) in anchor.indices.into_iter().zip(anchor.weights) {
-                out[i as usize] += w * v;
-            }
-        }
-    }
-}
-
-struct Solver {
-    inverse: Vec<f32>,
-    residual: Vec<Vec3>,
-    direction: Vec<Vec3>,
-    product: Vec<Vec3>,
-}
-
-impl Solver {
-    fn new(n: usize) -> Self {
-        Self {
-            inverse: vec![0.; n],
-            residual: vec![Vec3::ZERO; n],
-            direction: vec![Vec3::ZERO; n],
-            product: vec![Vec3::ZERO; n],
-        }
-    }
-
-    // Warm-start preconditioned conjugate gradients from the previous fit.
-    fn relax(&mut self, x: &mut [Vec3], system: &System<'_>) -> ResultOf<()> {
-        let Self {
-            inverse,
-            residual,
-            direction,
-            product,
-        } = self;
-        system.multiply(x, product);
-        for (i, contact) in system.contacts.iter().enumerate() {
-            inverse[i] = if contact.is_some() {
-                system.surface
-            } else {
-                0.
-            };
-            residual[i] = contact.unwrap_or_default() * system.surface - product[i];
-        }
-        for &[a, b] in system.edges {
-            inverse[a as usize] += system.smooth;
-            inverse[b as usize] += system.smooth;
-        }
-        for &(anchor, d) in system.constraints {
-            for (i, w) in anchor.indices.into_iter().zip(anchor.weights) {
-                inverse[i as usize] += system.landmarks * w * w;
-                residual[i as usize] += system.landmarks * w * d;
-            }
-        }
-        let mut norm = 0_f64;
-        for i in 0..x.len() {
-            inverse[i] = if inverse[i] > 0. {
-                inverse[i].recip()
-            } else {
-                0.
-            };
-            direction[i] = residual[i] * inverse[i];
-            norm += residual[i].dot(direction[i]) as f64;
-        }
-        let tolerance = norm * 1e-10;
-        for _ in 0..12 {
-            if !norm.is_finite() {
+            if !state.delta.iter().all(|d| d.is_finite()) {
                 return Err("Soft alignment exceeded the coordinate range.");
             }
-            if norm <= tolerance {
-                break;
+            if protect_steps {
+                for i in 0..n {
+                    out[i] = state.delta[i] - previous[i];
+                    previous[i] += state.rest[i];
+                }
+                protect(self.mesh, rest, &previous, out);
+                for i in 0..n {
+                    state.delta[i] = previous[i] - state.rest[i] + out[i];
+                }
             }
-            system.multiply(direction, product);
-            let curvature = direction
-                .iter()
-                .zip(&*product)
-                .map(|(p, q)| p.dot(*q) as f64)
-                .sum::<f64>();
-            if curvature <= 0. {
-                break;
+            if graph.is_some() || step + 1 < steps {
+                solver.rotations(&mut state, edges);
             }
-            let alpha = (norm / curvature) as f32;
-            let mut next = 0_f64;
-            for i in 0..x.len() {
-                x[i] += direction[i] * alpha;
-                residual[i] -= product[i] * alpha;
-                next += (residual[i].length_squared() * inverse[i]) as f64;
-            }
-            let beta = (next / norm) as f32;
-            for i in 0..x.len() {
-                direction[i] = residual[i] * inverse[i] + beta * direction[i];
-            }
-            norm = next;
+        }
+        if let Some(graph) = graph {
+            graph.transfer(rest, &state.delta, &state.rotations, out);
+        } else {
+            out.copy_from_slice(&state.delta);
         }
         Ok(())
     }
+}
+
+// Reduce differential motion where a step would reverse a triangle or
+// collapse it. Preserve common translation and recheck adjacent faces.
+fn protect(mesh: &Mesh, reference: &[Vec3], before: &[Vec3], step: &mut [Vec3]) {
+    let triangles = mesh.indices.as_chunks::<3>().0;
+    for pass in 0..24 {
+        let mut changed = false;
+        for &ids in triangles {
+            let [a, b, c] = ids.map(|i| before[i as usize]);
+            let [x, y, z] = ids.map(|i| step[i as usize]);
+            let u = b - a;
+            let v = c - a;
+            let old = u.cross(v);
+            let next = (u + (y - x)).cross(v + (z - x));
+            let [p, q, r] = ids.map(|i| reference[i as usize]);
+            let floor = ((q - p).cross(r - p).length_squared() * 0.02_f32.powi(2))
+                .min(old.length_squared() * 0.99);
+            if old.dot(next) < 0.04 * old.length_squared() || next.length_squared() < floor {
+                changed = true;
+                if pass >= 12 {
+                    // Incompatible constraints can leave a cluster tangled.
+                    // Backtrack the whole step until it is safe.
+                    for d in &mut *step {
+                        *d *= 0.5;
+                    }
+                    break;
+                }
+                let mean = (x + y + z) / 3.;
+                for i in ids {
+                    let d = &mut step[i as usize];
+                    *d = d.lerp(mean, 0.5);
+                }
+            }
+        }
+        if !changed {
+            return;
+        }
+    }
+    step.fill(Vec3::ZERO);
 }

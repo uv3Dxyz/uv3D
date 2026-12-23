@@ -8,6 +8,7 @@ use glam::Vec3;
 use std::sync::Arc;
 mod cameras;
 mod drawing;
+mod symmetry;
 
 fn points(g: &Graph, id: NodeId) -> Vec<Vec3> {
     let scene = g.evaluate_node(id);
@@ -41,6 +42,7 @@ fn pairs(g: &mut Graph, ids: [NodeId; 2]) -> NodeId {
     g.add_from_selection(
         Kind::SelectPointPairs(PointPairs {
             points: [anchors.clone(), anchors],
+            ..Default::default()
         }),
         &ids,
     )
@@ -290,6 +292,7 @@ fn soft_alignment_follows_local_changes_and_leaves_the_opposite_side_near_rest()
     let pairs = g.add_from_selection(
         Kind::SelectPointPairs(PointPairs {
             points: [anchors.clone(), anchors],
+            ..Default::default()
         }),
         &[a, target],
     );
@@ -306,6 +309,28 @@ fn soft_alignment_follows_local_changes_and_leaves_the_opposite_side_near_rest()
     t.translation[2] = -0.25;
     assert!((points(&g, soft)[0] - rest[0]).abs_diff_eq(Vec3::Z * (-0.25), 0.005));
     g.validate().unwrap();
+}
+
+#[test]
+fn soft_registration_controls_survive_graph_reload() {
+    let mut g = Graph::empty();
+    let ids = meshes(&mut g, Transform::default());
+    let settings = SoftAlignment {
+        levels: 3,
+        iterations: 5,
+        initial_pose: false,
+        normal_angle: 55.,
+        prevent_folds: false,
+        ..Default::default()
+    };
+    let id = g.add_from_selection(Kind::SoftAlignment(settings), &ids);
+    let restored: Graph = serde_json::from_slice(&serde_json::to_vec(&g).unwrap()).unwrap();
+    restored.validate().unwrap();
+    assert_eq!(
+        restored.get(id).unwrap().kind,
+        Kind::SoftAlignment(settings)
+    );
+    compare(&restored, id, ids[0]);
 }
 
 #[test]

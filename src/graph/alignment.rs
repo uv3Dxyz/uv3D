@@ -86,7 +86,13 @@ impl Graph {
             }
         }
         match &provider.kind {
-            Kind::SelectPointPairs(data) => Ok(Correspondences::Picks(data.clone())),
+            // Editor settings and mirror links don't affect the solve.
+            Kind::SelectPointPairs(data) => {
+                Ok(Correspondences::Picks(crate::modeling::PointPairs {
+                    points: data.points.clone(),
+                    ..Default::default()
+                }))
+            }
             Kind::SplinesToPointPairs(settings) if self.surface_splines(provider) => self
                 .models
                 .surface_drawing(provider.id, &self.pair_scenes(provider), settings)

@@ -306,7 +306,25 @@ Enable **Sync Cameras** in the split viewport header or Node Properties to link 
 3. Place at least three pairs spread across the surface, away from a single straight line. Choose **+ Rigid Alignment** in Node Properties. The node fits rotation and translation to the pairs. Enable **Uniform scale** if the meshes differ in size.
 4. Choose **+ Soft Alignment** on the rigid node to fit local differences. This reuses the fixed mesh and pairs. Soft Alignment keeps the floating mesh’s topology, UVs and materials. Click the fixed mesh’s eye icon to compare the two surfaces.
 
-For meshes already close together, **Soft Alignment** also works without pairs. Each iteration finds nearby points on the fixed surface and smooths how far neighboring vertices move. **Start smooth** and **End smooth** control how much the mesh resists local changes during the fit. **Max distance** skips distant surface matches, with zero meaning unlimited. Increase **Point pairs** to favor landmarks, or set **Surface** to zero for a landmark-only fit. **Strength** and an optional floating **Vertex Attribute** on **Influence** blend the result without repeating the solve. For large changes in pose, fit rigidly first and place extra pairs near thin or overlapping surfaces.
+### Tune Soft Alignment
+
+Start with the defaults. For a face, spread pairs over the forehead, cheeks, chin and nose, then add points or matching curves at the eyelids and along each lip. For nearby meshes, **Soft Alignment** can also fit directly without pairs. **Initial pose** estimates translation, rotation and uniform scale when at least three widely spaced pairs on a connected piece agree. Turn it off to keep your own starting pose.
+
+The fit moves broad regions first, then refines individual vertices. Regions follow mesh connections so nearby layers can move independently. **Fit levels** sets the maximum number of passes. Small meshes automatically use fewer levels. **Iterations** controls the number of updates per level.
+
+- If matches jump between lips or fingers, lower **Normal angle** or set **Max distance** just above the expected gap. Zero distance removes the limit. Set the angle to **180°** to allow reversed normals.
+- If features slide, add pairs there or increase **Point pairs**. Set **Surface** to zero for a landmark-only deformation.
+- Raise **Start smooth** for broad motion and **End smooth** to resist scan noise. Lower **End smooth** for a closer fit. Setting both to zero uses direct nearest-surface projection and bypasses the normal and fold checks.
+- **Prevent folds** limits local triangle inversions and collapse. Check for intersections between separate surfaces after large changes in pose.
+- **Strength** and an optional floating **Vertex Attribute** on **Influence** blend the result without repeating the solve.
+
+### Mirror landmarks
+
+In **Select Point Pairs**, turn on **X**, **Y** or **Z** in the split viewport header or under **Landmarks**. Combine axes for up to eight markers per click. Each pane reflects the pick across its mesh’s local origin and projects the copies onto the surface. Picks on a mirror plane count once. Click the corresponding feature on the same side of the other mesh to complete the set.
+
+Enable **Topology** to follow matching polygon connections on a deformed or asymmetric mesh. It uses the selected axes and starts with **X** if none are selected. Each mesh needs matching connectivity across its own seam. You can turn Topology off before picking on a scan that lacks that symmetry.
+
+Drag any marker to move its linked copies in that pane. **Ctrl-click** or **Remove last** deletes the whole linked set in both panes. Changing axes affects new sets. **Unlink mirrors** keeps all current landmarks and lets you edit them individually.
 
 ### Draw matching surface splines
 

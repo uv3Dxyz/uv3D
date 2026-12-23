@@ -5,8 +5,10 @@ use deform::{Changes, ResultOf};
 use glam::{DQuat, DVec3, Mat4, Quat};
 mod drawing;
 mod soft;
+mod symmetry;
 pub(super) use drawing::DrawingCache;
 pub use drawing::{DrawSurface, Drawing, SurfaceSpline};
+pub(crate) use symmetry::{PairMirrors, symmetry_frame};
 
 const MAX_PAIRS: usize = 65536;
 
@@ -61,6 +63,12 @@ impl Anchor {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PointPairs {
     pub points: [Vec<Anchor>; 2],
+    #[serde(default)]
+    pub symmetry: [bool; 3],
+    #[serde(default)]
+    pub topology: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mirrors: Vec<symmetry::MirrorGroup>,
 }
 
 impl PointPairs {
@@ -68,19 +76,15 @@ impl PointPairs {
         self.points
             .iter()
             .all(|side| side.len() <= MAX_PAIRS && side.iter().all(Anchor::valid))
+            && self.valid_mirrors()
     }
 
     pub fn remove(&mut self, index: usize) {
+        let range = self.unlink_group(index);
         for side in &mut self.points {
-            if index < side.len() {
-                side.remove(index);
+            if range.start < side.len() {
+                side.drain(range.clone());
             }
-        }
-    }
-
-    pub fn push(&mut self, side: usize, anchor: Anchor) {
-        if self.points[side].len() < MAX_PAIRS {
-            self.points[side].push(anchor);
         }
     }
 }

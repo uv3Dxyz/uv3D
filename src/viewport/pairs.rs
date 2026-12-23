@@ -1,7 +1,10 @@
 //! Side-by-side correspondence editor. Each pane has its own camera and
 //! projected picking data. Both panes use the ordinary viewport renderer.
 use super::*;
-use crate::{geometry::Mesh, modeling::PointPairs};
+use crate::{
+    geometry::Mesh,
+    modeling::{PairMirrors, PointPairs},
+};
 use std::sync::Arc;
 mod draw;
 
@@ -43,6 +46,33 @@ struct Pane {
     radius: f32,
     drag: Option<(usize, pick::Picker)>,
     cache: MeshCache,
+    mirrors: PairMirrors,
+    error: Option<&'static str>,
+}
+
+impl PointPairs {
+    pub(crate) fn symmetry_controls(
+        &mut self,
+        ui: &mut Ui,
+        axes: Rect,
+        topology_toggle: impl FnOnce(&mut Ui, &mut bool),
+    ) {
+        axis_buttons(
+            ui,
+            axes,
+            "Pair symmetry",
+            &mut self.symmetry,
+            [false; 3],
+            |name| format!("Mirror new picks across local {name} = 0"),
+        );
+        if !self.symmetry.contains(&true) {
+            self.topology = false;
+        }
+        topology_toggle(ui, &mut self.topology);
+        if self.topology && !self.symmetry.contains(&true) {
+            self.symmetry[0] = true;
+        }
+    }
 }
 
 pub(super) fn show(
@@ -68,7 +98,20 @@ pub(super) fn show(
     let r = ui.interact(body, Id::unique("orbit"), Sense::click_and_drag());
     let pointer = r.interact_pointer_pos().or_else(|| r.hover_pos());
     let node = graph.get_mut(id).unwrap();
-    let head = camera_toggle(ui, head, &mut node.sync_cameras);
+    let mut head = camera_toggle(ui, head, &mut node.sync_cameras);
+    if let Kind::SelectPointPairs(data) = &mut node.kind
+        && head.width() >= 230.
+    {
+        let axes = Rect::from_min_size(head.left_center() + vec2(4., -11.), vec2(108., 22.));
+        let topo = axes.translate(vec2(118., 0.));
+        data.symmetry_controls(ui, axes, |ui, value| {
+            ui.place(topo, Checkbox::new(value, "Topology"))
+                .on_hover_text(
+                    "Match polygon connections across the selected axes. Defaults to X.",
+                );
+        });
+        head.min.x = topo.right();
+    }
     let rects = [
         Rect::from_min_max(body.min, body.center_bottom()),
         Rect::from_min_max(body.center_top(), body.max),
@@ -261,11 +304,15 @@ pub(super) fn show(
             FontId::proportional(14.),
             TEXT,
         );
-        if stale && !empty {
+        if !empty
+            && let Some(message) = state.panes[side]
+                .error
+                .or_else(|| stale.then_some("Mesh changed · Re-pick landmarks"))
+        {
             p.text(
                 rect.center_bottom() - vec2(0., 18.),
                 Align2::CENTER_CENTER,
-                "Mesh changed · Re-pick landmarks",
+                message,
                 FontId::proportional(13.),
                 PINK,
             );
@@ -383,6 +430,8 @@ impl Pane {
 
     fn frame(&mut self, scene: &Scene, mesh: &Mesh, rect: Rect) {
         self.drag = None;
+        self.error = None;
+        self.mirrors = PairMirrors::default();
         self.camera = Viewport {
             ortho: true,
             ..Default::default()
@@ -415,6 +464,9 @@ impl Pane {
         mesh: &Arc<Mesh>,
     ) {
         let primary = PointerButton::Primary;
+        if r.ctx.input(|i| i.pointer.any_pressed()) {
+            self.error = None;
+        }
         if !r.dragged_by(primary) {
             self.drag = None;
         }
@@ -442,13 +494,18 @@ impl Pane {
             } else if existing.is_none()
                 && let Some(a) = pick().pair_anchor(pos)
             {
-                data.push(side, a);
+                self.error = self
+                    .mirrors
+                    .edit(data, side, None, a, (scene, mesh, self.cache.base()))
+                    .err();
             }
         } else if let Some((i, picker)) = &self.drag
             && let Some(a) = picker.pair_anchor(pos)
-            && let Some(point) = data.points[side].get_mut(*i)
         {
-            *point = a;
+            self.error = self
+                .mirrors
+                .edit(data, side, Some(*i), a, (scene, mesh, self.cache.base()))
+                .err();
         }
     }
 }
