@@ -2,7 +2,7 @@ mod polygons;
 pub mod splines;
 use crate::obj::ObjMesh;
 use glam::{Vec2, Vec3};
-use polygons::{Polygons, triangulate};
+pub(crate) use polygons::{Polygons, triangulate};
 use serde::{Deserialize, Serialize};
 use std::f32::consts::TAU;
 use std::sync::Arc;

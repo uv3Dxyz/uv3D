@@ -2,14 +2,16 @@ use super::{
     Objects, modal_cancelled,
     paint::{self, Adjustment, Brush, BrushKind, Dab, Mirrors},
     pick::{Picker, View},
-    smooth::Neighbors,
 };
+mod cache;
 use crate::{
     geometry::Mesh,
     graph::{AttributeType, Element, Graph, Kind, MeshKey, NodeId, Scene, Sculpt},
     modeling::SculptReference,
     ui::*,
 };
+use ahash::HashMap;
+pub(super) use cache::Cache;
 use eframe::egui::*;
 use glam::{Mat4, Vec3};
 use std::{
@@ -23,9 +25,102 @@ use std::{
 pub(super) struct SculptInputs {
     source: Option<Arc<SculptReference>>,
     reference: Option<Arc<SculptReference>>,
+    worker: Option<std::thread::JoinHandle<Prepared>>,
+}
+
+struct Prepared {
+    reference: bool,
+    surface: Option<Arc<SculptReference>>,
 }
 
 impl SculptInputs {
+    pub(super) fn loading(&self) -> bool {
+        self.worker.is_some()
+    }
+
+    fn collect(&mut self) {
+        if let Some(worker) = self.worker.take()
+            && let Ok(result) = worker.join()
+        {
+            let slot = if result.reference {
+                &mut self.reference
+            } else {
+                &mut self.source
+            };
+            *slot = result.surface;
+        }
+    }
+
+    // Warm up the selected brush while the user moves from the menu to the
+    // canvas. Only the matching snapshot can be used by snapshot() below.
+    pub(super) fn prepare(
+        &mut self,
+        graph: &Graph,
+        id: NodeId,
+        kind: BrushKind,
+        cache: &Cache,
+        ctx: &Context,
+    ) {
+        if let Some(task) = &self.worker {
+            if !task.is_finished() {
+                return;
+            }
+            self.collect();
+        }
+        if !kind.uses_sculpt_inputs() {
+            return;
+        }
+        let node = graph.get(id).unwrap();
+        let source = node.inputs[2].filter(|&s| Some(s) != node.inputs[1]);
+        for (reference, input) in [(true, node.inputs[1]), (false, source)] {
+            let Some(input) = input else { continue };
+            let project = reference && kind.projects();
+            let clone = kind.clones() && (reference == source.is_none());
+            if !project && !clone {
+                continue;
+            }
+            let Some(parts) = graph.models.preview(|| {
+                let surface = graph.evaluate_node(input);
+                (!graph.models.preview_incomplete() && surface.counts().0 >= 100_000)
+                    .then_some(surface.parts)
+            }) else {
+                continue;
+            };
+            let slot = if reference {
+                &self.reference
+            } else {
+                &self.source
+            };
+            let existing = slot.as_ref().filter(|s| s.matches(&parts)).cloned();
+            if existing.as_ref().is_some_and(|s| {
+                (!project || s.indexed()) && (!clone || s.checked(&cache.original))
+            }) {
+                continue;
+            }
+            let target = cache.original.clone();
+            let base = cache.parts.clone();
+            self.worker = std::thread::Builder::new()
+                .name("Sculpt reference".into())
+                .spawn(move || {
+                    let surface =
+                        existing.or_else(|| SculptReference::new(parts).ok().map(Arc::new));
+                    if let Some(s) = &surface {
+                        if project {
+                            let _ = s.validate_project();
+                        }
+                        if clone {
+                            let _ = s.validate_clone(&target, &base);
+                        }
+                    }
+                    Prepared { reference, surface }
+                })
+                .ok();
+            if self.worker.is_some() {
+                ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                break;
+            }
+        }
+    }
     fn snapshot(
         cache: &mut Option<Arc<SculptReference>>,
         graph: &Graph,
@@ -54,6 +149,7 @@ impl SculptInputs {
         if !kind.uses_sculpt_inputs() {
             return Ok(inputs);
         }
+        self.collect();
         let node = graph.get(id).unwrap();
         let reference = node.inputs[1];
         let source = node.inputs[2].filter(|&id| Some(id) != reference);
@@ -131,13 +227,47 @@ impl Pull {
 
 #[derive(Default)]
 struct PartStroke {
-    pulls: BTreeMap<u32, Pull>,
-    closest: BTreeMap<u32, f32>,
-    projections: BTreeMap<u32, (Vec3, Option<Vec3>)>,
+    pulls: HashMap<u32, Pull>,
+    closest: HashMap<u32, f32>,
+    projections: HashMap<u32, (Vec3, Option<Vec3>)>,
     projected: bool,
-    rings: Option<Neighbors>,
-    deltas: BTreeMap<u32, Vec3>,
-    changed: bool,
+    deltas: HashMap<u32, Vec3>,
+    changed: Vec<u32>,
+}
+
+struct Ray {
+    vertex: u32,
+    origin: Vec3,
+    normal: Vec3,
+    hit: Option<Vec3>,
+}
+
+fn project_rays(surface: &SculptReference, rays: &mut [Ray]) {
+    let trace = |batch: &mut [Ray]| {
+        for r in batch {
+            r.hit = surface.project(r.origin, r.normal);
+        }
+    };
+    let workers = if rays.len() < 1024 {
+        1
+    } else {
+        std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(8)
+            .min(rays.len() / 512)
+    };
+    if workers == 1 {
+        return trace(rays);
+    }
+    let size = rays.len().div_ceil(workers);
+    std::thread::scope(|scope| {
+        let mut batches = rays.chunks_mut(size);
+        let main = batches.next().unwrap();
+        for batch in batches {
+            scope.spawn(move || trace(batch));
+        }
+        trace(main);
+    });
 }
 
 impl PartStroke {
@@ -167,6 +297,7 @@ impl PartStroke {
     fn drag(&mut self, from: Vec2, to: Vec2, brush: Brush) {
         self.deltas.clear();
         for (&i, pull) in &mut self.pulls {
+            self.changed.push(i);
             let delta = if brush.kind == BrushKind::SnakeHook {
                 pull.hook(from, to, brush)
             } else {
@@ -176,7 +307,6 @@ impl PartStroke {
                 self.deltas.insert(i, delta);
             }
         }
-        self.changed = true;
     }
 
     fn dab(
@@ -206,10 +336,11 @@ impl PartStroke {
         let point_at = |i: u32| Vec3::from(vertices[i as usize].position);
         let local_clone = kind.clones() && !brush.clone_positions;
         let small_patch = local_clone && dab.hits.len() <= 3;
-        let rings = (kind == BrushKind::Smooth || small_patch).then(|| {
-            self.rings
-                .get_or_insert_with(|| Neighbors::new(r, mesh, Element::Vertex))
-        });
+        let ring = |i: u32| {
+            dab.links
+                .ring(mesh, r.first + i as usize)
+                .map(|v| v - r.first as u32)
+        };
 
         // Draw, Flatten and Crease share the footprint's surface plane.
         // Inflate follows the individual normals, including on curved sides.
@@ -251,12 +382,8 @@ impl PartStroke {
             let pairs: Vec<_> = if small_patch {
                 // Fitting a single point to itself would erase all detail.
                 // Use the surrounding ring for alignment only.
-                let rings = rings.as_ref().unwrap();
-                let mut anchors: BTreeSet<_> = dab
-                    .hits
-                    .iter()
-                    .flat_map(|&(i, _)| rings.ring(i as usize).iter().copied())
-                    .collect();
+                let mut anchors: BTreeSet<_> =
+                    dab.hits.iter().flat_map(|&(i, _)| ring(i)).collect();
                 for &(i, _) in dab.hits {
                     anchors.remove(&i);
                 }
@@ -271,6 +398,43 @@ impl PartStroke {
         } else {
             Mat4::IDENTITY
         };
+        let origin_at = |i: u32, world: Vec3| {
+            let Some(source) = &inputs.source else {
+                return world;
+            };
+            let origin = alignment.transform_point3(source.positions[r.first + i as usize]);
+            if origin.distance(world) < dab.radius * 1e-6 {
+                world
+            } else {
+                origin
+            }
+        };
+        if kind.projects()
+            && let Some(surface) = &inputs.reference
+        {
+            // Local patch alignment can move the ray origin at each dab.
+            // Trace only new rays, then combine the results in stroke order.
+            let mut rays = Vec::new();
+            for &(i, w) in dab.hits {
+                if w <= self.closest.get(&i).copied().unwrap_or_default()
+                    || brush.sculpt_weight(w) <= 0.
+                {
+                    continue;
+                }
+                let origin = origin_at(i, model.transform_point3(point_at(i)));
+                if self.projections.get(&i).is_none_or(|hit| hit.0 != origin) {
+                    rays.push(Ray {
+                        vertex: i,
+                        origin,
+                        normal: normal_at(i),
+                        hit: None,
+                    });
+                }
+            }
+            project_rays(surface, &mut rays);
+            self.projections
+                .extend(rays.into_iter().map(|r| (r.vertex, (r.origin, r.hit))));
+        }
         let constrain = dab.constrain_motion(brush.symmetry);
         for &(i, proximity) in dab.hits {
             let point = point_at(i);
@@ -296,12 +460,16 @@ impl PartStroke {
             }
             let delta = match kind {
                 BrushKind::Smooth => {
-                    let ring = rings.as_ref().unwrap().ring(i as usize);
-                    if ring.is_empty() {
+                    let mut sum = Vec3::ZERO;
+                    let mut count = 0;
+                    for j in ring(i) {
+                        sum += point_at(j);
+                        count += 1;
+                    }
+                    if count == 0 {
                         continue;
                     }
-                    let sum: Vec3 = ring.iter().map(|&j| point_at(j)).sum();
-                    sum / ring.len() as f32 - point
+                    sum / count as f32 - point
                 }
                 BrushKind::Inflate => {
                     inverse.transform_vector3(normal_at(i) * (sign * dab.radius * 0.25))
@@ -332,23 +500,12 @@ impl PartStroke {
                 }
                 BrushKind::Draw => inverse.transform_vector3(normal * (sign * dab.radius * 0.25)),
                 BrushKind::Clone | BrushKind::Project | BrushKind::CloneProject => {
-                    let mut origin = world;
-                    if let Some(source) = &inputs.source {
-                        origin = alignment.transform_point3(source.positions[r.first + i as usize]);
-                        if origin.distance(world) < dab.radius * 1e-6 {
-                            origin = world;
-                        }
-                    }
+                    let origin = origin_at(i, world);
                     let mut displacement = origin - world;
-                    if let Some(reference) = &inputs.reference {
-                        // Local clone alignment changes with the footprint. A ray
-                        // from the original point cannot be reused after cloning.
-                        let cast = || (origin, reference.project(origin, normal_at(i)));
-                        let hit = self.projections.entry(i).or_insert_with(cast);
-                        if hit.0 != origin {
-                            *hit = cast();
-                        }
-                        let Some(delta) = hit.1 else { continue };
+                    if kind.projects() {
+                        let Some(delta) = self.projections[&i].1 else {
+                            continue;
+                        };
                         let limit = if brush.project_distance == 0. {
                             dab.radius
                         } else {
@@ -373,7 +530,7 @@ impl PartStroke {
                 } else {
                     self.deltas.insert(i, delta);
                 }
-                self.changed = true;
+                self.changed.push(i);
             }
         }
     }
@@ -389,7 +546,6 @@ pub(super) struct Stroke {
     start: Pos2,
     previous: Pos2,
     parts: BTreeMap<MeshKey, PartStroke>,
-    pub(super) preview: Sculpt,
 }
 
 impl Stroke {
@@ -428,7 +584,6 @@ impl Stroke {
             start,
             previous: start,
             parts,
-            preview: Sculpt::default(),
         }
     }
 
@@ -465,34 +620,13 @@ impl Stroke {
                         );
                 },
             );
+            // The previous endpoint has already been stamped. Clay Strips
+            // alone may need to rotate that stamp to the new direction.
+            self.mirrors.skip_start = brush.kind != BrushKind::ClayStrips;
         }
         self.previous = end;
-        for (key, part) in &mut self.parts {
-            if std::mem::take(&mut part.changed) {
-                self.preview.set_offsets(key, &part.deltas);
-            }
-        }
-    }
-
-    fn commit(self, sculpt: &mut Sculpt) {
-        for (key, part) in self.parts {
-            let changes = part.deltas;
-            if changes.is_empty() {
-                continue;
-            }
-            let mut offsets = sculpt.offsets(&key);
-            for (i, delta) in changes {
-                let value = offsets.entry(i).or_default();
-                let sum = *value + delta;
-                if sum.length_squared().is_finite() {
-                    *value = sum;
-                }
-            }
-            sculpt.set_offsets(&key, &offsets);
-        }
     }
 }
-
 impl Objects {
     fn sculpt_warning(&mut self, ctx: &Context, message: &'static str) {
         self.edit_warning = Some((message, ctx.input(|i| i.time) + 4.));
@@ -538,7 +672,8 @@ impl Objects {
                 {
                     brush.kind = BrushKind::Smooth;
                 }
-                let picker = self.paint_picker(scene, view);
+                let cache = self.sculpt_cache.as_ref().unwrap();
+                let picker = Arc::new(cache.picker(view));
                 self.edit_warning = None;
                 let inputs =
                     match self
@@ -551,8 +686,7 @@ impl Objects {
                             return true;
                         }
                     };
-                let mirrors =
-                    Mirrors::new(brush.symmetry, scene, &picker, self.cache.surface_brush());
+                let mirrors = Mirrors::new(brush.symmetry, scene, &picker, cache.links.brush());
                 self.sculpt = Some(Box::new(Stroke::new(
                     picker, scene, view, previous, brush, inputs, mirrors,
                 )));
@@ -562,7 +696,16 @@ impl Objects {
             return false;
         };
         // A resize or an upstream background job can invalidate the frozen pick.
-        if modal_cancelled(ctx) || !stroke.picker.matches(view) || !stroke.mirrors.matches(scene) {
+        let Some(cache) = &mut self.sculpt_cache else {
+            return true;
+        };
+        if !stroke.mirrors.matches(scene) {
+            self.sculpt_cache = None;
+            ctx.request_repaint();
+            return true;
+        }
+        if modal_cancelled(ctx) || !stroke.picker.matches(view) {
+            cache.finish(scene, *stroke, None);
             ctx.request_repaint();
             return true;
         }
@@ -576,21 +719,21 @@ impl Objects {
                 || (strip && !down && stroke.parts.is_empty()))
         {
             stroke.sample(scene, view, pos, ctx.input(|i| i.modifiers));
+            cache.preview(scene, &mut stroke);
             ctx.request_repaint();
         }
-        stroke.preview.apply(&mut scene.parts);
         if down {
             self.sculpt = Some(stroke);
         } else if let Kind::Sculpt(sculpt) = &mut graph.get_mut(id).unwrap().kind {
-            if stroke.parts.values().any(|p| !p.projections.is_empty())
-                && !stroke.parts.values().any(|p| p.projected)
-            {
+            let missed = stroke.parts.values().any(|p| !p.projections.is_empty())
+                && !stroke.parts.values().any(|p| p.projected);
+            cache.finish(scene, *stroke, Some(sculpt));
+            if missed {
                 self.sculpt_warning(
                     ctx,
                     "No reference surface within reach along the normals. Check alignment or increase Max distance.",
                 );
             }
-            stroke.commit(sculpt);
             ctx.request_repaint();
         }
         true
@@ -673,7 +816,7 @@ impl Brush {
         }
     }
 
-    const SCULPT_TOOLS: [BrushKind; 14] = [
+    pub(crate) const SCULPT_TOOLS: [BrushKind; 14] = [
         BrushKind::Draw,
         BrushKind::Subtract,
         BrushKind::Smooth,

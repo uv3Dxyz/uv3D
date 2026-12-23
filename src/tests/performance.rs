@@ -8,6 +8,101 @@ use crate::{
 };
 use std::{io::Write, time::Instant};
 
+// Use a rippled surface so every brush can do real work.
+pub(crate) fn sculpt_grid(studio: &mut Studio) -> NodeId {
+    const N: u32 = 1449;
+    let mut positions = Vec::new();
+    let mut faces = Vec::new();
+    for j in 0..=N {
+        for i in 0..=N {
+            let a = positions.len() as u32;
+            let x = i as f32 * 0.008 - 5.8;
+            let z = j as f32 * 0.008 - 5.8;
+            positions.push([x, 0.02 * (x * 25.).sin() * (z * 16.).cos(), z]);
+            if i < N && j < N {
+                faces.push(smallvec::smallvec![a, a + 1, a + N + 2, a + N + 1]);
+            }
+        }
+    }
+    let mesh = crate::obj::ObjMesh::generated(positions, faces, vec![], vec![], vec![]).unwrap();
+    let g = &mut studio.graph;
+    *g = Graph::empty();
+    let source = g.add(Kind::Source(Primitive::Obj(Some(mesh.into()))), None);
+    let id = g.add(Kind::Sculpt(Default::default()), Some(source));
+    assert!(g.connect(source, id, 1));
+    studio.selected = vec![id];
+    studio.objects.set_mode(g, id, viewport::Mode::Sculpt);
+    let b = studio.objects.brushes.get_mut(&id).unwrap();
+    if let Ok(value) = std::env::var("UV3D_SCULPT_RADIUS") {
+        b.radius = value.parse().expect("numeric sculpt radius");
+        assert!((2.0..=300.).contains(&b.radius));
+    }
+    println!("2,102,500 vertices, brush radius {} px", b.radius);
+    id
+}
+
+// Keep the full editor path, including the first contact, motion, release and
+// the next idle frame. Report initial preparation separately from strokes.
+#[test]
+#[ignore = "large sculpt benchmark, needs several GB of RAM"]
+fn benchmark_sculpt_millions() {
+    let mut h = Harness::new(vec2(1920., 1080.));
+    let id = sculpt_grid(&mut h.studio);
+    let wait = |h: &mut Harness| {
+        let now = Instant::now();
+        h.frame(vec![]);
+        while h.studio.objects.preparing_sculpt() {
+            assert!(now.elapsed().as_secs() < 30);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            h.frame(vec![]);
+        }
+        now.elapsed()
+    };
+    println!("Sculpt setup: {:.2?}", wait(&mut h));
+    let center = h.rect("orbit").center();
+    let start = center - vec2(32., 0.);
+    for kind in viewport::Brush::SCULPT_TOOLS {
+        let brush = h.studio.objects.brushes.get_mut(&id).unwrap();
+        brush.kind = kind;
+        brush.strength = 0.12;
+        let setup = wait(&mut h);
+        let before = h.studio.graph.get(id).unwrap().kind.clone();
+        let now = Instant::now();
+        h.pointer_button(PointerButton::Primary, start, true);
+        let down = now.elapsed();
+        assert!(h.studio.objects.busy());
+        let mut times = Vec::new();
+        let mut p = start;
+        for _ in 0..17 {
+            p.x += 4.;
+            let now = Instant::now();
+            h.frame(vec![Event::PointerMoved(p)]);
+            times.push(now.elapsed());
+        }
+        times.sort();
+        let now = Instant::now();
+        h.pointer_button(PointerButton::Primary, p, false);
+        h.frame(vec![]);
+        let release = now.elapsed();
+        let Kind::Sculpt(s) = &h.studio.graph.get(id).unwrap().kind else {
+            unreachable!()
+        };
+        assert!(s.count() > 0);
+        assert!(
+            h.studio.graph.get(id).unwrap().kind != before,
+            "{} did not edit the mesh",
+            kind.name()
+        );
+        println!(
+            "{}: setup {setup:.2?}, down {down:.2?}, move {:.2?} median / {:.2?} max, release {release:.2?}, {} edited vertices",
+            kind.name(),
+            times[8],
+            times[16],
+            s.count()
+        );
+    }
+}
+
 pub(crate) fn measure(label: &str, trials: usize, mut run: impl FnMut()) {
     run();
     let mut samples: Vec<_> = (0..trials)

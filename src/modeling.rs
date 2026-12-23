@@ -25,7 +25,9 @@ mod paths;
 mod poke;
 mod remove;
 mod sculpt_reference;
+mod sculpt_tree;
 pub(crate) use sculpt_reference::SculptReference;
+pub(crate) use sculpt_tree::SculptTree;
 mod resample;
 pub use resample::{Sampling, TransferAttributes, TransferMorphs};
 mod shrinkwrap;
@@ -706,7 +708,7 @@ fn generate(
 fn check_size(vertices: usize, faces: usize) -> Result<(), &'static str> {
     let max =
         wgpu::Limits::default().max_buffer_size as usize / size_of::<crate::geometry::Vertex>();
-    if vertices + 4 * faces > max {
+    if vertices > max || vertices + 4 * faces > crate::renderer::corner_capacity() {
         Err("Mesh exceeds the viewport buffer limit. Reduce levels or cuts.")
     } else {
         Ok(())

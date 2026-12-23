@@ -40,6 +40,40 @@ The sculpt test simulates a full click at the center of the viewport in a 1440 �
 
 The duplication test clones the graph for each trial, then duplicates every node together, including the cube and curve nodes. Resolving names in a batch lets the editor skip suffixes it has already checked.
 
+## Sculpting millions of vertices
+
+The large-mesh tests use a rippled grid of 2,102,500 vertices and 4,199,202 triangles. Each tool makes a horizontal stroke at strength 0.12 with symmetry off. The cursor moves four pixels per update and the original grid serves as the reference. Each brush builds on the previous edits. Keep several GB of RAM available.
+
+The first two columns compare median CPU time per move over 17 moves at a 42 px radius. Both headless builds use the same increased capacity for expanded face data so the grid can load. The baseline uses the original sculpt algorithms. The last four columns show the optimized build running in a 1920 × 1080 editor window on an NVIDIA GeForce RTX 4090, driver 621.24, with Vulkan, 4× MSAA and VSync off. These are intervals between frame starts during the stroke, measured over 32 intervals per brush. All times are in milliseconds.
+
+| Brush | CPU before | CPU after | 42 px median | 42 px p95 | 90 px median | 90 px p95 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Draw | 44.99 | 1.03 | 1.67 | 1.93 | 6.34 | 6.93 |
+| Subtract | 59.24 | 0.95 | 1.58 | 1.73 | 6.34 | 6.78 |
+| Smooth | 45.42 | 0.95 | 1.63 | 1.86 | 6.15 | 6.90 |
+| Grab | 40.28 | 0.52 | 1.12 | 1.30 | 3.36 | 3.61 |
+| Inflate | 44.57 | 0.96 | 1.74 | 2.05 | 6.58 | 7.34 |
+| Flatten | 44.86 | 1.07 | 1.71 | 1.90 | 7.03 | 7.81 |
+| Crease | 43.76 | 1.08 | 1.72 | 2.05 | 7.01 | 7.36 |
+| Clay Strips | 44.53 | 1.56 | 2.23 | 2.50 | 9.78 | 10.23 |
+| Pinch | 45.68 | 1.03 | 1.80 | 1.99 | 7.18 | 7.80 |
+| Scrape | 45.24 | 0.98 | 1.58 | 1.84 | 6.67 | 6.96 |
+| Snake Hook | 42.11 | 0.47 | 1.00 | 1.26 | 3.10 | 4.04 |
+| Clone | 44.87 | 1.16 | 1.87 | 2.04 | 7.98 | 8.42 |
+| Project | 44.61 | 1.64 | 2.51 | 2.90 | 9.49 | 10.60 |
+| CloneProject | 47.26 | 3.02 | 3.92 | 4.69 | 12.67 | 13.69 |
+
+The timings exclude setup, press and release. In the 42 px CPU run, preparing the editable mesh took 370 ms. Preparing the clone source took another 119 ms and building the projection index took 191 ms. The editor builds large indexes in the background. Pressing before setup finishes waits for the remaining work. After setup, press and release each took under 4 ms in this run.
+
+Picking uses a shared triangle hierarchy across cameras and mirrored brushes. During a stroke the editor updates the affected vertices, adjacent normals and any changed polygon triangulations. Each viewport uploads changed buffer regions. Release updates the affected branches of the hierarchy and merges offsets into the node. Very wide brushes, denser visible patches, multiple symmetry axes and fast sweeps increase work per frame. The results describe this scene and hardware.
+
+Run the headless test and the self-closing Windows Vulkan test separately. Set `UV3D_SCULPT_RADIUS` to `90` to repeat either test with the wider brush. The default is `42`.
+
+```sh
+cargo test --locked --release benchmark_sculpt_millions -- --ignored --nocapture --test-threads=1
+cargo test --locked --release live_sculpt_millions -- --ignored --nocapture --test-threads=1
+```
+
 ## Loading and saving a geometry-only OBJ
 
 | Operation | uv3D before | uv3D after | Blender 5.3.1 |

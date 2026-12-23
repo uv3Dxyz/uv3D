@@ -138,7 +138,9 @@ struct Hit {
     world: Vec3,
 }
 
+mod sculpt;
 mod surface;
+pub(super) use sculpt::SculptIndex;
 pub(super) use surface::{Contact, SurfaceBrush, SurfaceLinks};
 
 // Index projected triangles in small tiles once per pick. A box can then
@@ -163,6 +165,7 @@ impl Path {
 }
 
 pub struct Picker {
+    probe: Option<sculpt::Probe>,
     paths: Vec<Path>,
     loose: Vec<[usize; 2]>,
     pub(super) whole_splines: bool,
@@ -287,6 +290,7 @@ impl Picker {
             })
             .collect();
         Self {
+            probe: None,
             paths,
             loose,
             whole_splines: false,
@@ -480,7 +484,7 @@ impl Picker {
     }
 
     pub fn surface(&self, pos: Pos2) -> Option<Vec3> {
-        self.front(pos).map(|h| h.world)
+        self.contact(pos).map(|h| h.world)
     }
 
     pub(super) fn surface_face(&self, pos: Pos2) -> Option<usize> {
@@ -724,6 +728,9 @@ impl Picker {
     }
 
     pub fn reflected(&self, scene: &Scene, matrix: Mat4) -> Self {
+        if let Some(p) = self.reflected_probe(matrix) {
+            return p;
+        }
         let mut reflected = Scene {
             parts: scene.parts.clone(),
         };

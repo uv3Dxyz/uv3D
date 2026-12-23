@@ -460,6 +460,10 @@ Choose a brush from the viewport brush menu or the buttons in Node Properties. S
 
 Sculpt moves existing vertices. Add **Subdivision** before Sculpt for finer detail, especially on a cube. The project saves vertex offsets on the Sculpt node. If the input source, join path or topology changes, incompatible edits stay inactive until the matching input returns.
 
+On large meshes, **Preparing brush geometry** appears while uv3D builds the picking and reference indexes in the background. You can navigate during setup. Starting a stroke immediately can briefly wait for the index. Subsequent strokes reuse it across camera changes and mirrored views.
+
+The viewport updates the affected patch at full resolution. A wide brush, zooming far out or enabling several symmetry axes can cover many more vertices per stroke. Zoom in or reduce the radius with **[** for finer, faster adjustments. See the [large-mesh measurements](PERFORMANCE.md#sculpting-millions-of-vertices) for all 14 brushes.
+
 ### Using a reference mesh
 
 Select the mesh to edit, Shift-select the **Reference** surface, then optionally Shift-select a separate **Clone Source** before adding **Sculpt**. On an existing node, connect the green inputs in that same order. Leave **Clone Source** empty to clone from **Reference**. Changing either input leaves earlier strokes intact.

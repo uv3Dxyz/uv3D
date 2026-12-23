@@ -15,6 +15,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 use wgpu::*;
 use winit::platform::windows::EventLoopBuilderExtWindows;
+mod sculpt;
 mod uv;
 
 const MODES: [&str; 8] = [
@@ -365,6 +366,7 @@ fn live_vulkan_viewport() {
     let mut setup = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
     setup.instance_descriptor.backends = Backends::VULKAN;
     setup.power_preference = PowerPreference::HighPerformance;
+    crate::renderer::configure_buffers(&mut setup);
     let descriptor = setup.device_descriptor;
     setup.device_descriptor = Arc::new(move |adapter| {
         let mut desc = descriptor(adapter);

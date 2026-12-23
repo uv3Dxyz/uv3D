@@ -567,7 +567,7 @@ impl Edit {
 
 #[derive(Default)]
 pub struct MeshCache {
-    surface: Option<Arc<super::pick::SurfaceLinks>>,
+    pub(super) surface: Option<Arc<super::pick::SurfaceLinks>>,
     shapes: Vec<Primitive>,
     material_ranges: Vec<Arc<[crate::graph::MaterialRange]>>,
     base: Arc<Mesh>,
@@ -765,10 +765,14 @@ impl MeshCache {
         self.selection_center
     }
 
-    pub(super) fn surface_brush(&mut self) -> super::pick::SurfaceBrush {
+    pub(super) fn surface_links(&mut self) -> Arc<super::pick::SurfaceLinks> {
         self.surface
             .get_or_insert_with(|| Arc::new(super::pick::SurfaceLinks::new(&self.base)))
-            .brush()
+            .clone()
+    }
+
+    pub(super) fn surface_brush(&mut self) -> super::pick::SurfaceBrush {
+        self.surface_links().brush()
     }
 
     pub fn update(&mut self, scene: &Scene, editing: Option<(NodeId, &Arc<Edit>)>) -> Arc<Mesh> {

@@ -556,15 +556,48 @@ impl Viewport {
             let mesh = objects.mesh(&scene, edit.filter(|_| !painting));
             self.frame(&scene, &mesh, aspect);
         }
+        if sculpt.is_none()
+            || pending
+            || objects
+                .sculpt_cache
+                .as_ref()
+                .is_some_and(|c| !c.matches(&scene))
+        {
+            objects.sculpt_cache = None;
+            objects.sculpt = None;
+            if sculpt.is_none() {
+                objects.sculpt_build = None;
+                objects.sculpt_inputs = Default::default();
+            }
+        }
+        if let Some(id) = sculpt
+            && !pending
+            && objects.sculpt_cache.is_none()
+            && let Kind::Sculpt(s) = &graph.get(id).unwrap().kind
+        {
+            let press = owns_tools
+                && (response.is_pointer_button_down_on() || response.clicked())
+                && ui.input(|i| i.pointer.primary_pressed());
+            objects.prepare_sculpt(&scene, s, press, ui.ctx());
+        }
+        if let Some(id) = sculpt
+            && owns_tools
+            && objects.sculpt.is_none()
+            && let Some(cache) = &objects.sculpt_cache
+            && !ui.input(|i| i.pointer.primary_pressed())
+        {
+            objects
+                .sculpt_inputs
+                .prepare(graph, id, objects.brushes[&id].kind, cache, ui.ctx());
+        }
+        if sculpt.is_some() && objects.preparing_sculpt() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(16));
+        }
         let delta = response.drag_delta();
         let interacting = if !owns_tools || objects.menu_open() {
-            if sculpt.is_some()
-                && let Some(stroke) = &objects.sculpt
-            {
-                stroke.preview.apply(&mut scene.parts);
-            }
             true
-        } else if painting && pending && !objects.busy() {
+        } else if painting && (pending || objects.sculpt_build.is_some()) && !objects.busy() {
             // A background fit is showing its input. Allow camera navigation,
             // but do not record brush hits against this temporary geometry.
             false
@@ -606,12 +639,19 @@ impl Viewport {
             .and_then(|id| graph.attribute(id))
             .or(filtered.as_deref())
             .filter(|a| a.visualization() != crate::graph::Visualization::Off);
-        let mesh = objects.display_mesh(&scene, edit.filter(|_| !painting), preview);
+        let (mesh, live) = if let Some(cache) = &objects.sculpt_cache {
+            (cache.original.clone(), Some(cache.live.clone()))
+        } else {
+            (
+                objects.display_mesh(&scene, edit.filter(|_| !painting), preview),
+                None,
+            )
+        };
         let hidden_count = objects.hidden_count();
         let edge_count = mesh.edges.len() / 2;
         let face_count = mesh.faces.len();
         let triangle_count = mesh.indices.len() / 3;
-        renderer::paint(
+        renderer::paint_live(
             &p,
             body,
             &scene,
@@ -646,6 +686,7 @@ impl Viewport {
                             .map(|a| a.domain)
                     }),
             },
+            live,
         );
         if owns_tools && filter_id.is_none() && sculpt.is_none() {
             objects.overlay(&p, response.id, &view, &scene, selected, graph);
@@ -696,7 +737,13 @@ impl Viewport {
                 if brush.symmetry.contains(&true)
                     && (paint::over_canvas(&response) || objects.busy())
                     && let Some(pos) = ui.ctx().pointer_interact_pos()
-                    && let Some(hit) = objects.paint_picker(&scene, &view).surface(pos)
+                    && let Some(hit) = if let Some(cache) = &objects.sculpt_cache {
+                        cache.picker(&view).surface(pos)
+                    } else if sculpt.is_some() {
+                        None
+                    } else {
+                        objects.paint_picker(&scene, &view).surface(pos)
+                    }
                 {
                     brush.mirror_cursors(&p, &scene, &view, hit);
                 }
@@ -847,7 +894,10 @@ impl Viewport {
             {
                 let inactive = settings.inactive_count(&scene.parts);
                 let kind = objects.brushes[&node.id].kind;
-                if kind.uses_reference(node.inputs[2].is_some()) && node.inputs[1].is_none() {
+                if objects.preparing_sculpt() {
+                    format!("{}   •   Preparing brush geometry…", node.name)
+                } else if kind.uses_reference(node.inputs[2].is_some()) && node.inputs[1].is_none()
+                {
                     format!("{}   •   Connect a Reference mesh", node.name)
                 } else if inactive > 0 {
                     format!(

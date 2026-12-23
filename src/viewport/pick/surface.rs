@@ -1,19 +1,21 @@
 use super::{Element, Mesh, Picker, Pos2, Scene, Vec3, ranges};
 use crate::viewport::elements::Range;
-use ahash::HashMap;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::sync::Arc;
 
 #[derive(Clone, Copy)]
 pub(in crate::viewport) struct Contact {
-    face: usize,
+    pub(super) face: usize,
     pub world: Vec3,
     pub scale: f32,
 }
 
 impl Picker {
     pub(in crate::viewport) fn contact(&self, pos: Pos2) -> Option<Contact> {
+        if let Some(probe) = &self.probe {
+            return probe.contact(&self.mesh, &self.view, pos);
+        }
         let hit = self.front(pos)?;
         Some(Contact {
             face: hit.face,
@@ -27,17 +29,54 @@ impl Picker {
 // the closest point on each boundary edge. The latter lets a dab wrap over
 // a long edge even when neither endpoint is inside the brush.
 pub(in crate::viewport) struct SurfaceBrush {
-    links: Arc<SurfaceLinks>,
+    pub(in crate::viewport) links: Arc<SurfaceLinks>,
     wave: Wave,
 }
 
-// Connectivity is independent of positions, camera and brush settings.
-// Four incident faces fit inline on a regular quad grid.
-pub(in crate::viewport) struct SurfaceLinks {
-    faces: Vec<smallvec::SmallVec<[usize; 8]>>,
-    incident: Vec<smallvec::SmallVec<[u32; 4]>>,
+// Compact adjacency lists keep memory proportional to the number of corners.
+// Store each edge in both endpoint lists, including loose edges used by Smooth.
+struct Lists {
+    offsets: Vec<u32>,
+    items: Vec<u32>,
 }
 
+impl Lists {
+    fn build(n: usize, pairs: impl Iterator<Item = (u32, u32)> + Clone) -> Self {
+        let mut offsets = vec![0u32; n + 1];
+        for (i, _) in pairs.clone() {
+            offsets[i as usize] += 1;
+        }
+        let mut count = 0;
+        for end in &mut offsets {
+            count += *end;
+            *end = count;
+        }
+        let mut items = vec![0; count as usize];
+        for (i, v) in pairs {
+            let at = &mut offsets[i as usize];
+            *at -= 1;
+            items[*at as usize] = v;
+        }
+        Self { offsets, items }
+    }
+
+    fn get(&self, i: usize) -> &[u32] {
+        &self.items[self.offsets[i] as usize..self.offsets[i + 1] as usize]
+    }
+}
+
+pub(in crate::viewport) struct SurfaceLinks {
+    sites: Vec<u32>,
+    incident: Lists,
+    edges: Lists,
+    scratch: std::sync::Mutex<Option<Wave>>,
+}
+
+impl Drop for SurfaceBrush {
+    fn drop(&mut self) {
+        *self.links.scratch.lock().unwrap() = Some(std::mem::take(&mut self.wave));
+    }
+}
 #[derive(Default)]
 struct Wave {
     distances: Vec<f32>,
@@ -69,45 +108,73 @@ impl Wave {
 impl SurfaceLinks {
     pub(in crate::viewport) fn new(mesh: &Mesh) -> Self {
         let vertices = mesh.vertices.len();
-        let edges: HashMap<_, _> = mesh
-            .edges
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .enumerate()
-            .map(|(i, &[a, b])| ((a.min(b), a.max(b)), vertices + i))
-            .collect();
-        let mut incident = vec![smallvec::SmallVec::new(); vertices + edges.len()];
-        let faces = mesh
-            .faces
-            .iter()
-            .enumerate()
-            .map(|(i, f)| {
-                let mut sites = smallvec::SmallVec::<[usize; 8]>::with_capacity(f.len() * 2);
-                for (j, &u) in f.iter().enumerate() {
-                    let v = f[(j + 1) % f.len()];
-                    sites.extend([u as usize, edges[&(u.min(v), u.max(v))]]);
-                }
-                for &site in &sites {
-                    incident[site].push(i as u32);
-                }
-                sites
-            })
-            .collect();
-        Self { faces, incident }
+        let endpoints = mesh.edges.as_chunks::<2>().0;
+        let edges = Lists::build(
+            vertices,
+            endpoints
+                .iter()
+                .enumerate()
+                .flat_map(|(i, &[a, b])| [(a, i as u32), (b, i as u32)]),
+        );
+        let mut sites = Vec::with_capacity(mesh.faces.corners.len() * 2);
+        for f in mesh.faces.iter() {
+            for (j, &u) in f.iter().enumerate() {
+                let v = f[(j + 1) % f.len()];
+                let (a, b) = if edges.get(u as usize).len() <= edges.get(v as usize).len() {
+                    (u, v)
+                } else {
+                    (v, u)
+                };
+                let edge = edges
+                    .get(a as usize)
+                    .iter()
+                    .find(|&&id| endpoints[id as usize].contains(&b))
+                    .unwrap();
+                sites.extend([u, vertices as u32 + edge]);
+            }
+        }
+        let incident = Lists::build(
+            vertices + endpoints.len(),
+            (0..mesh.faces.len()).flat_map(|i| {
+                let span = mesh.faces.range(i);
+                sites[span.start * 2..span.end * 2]
+                    .iter()
+                    .map(move |&s| (s, i as u32))
+            }),
+        );
+        Self {
+            sites,
+            incident,
+            edges,
+            scratch: Default::default(),
+        }
+    }
+
+    pub(in crate::viewport) fn faces(&self, i: u32) -> impl Iterator<Item = u32> + '_ {
+        self.incident.get(i as usize).iter().rev().copied()
+    }
+
+    pub(in crate::viewport) fn ring<'a>(
+        &'a self,
+        mesh: &'a Mesh,
+        i: usize,
+    ) -> impl Iterator<Item = u32> + 'a {
+        self.edges.get(i).iter().rev().map(move |&id| {
+            let [a, b] = mesh.edges.as_chunks::<2>().0[id as usize];
+            if a as usize == i { b } else { a }
+        })
     }
 
     pub(in crate::viewport) fn brush(self: &Arc<Self>) -> SurfaceBrush {
         SurfaceBrush {
             links: self.clone(),
-            wave: Wave {
-                distances: vec![f32::INFINITY; self.incident.len()],
+            wave: self.scratch.lock().unwrap().take().unwrap_or_else(|| Wave {
+                distances: vec![f32::INFINITY; self.incident.offsets.len() - 1],
                 ..Default::default()
-            },
+            }),
         }
     }
 }
-
 impl SurfaceBrush {
     pub(in crate::viewport) fn dab<'a>(
         &mut self,
@@ -120,7 +187,7 @@ impl SurfaceBrush {
     ) -> Range<'a> {
         let mesh = &picker.mesh;
         let vertices = mesh.vertices.len();
-        let part = mesh.vertices[self.links.faces[contact.face][0]].part as usize;
+        let part = mesh.vertices[mesh.faces.get(contact.face)[0] as usize].part as usize;
         let range = ranges(scene).nth(part).unwrap();
         let offset = match domain {
             Element::Vertex => range.first,
@@ -133,25 +200,37 @@ impl SurfaceBrush {
                 hits.push(((index - offset) as u32, 1. - distance / radius));
             }
         };
-        let position = |site: usize| {
-            if site < vertices {
-                return picker.points[site].world;
-            }
-            let [a, b] = mesh.edges.as_chunks::<2>().0[site - vertices]
-                .map(|i| picker.points[i as usize].world);
+        let edge_site = |site: usize| {
+            let [a, b] =
+                mesh.edges.as_chunks::<2>().0[site - vertices].map(|i| picker.world(i as usize));
             let edge = b - a;
             let t = (contact.world - a).dot(edge) / edge.length_squared().max(1e-20);
-            a + edge * t.clamp(0., 1.)
+            (a + edge * t.clamp(0., 1.), t)
         };
         let mut expand = |face: usize, from: Vec3, travelled: f32, wave: &mut Wave| {
             if domain == Element::Face {
                 mark(face, travelled);
             }
-            for &site in &self.links.faces[face] {
+            let span = mesh.faces.range(face);
+            for &id in &self.links.sites[span.start * 2..span.end * 2] {
+                let site = id as usize;
                 if wave.distances[site] <= travelled {
                     continue;
                 }
-                let distance = travelled + from.distance(position(site));
+                let point = if site < vertices {
+                    picker.world(site)
+                } else {
+                    let (p, t) = edge_site(site);
+                    // A clamped crossing lies exactly on a vertex. The vertex
+                    // already reaches every face of the edge at the same cost.
+                    if domain == Element::Vertex && (t <= 0. || t >= 1.) {
+                        wave.distances[site] = 0.;
+                        wave.touched.push(site);
+                        continue;
+                    }
+                    p
+                };
+                let distance = travelled + from.distance(point);
                 if distance < radius && distance < wave.distances[site] {
                     wave.visit(site, distance);
                 }
@@ -159,8 +238,12 @@ impl SurfaceBrush {
         };
         expand(contact.face, contact.world, 0., &mut self.wave);
         while let Some((site, distance)) = self.wave.pop() {
-            let point = position(site);
-            for &face in &self.links.incident[site] {
+            let point = if site < vertices {
+                picker.world(site)
+            } else {
+                edge_site(site).0
+            };
+            for face in self.links.faces(site as u32) {
                 if !mesh.hidden.get(Element::Face, face as usize) {
                     expand(face as usize, point, distance, &mut self.wave);
                 }

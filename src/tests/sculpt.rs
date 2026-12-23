@@ -30,6 +30,41 @@ fn positions(g: &Graph, id: NodeId) -> Vec<V3> {
 }
 
 #[test]
+fn sparse_preview_matches_full_evaluation_after_every_tool_and_cancel() {
+    let (mut h, input, id) = setup();
+    assert!(h.studio.graph.connect(input, id, 1));
+    let start = h.rect("orbit").center() - vec2(20., 4.);
+    let end = start + vec2(35., 12.);
+    let check = |h: &Harness| {
+        let visible = h.studio.objects.sculpt_preview();
+        let expected = MeshCache::default().update(&h.studio.graph.evaluate_node(id), None);
+        assert_eq!(visible.indices, expected.indices);
+        assert_eq!(visible.vertices.len(), expected.vertices.len());
+        for (v, w) in visible.vertices.iter().zip(&expected.vertices) {
+            assert_eq!(v.position, w.position);
+            assert_eq!(v.normal, w.normal);
+        }
+    };
+    for kind in viewport::Brush::SCULPT_TOOLS {
+        let brush = h.studio.objects.brushes.get_mut(&id).unwrap();
+        brush.kind = kind;
+        brush.strength = 0.3;
+        brush.symmetry[0] = true;
+        h.drag(PointerButton::Primary, start, end);
+        check(&h);
+        h.pointer_button(PointerButton::Primary, end, true);
+        h.frame(vec![Event::PointerMoved(start)]);
+        h.key(Key::Escape, Modifiers::NONE);
+        h.pointer_button(PointerButton::Primary, start, false);
+        check(&h);
+    }
+    h.key(Key::Z, Modifiers::COMMAND);
+    check(&h);
+    h.key(Key::Y, Modifiers::COMMAND);
+    check(&h);
+}
+
+#[test]
 fn a_changed_input_pose_cancels_the_frozen_stroke_even_with_the_same_topology() {
     let (mut h, input, id) = setup();
     let pose = h

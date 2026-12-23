@@ -20,6 +20,24 @@ use crate::{
 pub const SAMPLES: u16 = 4;
 pub const DEPTH_BITS: u8 = 32;
 
+// Keep the ordinary vertex budget. Face attributes and UV seams can expand
+// one vertex into several corners, so request room for those buffers too.
+const CORNER_LIMIT: u64 = 2 << 30;
+static CORNER_BUFFER: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+
+pub fn corner_capacity() -> usize {
+    (CORNER_BUFFER.get().copied().unwrap_or(CORNER_LIMIT) / size_of::<Vertex>() as u64) as usize
+}
+
+pub fn configure_buffers(setup: &mut egui_wgpu::WgpuSetupCreateNew) {
+    let descriptor = setup.device_descriptor.clone();
+    setup.device_descriptor = Arc::new(move |adapter| {
+        let mut desc = descriptor(adapter);
+        desc.required_limits.max_buffer_size = adapter.limits().max_buffer_size.min(CORNER_LIMIT);
+        desc
+    });
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Uniforms {
@@ -40,8 +58,11 @@ struct PartUniforms {
 }
 
 type Splines = Vec<(u32, Arc<Spline>)>;
+mod live_mesh;
+pub(crate) use live_mesh::{Live, LiveMesh};
 
 struct Draw {
+    live: Option<Live>,
     slot: AtomicUsize,
     splines: Splines,
     uniforms: Uniforms,
@@ -71,6 +92,17 @@ pub fn paint(
     scene: &Scene,
     mesh: Arc<Mesh>,
     display: Display<'_>,
+) {
+    paint_live(painter, rect, scene, mesh, display, None);
+}
+
+pub fn paint_live(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    scene: &Scene,
+    mesh: Arc<Mesh>,
+    display: Display<'_>,
+    live: Option<Live>,
 ) {
     let Display {
         view_proj,
@@ -154,6 +186,7 @@ pub fn paint(
     painter.add(egui_wgpu::Callback::new_paint_callback(
         rect,
         Draw {
+            live,
             slot: AtomicUsize::new(0),
             splines,
             uniforms,
@@ -275,6 +308,7 @@ fn line_segments(mesh: &Mesh, splines: &Splines) -> Vec<Segment> {
 }
 
 struct MeshBuffers {
+    upload: live_mesh::Upload,
     splines: Splines,
     curves: Option<(Buffer, u32)>,
     mesh: Arc<Mesh>,
@@ -362,6 +396,7 @@ impl MeshBuffers {
             )
         };
         Self {
+            upload: Default::default(),
             splines: splines.clone(),
             curves: if splines.is_empty() && mesh.loose.is_empty() {
                 None
@@ -554,6 +589,7 @@ fn view_buffers(device: &Device, layout: &BindGroupLayout) -> ViewBuffers {
 }
 
 pub fn install(state: &RenderState) {
+    let _ = CORNER_BUFFER.set(state.device.limits().max_buffer_size.min(CORNER_LIMIT));
     let device = &state.device;
     let shader = device.create_shader_module(include_wgsl!("viewport.wgsl"));
     let bindings = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
@@ -736,6 +772,14 @@ impl egui_wgpu::CallbackTrait for Draw {
             }
             queue.write_buffer(&renderer.parts, 0, bytes);
             let need_dots = self.xray && self.domain == Some(Element::Face);
+            // A buffer with sculpt edits no longer contains its static source.
+            if renderer
+                .mesh
+                .as_ref()
+                .is_some_and(|m| m.upload.replaced(self.live.as_ref()))
+            {
+                renderer.mesh = None;
+            }
             if renderer.mesh.as_ref().is_none_or(|m| {
                 !Arc::ptr_eq(&m.mesh, &self.mesh)
                     || m.domain != self.domain
@@ -751,6 +795,9 @@ impl egui_wgpu::CallbackTrait for Draw {
                     need_dots,
                     renderer.mesh.as_ref(),
                 ));
+            }
+            if let Some(live) = &self.live {
+                renderer.mesh.as_mut().unwrap().refresh(queue, live);
             }
         } else {
             renderer.mesh = None;

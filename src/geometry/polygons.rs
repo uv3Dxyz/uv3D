@@ -66,7 +66,7 @@ impl Polygons {
     }
 }
 
-pub(super) fn triangulate(face: &[u32], verts: &[Vertex], out: &mut Vec<u32>) {
+pub(crate) fn triangulate(face: &[u32], verts: &[Vertex], out: &mut Vec<u32>) {
     let fan = |ids: &[u32], out: &mut Vec<u32>| {
         for pair in ids[1..].windows(2) {
             out.extend([ids[0], pair[0], pair[1]]);

@@ -49,6 +49,7 @@ impl Brush {
 
 // A single brush contact in the original mesh's world coordinates.
 pub(in crate::viewport) struct Dab<'a> {
+    pub links: &'a crate::viewport::pick::SurfaceLinks,
     pub range: PartRange<'a>,
     pub hits: &'a [(u32, f32)],
     pub center: Vec3,
@@ -100,6 +101,7 @@ pub(in crate::viewport) struct Mirrors {
     surface: SurfaceBrush,
     inverse: Mat4,
     axes: [bool; 3],
+    pub(in crate::viewport) skip_start: bool,
 }
 
 impl Mirrors {
@@ -116,6 +118,7 @@ impl Mirrors {
             parts: scene.parts.clone(),
             inverse: frame.inverse(),
             axes,
+            skip_start: false,
         }
     }
 
@@ -172,6 +175,7 @@ impl Mirrors {
             // Each reflection is its own inverse. The hit on the reflected
             // mesh maps back to the real center, even across a join.
             visit(Dab {
+                links: &self.surface.links,
                 range,
                 hits: &hits,
                 center: reflection.transform_point3(contact.world),
@@ -182,7 +186,7 @@ impl Mirrors {
         };
         let delta = start.distance(end);
         let steps = (delta / (radius * 0.35).min(8.)).ceil() as usize;
-        for i in 0..=steps {
+        for i in usize::from(self.skip_start)..=steps {
             let pos = start.lerp(end, i as f32 / steps.max(1) as f32);
             let Some(contact) = source.contact(pos) else {
                 continue;

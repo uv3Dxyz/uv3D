@@ -32,6 +32,7 @@ fn main() -> eframe::Result {
     let mut setup = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
     setup.instance_descriptor.backends = wgpu::Backends::VULKAN;
     setup.power_preference = wgpu::PowerPreference::HighPerformance;
+    renderer::configure_buffers(&mut setup);
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_inner_size([1440., 920.])

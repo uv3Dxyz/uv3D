@@ -65,6 +65,10 @@ pub struct Objects {
     #[serde(skip)]
     pub(super) sculpt: Option<Box<super::sculpt::Stroke>>,
     #[serde(skip)]
+    pub(super) sculpt_cache: Option<Box<super::sculpt::Cache>>,
+    #[serde(skip)]
+    pub(super) sculpt_build: Option<std::thread::JoinHandle<Box<super::sculpt::Cache>>>,
+    #[serde(skip)]
     pub(super) sculpt_inputs: super::sculpt::SculptInputs,
     #[serde(skip)]
     pub(super) adjustment: Option<Adjustment>,
@@ -182,7 +186,9 @@ impl Objects {
         self.pie = None;
         self.edit_menu = None;
         self.stroke = None;
-        self.sculpt = None;
+        if self.sculpt.take().is_some() {
+            self.sculpt_cache = None;
+        }
         self.operation = None;
         self.adjustment = None;
         self.marquee = None;
@@ -252,11 +258,7 @@ impl Objects {
         if self.brushes.is_empty() {
             self.projection = None;
         }
-        if !self
-            .brushes
-            .values()
-            .any(|brush| brush.kind.uses_sculpt_inputs())
-        {
+        if self.sculpt_cache.is_none() && self.sculpt_build.is_none() {
             self.sculpt_inputs = Default::default();
         }
         self.editing.retain(|id, edit| {
@@ -302,6 +304,22 @@ impl Objects {
             || self.sculpt.is_some()
             || self.adjustment.is_some()
             || self.selecting()
+    }
+
+    pub(crate) fn preparing_sculpt(&self) -> bool {
+        self.sculpt_build.is_some() || self.sculpt_inputs.loading()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sculpt_preview(&self) -> Mesh {
+        self.sculpt_cache
+            .as_ref()
+            .unwrap()
+            .live
+            .read()
+            .unwrap()
+            .mesh
+            .clone()
     }
     pub fn hint(&self) -> Option<String> {
         if let Some(preview) = &self.modeling {

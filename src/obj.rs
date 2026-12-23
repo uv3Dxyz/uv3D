@@ -141,8 +141,7 @@ impl TryFrom<Faces> for ObjTopology {
         }
         let corners = triangles + 2 * faces.len();
         if triangles as u64 * 12 > max_buffer
-            || (vertices as u64 + corners as u64) * size_of::<crate::geometry::Vertex>() as u64
-                > max_buffer
+            || vertices as usize + corners > crate::renderer::corner_capacity()
         {
             return Err("Mesh exceeds the viewport buffer size.");
         }

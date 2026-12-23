@@ -1,14 +1,15 @@
 //! A read-only snapshot of an evaluated sculpt input. Brushes that project
 //! reuse the reference triangle index across strokes.
-use super::{Mesh, Part, RigidAlignment, deform, spatial};
+use super::{Mesh, Part, RigidAlignment, SculptTree, deform};
 use glam::{Mat4, Vec3};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 pub(crate) struct SculptReference {
     parts: Vec<Part>,
     mesh: Arc<Mesh>,
     pub positions: Vec<Vec3>,
-    tree: OnceLock<spatial::Tree>,
+    tree: OnceLock<SculptTree>,
+    validated: Mutex<(Weak<crate::geometry::Polygons>, bool)>,
 }
 
 impl SculptReference {
@@ -23,6 +24,7 @@ impl SculptReference {
             mesh,
             positions,
             tree: OnceLock::new(),
+            validated: Default::default(),
         })
     }
 
@@ -30,20 +32,37 @@ impl SculptReference {
         self.parts == parts
     }
 
+    pub fn indexed(&self) -> bool {
+        self.mesh.indices.is_empty() || self.tree.get().is_some()
+    }
+
+    pub fn checked(&self, mesh: &Mesh) -> bool {
+        self.validated.lock().unwrap().0.as_ptr() == Arc::as_ptr(&mesh.faces)
+    }
+
     pub fn validate_clone(&self, mesh: &Mesh, parts: &[Part]) -> Result<(), &'static str> {
-        deform::matching_topology(mesh, parts, &self.mesh, &self.parts)
-            .then_some(())
-            .ok_or(
+        let mut previous = self.validated.lock().unwrap();
+        if previous.0.as_ptr() != Arc::as_ptr(&mesh.faces) {
+            *previous = (
+                Arc::downgrade(&mesh.faces),
+                deform::matching_topology(mesh, parts, &self.mesh, &self.parts),
+            );
+        }
+        if !previous.1 {
+            return Err(
                 "Clone needs matching topology and vertex order. Connect a matching mesh to Clone Source or use Project.",
-            )
+            );
+        }
+        Ok(())
     }
 
     pub fn validate_project(&self) -> Result<(), &'static str> {
         if self.mesh.indices.is_empty() {
             return Err("Project needs a Reference mesh with faces.");
         }
-        self.tree
-            .get_or_init(|| spatial::Tree::new(self.mesh.indices.len() / 3, |i| self.triangle(i)));
+        self.tree.get_or_init(|| {
+            SculptTree::new(self.mesh.indices.len() / 3, |i| self.triangle(i), false)
+        });
         Ok(())
     }
 
@@ -55,16 +74,15 @@ impl SculptReference {
     // for several overlapping dabs with different world-space brush radii.
     pub fn project(&self, point: Vec3, normal: Vec3) -> Option<Vec3> {
         let tree = self.tree.get()?;
-        [normal, -normal]
-            .into_iter()
-            .filter_map(|dir| {
-                let (_, distance) = tree.ray(point, dir, |i| {
-                    let (t, _) = spatial::ray_triangle(self.triangle(i), point, dir)?;
-                    Some((t, t))
-                })?;
-                Some(dir * distance)
-            })
-            .min_by(|a, b| a.length_squared().total_cmp(&b.length_squared()))
+        let forward = tree.ray(point, normal, f32::INFINITY, |i| self.triangle(i));
+        let limit = forward.map_or(f32::INFINITY, |(_, d)| d);
+        if limit > 0.
+            && let Some((_, d)) = tree.ray(point, -normal, limit, |i| self.triangle(i))
+            && d < limit
+        {
+            return Some(-normal * d);
+        }
+        forward.map(|(_, d)| normal * d)
     }
 
     // Fit the patch in its current pose before transferring vertex details.

@@ -49,6 +49,7 @@ impl eframe::App for UvCheck {
 fn live_uv_checker() {
     let mut setup = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
     setup.instance_descriptor.backends = Backends::VULKAN;
+    crate::renderer::configure_buffers(&mut setup);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([1440., 920.]),
         event_loop_builder: Some(Box::new(|b| {
