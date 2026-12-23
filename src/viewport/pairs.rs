@@ -87,7 +87,7 @@ pub(super) fn show(
         return;
     }
     let node = graph.get(id).unwrap();
-    let scenes = graph.pair_scenes(node);
+    let scenes = graph.models.preview(|| graph.pair_scenes(node));
     let drawing = graph.surface_splines(node);
     let surfaces = drawing.then(|| graph.models.draw_surfaces(id, &scenes));
     let sampled = match &node.kind {

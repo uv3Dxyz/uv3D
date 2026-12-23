@@ -270,6 +270,7 @@ pub enum Icon {
     BlendShape,
     Shrinkwrap,
     SmoothMesh,
+    FixSymmetry,
     LaplacianSmooth,
     CorrectiveSmooth,
     Bridge,
@@ -601,6 +602,18 @@ impl Icon {
                 }
                 for (x, dy) in [(-8., 0.), (0., 2.), (8., 0.)] {
                     path(&[(x, -6. + dy), (x, 6. + dy)]);
+                }
+            }
+            Self::FixSymmetry => {
+                path(&[(0., -9.), (0., 9.)]);
+                for sign in [-1., 1.] {
+                    path(&[
+                        (3. * sign, -6.),
+                        (9. * sign, -2.),
+                        (7. * sign, 5.),
+                        (3. * sign, 7.),
+                        (3. * sign, -6.),
+                    ]);
                 }
             }
             Self::CorrectiveSmooth => {

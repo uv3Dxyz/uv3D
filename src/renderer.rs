@@ -116,7 +116,9 @@ pub fn paint_view(
             let smooth = mat.smooth && !matches!(part.shape, Primitive::Cube { .. });
             let points =
                 matches!(&part.shape, Primitive::Obj(Some(data)) if data.topology.edges.is_empty());
-            let mode = if edit == Some(part.owner) {
+            let mode = if mesh.uv_preview {
+                -1.
+            } else if edit == Some(part.owner) {
                 2.
             } else if selected.contains(&part.owner) {
                 outline |= part.shape.counts().1 > 0;

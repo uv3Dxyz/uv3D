@@ -119,6 +119,20 @@ These nodes update when their inputs change.
 
 Import combines object and group records into one mesh, preserving vertex order, triangles, quads, n-gons and UV seams. Each polygon remains a single editable face on import and export. The viewport triangulates faces for display and picking. Internal diagonals stay out of wireframes and edge selection. Export writes one object per joined part in world coordinates. The viewport recalculates normals. Meshes with only vertices or loose edges round-trip as OBJ vertex and line records. OBJ material libraries, custom normals and explicit point primitives are outside the current import and export support.
 
+## UV editor
+
+Select a mesh and use **Tab → UV** in the Node Editor. Selecting the UV node opens a 3D checker on the left and the UV layout on the right. Drag the divider to resize them or choose **UV only** for a larger canvas. Select another node to return to the ordinary viewport.
+
+**Auto** keeps imported OBJ coordinates, seams and tile positions. It generates a box projection for missing UVs. **Box** projects along the dominant face normal and packs the resulting charts. **XY**, **XZ** and **YZ** flatten along a single plane, so front and back faces can overlap. **Faces** gives every polygon its own island. Changing projection clears manual UV edits. Use **Ctrl+Z** to undo.
+
+- Pick **Island**, **Face** or **Vertex**, then click in either pane. Shift-click toggles the selection. Drag empty canvas space to box select. **A** selects all and **Alt+A** clears the selection.
+- Choose **Move**, **Rotate** or **Scale** with **G**, **R** or **S**, then drag in the UV pane. Hold **Ctrl** to snap translation to 0.01 units or rotation to 15° steps. **Esc** cancels the drag. Node Properties also provides numeric U and V positions, flips and a 90° rotation.
+- **Detach faces** separates the selected faces along their UV boundary. **Weld** averages selected UVs that belong to the same mesh vertex. **Relax** redistributes selected interior UVs using the 3D surface and keeps the island border fixed.
+- **Pack islands** moves all islands into the first unit tile with a common scale. This replaces a multi-tile layout. Use the numbered **Frame tile** buttons to inspect individual UDIM tiles while keeping their locations.
+- Middle-drag pans the canvas. Drag in 3D to orbit and Shift-drag to pan. Scroll zooms the hovered pane. **F** frames the selection or mesh and **Home** shows all UVs.
+
+Edits are stored on the node. **Reset UV edits** returns to the chosen projection. Connect **Save OBJ** downstream to write the texture coordinates and per-corner indices. The checker is a viewport preview. It does not change the mesh material.
+
 ## Join a cube to the starter mesh
 
 1. Choose **Add → Cube**. Set its edge length with **Size**.
@@ -263,6 +277,20 @@ Each vertex receives the slider weight multiplied by its mask value, clamped to 
 
 Use meshes with matching vertex order and connectivity. Each offset is measured from the base in world space, so align the meshes before blending. The output keeps the base mesh's materials, topology and attributes. An incompatible active target shows a warning and the other shapes continue to work.
 
+## Transfer Morphs
+
+1. Select **Base**, **Morph**, then **Destination** and choose **Tab → Transfer Morphs**. Base is the source before editing. Morph is the edited version and must keep Base’s vertex order and polygon connectivity. Destination can have different topology.
+2. Line up Base and Destination in world space. **Closest surface** interpolates the motion of the nearest source triangle. **Rotate offsets** turns the gap between the meshes with the surface, useful for clothing around a bending arm.
+3. Use **Strength** to scale the motion or enter a negative value to reverse it. Connect a destination **Vertex Attribute** to **Influence** to restrict the effect.
+
+## Transfer Attributes
+
+Connect the receiving mesh to **Destination** and drag source fields or an attribute group to the wide orange input. The fields supply their own source geometry. Expose a field from the orange output to use it downstream. The green output keeps the destination’s geometry.
+
+**Closest surface** samples vertex attributes using their interpolation settings. It maps face centers to the nearest surface polygon and edge midpoints to the nearest edge. Fields retain their type, domain and default value.
+
+Both transfer nodes offer two more mappings. **Nearest element** uses the nearest vertex, edge midpoint or face center. **By index** copies in element order and needs equal counts. **Max distance** uses world units. Zero removes the limit. Outside the limit, vertices keep their positions and fields use their default values.
+
 ## Surface Deform
 
 Use a simple surface to drive a different mesh. In the Node Editor, select three meshes in order, press **Tab** and search for **Surface Deform**. The green inputs run from left to right.
@@ -312,11 +340,19 @@ Start with the defaults. For a face, spread pairs over the forehead, cheeks, chi
 
 The fit moves broad regions first, then refines individual vertices. Regions follow mesh connections so nearby layers can move independently. **Fit levels** sets the maximum number of passes. Small meshes automatically use fewer levels. **Iterations** controls the number of updates per level.
 
+- **Adaptive stiffness** gives extra protection to unusually short edges in each neighborhood. Turn it off for uniform edge weights.
+- **Detail passes** refines the final surface fit using updated normals. Lower it for noisy scans. Zero skips refinement. Landmark-only and direct projection modes skip these passes automatically.
 - If matches jump between lips or fingers, lower **Normal angle** or set **Max distance** just above the expected gap. Zero distance removes the limit. Set the angle to **180°** to allow reversed normals.
 - If features slide, add pairs there or increase **Point pairs**. Set **Surface** to zero for a landmark-only deformation.
 - Raise **Start smooth** for broad motion and **End smooth** to resist scan noise. Lower **End smooth** for a closer fit. Setting both to zero uses direct nearest-surface projection and bypasses the normal and fold checks.
 - **Prevent folds** limits local triangle inversions and collapse. Check for intersections between separate surfaces after large changes in pose.
 - **Strength** and an optional floating **Vertex Attribute** on **Influence** blend the result without repeating the solve.
+
+### Background previews
+
+Soft Alignment and Fix Symmetry run large preview solves in the background. Transfer Morphs, Surface Deform and Mesh Deform also build large initial bindings there. The threshold is 1,024 vertices across the inputs. The status bar shows when the viewport is displaying the input temporarily. You can keep editing. Export evaluates the current graph to completion.
+
+Changes to Strength or Influence reuse the solved fit. Soft Alignment reuses the fixed surface index across landmark and solver edits. Fix Symmetry reuses the part and vertex matches when you change side dominance. Transfer bindings are reused while their source and destination geometry and mapping stay the same.
 
 ### Mirror landmarks
 
@@ -360,6 +396,22 @@ Select **Source** first and **Target** second, press **Tab** in the Node Editor 
 | Outside | Move vertices that lie inside the exclusion zone. Positive offsets expand that zone. |
 
 Inside and outside follow the hit face normal, so check Target winding and sharp corners. Changes to weights, Offset and Snap Mode reuse the projection. For more about the controls, see [Blender’s Shrinkwrap manual](https://docs.blender.org/manual/en/5.0/modeling/modifiers/deform/shrinkwrap.html).
+
+## Fix Symmetry
+
+Select a mesh and choose **Tab → Fix Symmetry** in the Node Editor. Eyes, teeth, lashes and other disconnected parts can stay in the same mesh. For separate inputs, use **Join Mesh** first. The node moves existing vertices and preserves vertex order, faces, UVs, materials and attributes.
+
+All parts share one mirror plane. The node matches opposite sides within a central piece, such as a head or jaw. It pairs separate left and right pieces by location and polygon connectivity, even when their vertex order differs. Each piece needs consistently wound manifold faces with matching topology on the other side. Open boundaries are supported.
+
+**Result** shows the number of part pairs and flags unmatched pieces. Nearby pieces follow the motion of the main surface. Unmatched pieces keep their shape, and the node never creates a missing counterpart. If nothing matches, it leaves the input unchanged.
+
+- **Auto** fits the plane from the main surface or a pair of detached parts. **Align to axis** rotates it onto the nearest world coordinate plane and centers it along that axis. Turn this off to keep the model in place.
+- Choose **X**, **Y** or **Z** as the plane normal when there are several possible matches. **Plane offset** places the plane along that world axis. For example, X with an offset of zero mirrors across the YZ plane.
+- **Side dominance** ranges from −1 to +1. **Average** blends both halves. **Negative** or **Positive** takes the shape from that side. Seam vertices move onto the plane.
+- **Balance pose** is on by default with **Auto** and **Preserve volume**. When the two sides are posed very differently, the solver blends local joint rotations and refines edge lengths around shoulders, wrists and fingers. Side dominance has more influence on local shape than on the final pose. Turn Balance pose off to copy the chosen side’s pose at −1 or +1.
+- With **Balance pose** enabled and nonzero dominance, raise **Joint bias** to follow the dominant side’s joint rotations more closely. Lower it to favor the average rotation while keeping the selected side’s shape.
+- **Preserve volume** reduces changes in local widths and edge lengths. It also corrects enclosed volume on closed central pieces when blending the two sides. Increase **Iterations** for more refinement.
+- Leave **Strength** at 1 and **Influence** empty for full symmetry. Lower Strength or connect a **Vertex Attribute** to blend the correction locally. For a local edit, turn off **Align to axis** to avoid partially moving the model to the origin.
 
 ## Smooth Mesh
 

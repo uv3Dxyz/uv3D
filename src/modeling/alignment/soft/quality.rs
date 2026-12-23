@@ -52,7 +52,7 @@ impl Sample {
         let delta = settings
             .fit(
                 (&self.mesh, &self.points),
-                (&fixed.mesh, &fixed.points),
+                Some(&Index::new((&fixed.mesh, fixed.points.clone()))),
                 &pairs,
                 &points,
             )
@@ -264,7 +264,18 @@ fn curved_detail_survives_different_tessellation() {
     eprintln!(
         "Curved surface: RMS {error:.6}, max {max:.6}, minimum projected area ratio {min_ratio:.4}"
     );
-    assert!(min_ratio > 0.15 && error < 0.001 && max < 0.008);
+    assert!(min_ratio > 0.15 && error < 0.00002 && max < 0.0002);
+}
+
+#[test]
+fn adaptive_stiffness_protects_short_edges_across_scales() {
+    let edges = [[0, 1], [1, 2], [2, 3], [3, 3]];
+    for scale in [0.01, 1., 100.] {
+        let p = [0., 0.01, 1., 2.].map(|x| Vec3::X * (x * scale));
+        let w = solver::edge_weights(&p, &edges, true);
+        assert!(w[0] > w[1] && w.iter().all(|v| (0.5..=3.).contains(v)));
+        assert_eq!(solver::edge_weights(&p, &edges, false), [1.; 4]);
+    }
 }
 
 #[test]

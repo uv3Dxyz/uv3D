@@ -483,6 +483,10 @@ impl Picker {
         self.front(pos).map(|h| h.world)
     }
 
+    pub(super) fn surface_face(&self, pos: Pos2) -> Option<usize> {
+        self.front(pos).map(|h| h.face)
+    }
+
     fn visible(&self, p: Point) -> bool {
         self.rect.contains(p.screen)
             && (0.0..=1.).contains(&p.z)

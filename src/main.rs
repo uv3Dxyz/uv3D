@@ -387,6 +387,13 @@ impl Studio {
             "Left click  Place nodes     •     Right click or Esc  Cancel"
         } else if let Some(hint) = panel_hint {
             hint
+        } else if self
+            .selected
+            .last()
+            .and_then(|&id| self.graph.get(id))
+            .is_some_and(|node| matches!(node.kind, graph::Kind::Uv(_)))
+        {
+            "Shift + Click  Toggle     •     A  Select all     •     G R S  Transform     •     Ctrl  Snap     •     F  Frame     •     Home  All UVs"
         } else if let Some(&id) = self.selected.last()
             && self.objects.editing(id)
             && self
@@ -676,7 +683,14 @@ impl eframe::App for Studio {
             self.project_action(action, &ctx);
         }
         self.update_project_title(&ctx);
-        self.status(ui, status, panel_hint);
+        if self.graph.models.take_preview_refresh() {
+            ctx.request_repaint();
+        }
+        let progress = self.graph.models.finish_previews().map(|name| {
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+            format!("Computing {name}…   Showing the input mesh until the preview is ready.")
+        });
+        self.status(ui, status, progress.as_deref().or(panel_hint));
         self.save_prompt(&ctx);
 
         Window::new("uv3D controls")
@@ -766,6 +780,7 @@ impl eframe::App for Studio {
                 ui.label("Enter a number on an empty input. Two mesh attributes need matching domains and geometry.");
                 ui.label("Invert Attribute computes 1 − weight. Click and drag points on Remap Attribute’s curve.");
                 ui.label("Use Load OBJ or Save OBJ in Node Properties to import or export a mesh.");
+                ui.label("Select a UV node to open the split editor. Click either pane to select. In the UV pane, use G, R or S and drag to transform. F frames the selection.");
                 ui.label("Blue means 0, green means 0.5 and red means 1.");
                 ui.label("Smooth Attribute blends neighboring weights. Select it to preview the result.");
                 ui.label("Choose the matching Vertex, Edge or Face Save and Load nodes for JSON files.");

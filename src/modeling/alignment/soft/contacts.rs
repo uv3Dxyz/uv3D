@@ -29,11 +29,16 @@ impl Contact {
     }
 }
 
-pub(super) struct Target<'a> {
-    surface: Surface<&'a [Vec3]>,
+#[derive(Debug)]
+pub(in crate::modeling::alignment) struct Index {
+    surface: Surface<Vec<Vec3>>,
     normals: Vec<Vec3>,
     rim: Vec<bool>,
     open: ahash::AHashSet<(u32, u32)>,
+}
+
+pub(super) struct Target<'a> {
+    index: &'a Index,
     distance_sq: f32,
     min_dot: f32,
     search_sq: f32,
@@ -41,8 +46,12 @@ pub(super) struct Target<'a> {
     weight: f32,
 }
 
-impl<'a> Target<'a> {
-    pub fn new(target: (&Mesh, &'a [Vec3]), settings: SoftAlignment, extent: f32) -> Self {
+impl Index {
+    pub fn positions(&self) -> &[Vec3] {
+        &self.surface.positions
+    }
+
+    pub fn new(target: (&Mesh, Vec<Vec3>)) -> Self {
         let surface = Surface::new(target);
         // Mark open borders, including holes in the scan. Count the
         // triangulation edges so internal polygon diagonals cancel too.
@@ -55,7 +64,7 @@ impl<'a> Target<'a> {
                 }
             }
         }
-        let mut rim = vec![false; target.1.len()];
+        let mut rim = vec![false; surface.positions.len()];
         open.shrink_to_fit();
         for &(i, j) in &open {
             rim[i as usize] = true;
@@ -65,7 +74,7 @@ impl<'a> Target<'a> {
             .triangles
             .iter()
             .map(|&(_, ids)| {
-                let [a, b, c] = ids.map(|i| target.1[i as usize]);
+                let [a, b, c] = ids.map(|i| surface.positions[i as usize]);
                 (b - a).cross(c - a).normalize()
             })
             .collect();
@@ -74,6 +83,14 @@ impl<'a> Target<'a> {
             normals,
             rim,
             open,
+        }
+    }
+}
+
+impl<'a> Target<'a> {
+    pub fn new(index: &'a Index, settings: SoftAlignment, extent: f32) -> Self {
+        Self {
+            index,
             distance_sq: if settings.distance == 0. {
                 f32::INFINITY
             } else {
@@ -87,22 +104,25 @@ impl<'a> Target<'a> {
     }
 
     fn border(&self, [a, b, c]: [u32; 3], uv: Vec2) -> bool {
-        let edge = |i: u32, j: u32| self.open.contains(&(i.min(j), i.max(j)));
+        let edge = |i: u32, j: u32| self.index.open.contains(&(i.min(j), i.max(j)));
         match [1. - uv.x - uv.y, uv.x, uv.y].map(|w| w > 1e-6) {
             [true, true, false] => edge(a, b),
             [false, true, true] => edge(b, c),
             [true, false, true] => edge(a, c),
-            [true, false, false] => self.rim[a as usize],
-            [false, true, false] => self.rim[b as usize],
-            [false, false, true] => self.rim[c as usize],
+            [true, false, false] => self.index.rim[a as usize],
+            [false, true, false] => self.index.rim[b as usize],
+            [false, false, true] => self.index.rim[c as usize],
             _ => false,
         }
     }
 
     fn find(&self, p: Vec3, normal: Vec3, project: bool) -> Contact {
-        let points = self.surface.positions;
-        if project || self.normals.is_empty() {
-            if let Ok((_, q)) = self.surface.nearest(p)
+        let Index {
+            surface, normals, ..
+        } = self.index;
+        let points = &surface.positions;
+        if project || normals.is_empty() {
+            if let Ok((_, q)) = surface.nearest(p)
                 && p.distance_squared(q) <= self.distance_sq
             {
                 return Contact {
@@ -114,9 +134,9 @@ impl<'a> Target<'a> {
             return Contact::default();
         }
         let oriented = self.min_dot > -1. && normal != Vec3::ZERO;
-        let found = self.surface.tree.nearest(p, |i| {
-            let n = self.normals[i];
-            let ids = self.surface.triangles[i].1;
+        let found = surface.tree.nearest(p, |i| {
+            let n = normals[i];
+            let ids = surface.triangles[i].1;
             let hit = spatial::closest(ids.map(|j| points[j as usize]), p);
             let dot = if oriented { n.dot(normal) } else { 1. };
             if hit.distance_sq > self.distance_sq || dot + 1e-6 < self.min_dot {
@@ -133,13 +153,13 @@ impl<'a> Target<'a> {
         let Some((i, Some((hit, w)))) = found else {
             return Contact::default();
         };
-        let n = self.normals[i];
+        let n = normals[i];
         // Snap nearly coincident borders together, then smoothly drop
         // sideways attraction outside a narrow band. Otherwise holes
         // or cropped scan edges drag whole regions into the cut.
         let mut offset = -hit.offset;
         let mut tangent = 0.035;
-        if self.border(self.surface.triangles[i].1, hit.bary) {
+        if self.border(surface.triangles[i].1, hit.bary) {
             let perpendicular = n.dot(offset) * n;
             let lateral = offset - perpendicular;
             let capture = (1. - lateral.length_squared() / self.rim_band_sq)

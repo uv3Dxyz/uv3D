@@ -52,6 +52,9 @@ impl FilterCache {
     }
 
     pub fn store_member(&self, graph: &Graph, root: NodeId, member: NodeId, weights: &Attribute) {
+        if graph.models.preview_incomplete() {
+            return;
+        }
         let mut entries = self.0.borrow_mut();
         if let Some(entry) = entries.iter_mut().find(|e| e.root == root)
             && entry.valid(graph)
@@ -64,6 +67,9 @@ impl FilterCache {
     }
 
     pub fn store_fields(&self, graph: &Graph, root: NodeId, weights: HashMap<NodeId, Attribute>) {
+        if graph.models.preview_incomplete() {
+            return;
+        }
         let mut entries = self.0.borrow_mut();
         let dependencies = graph.dependencies(Some(root));
         let inputs = graph

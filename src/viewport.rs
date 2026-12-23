@@ -22,6 +22,7 @@ mod selection;
 mod smooth;
 mod snap;
 mod topology;
+mod uv;
 mod visibility;
 use eframe::egui::*;
 use glam::{Mat4, Vec3};
@@ -139,6 +140,17 @@ impl Viewport {
         selected: &mut Vec<NodeId>,
         objects: &mut Objects,
     ) {
+        if let Some(&id) = selected.last()
+            && graph
+                .get(id)
+                .is_some_and(|node| matches!(node.kind, Kind::Uv(_)))
+        {
+            objects.pairs = None;
+            objects.preview_output = None;
+            uv::show(ui, rect, graph, id, objects);
+            return;
+        }
+        objects.uv = None;
         let compact = rect.width() < 580.;
         let head = header(
             ui,
@@ -390,11 +402,13 @@ impl Viewport {
             let node = graph.get(id).unwrap();
             (node.visible || edit == Some(id)) && matches!(node.kind, Kind::LoopCut(_))
         });
-        let mut scene = if let Some(pin) = objects.preview_output {
-            graph.attribute_preview(pin)
-        } else {
-            graph.interaction_scene(edit.or(filter_id), selected.iter().copied(), &[])
-        };
+        let mut scene = graph.models.preview(|| {
+            if let Some(pin) = objects.preview_output {
+                graph.attribute_preview(pin)
+            } else {
+                graph.interaction_scene(edit.or(filter_id), selected.iter().copied(), &[])
+            }
+        });
         let expose = !pivot_edit
             && attribute.is_none()
             && edit.is_some_and(|id| knots::available(&scene, id));

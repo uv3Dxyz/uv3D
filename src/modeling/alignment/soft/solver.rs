@@ -59,8 +59,44 @@ impl Pin {
     }
 }
 
+// A constant edge penalty allows a short edge to stretch much farther
+// relative to its length than its neighbors. Normalize within each
+// one-ring so a change in mesh density doesn't change the global scale.
+pub(super) fn edge_weights(rest: &[Vec3], edges: &[[u32; 2]], adaptive: bool) -> Vec<f32> {
+    if !adaptive {
+        return vec![1.; edges.len()];
+    }
+    let mut ring = vec![(0_f32, 0_u32); rest.len()];
+    let mut lengths: Vec<_> = edges
+        .iter()
+        .map(|&[a, b]| {
+            let d = rest[a as usize].distance(rest[b as usize]);
+            for i in [a, b] {
+                let (total, count) = &mut ring[i as usize];
+                *total += d;
+                *count += 1;
+            }
+            d
+        })
+        .collect();
+    let mean = |i: u32| {
+        let (total, count) = ring[i as usize];
+        total / count as f32
+    };
+    for (d, &[a, b]) in lengths.iter_mut().zip(edges) {
+        let avg = 0.5 * (mean(a) + mean(b));
+        *d = if avg > 0. {
+            (avg / d.max(f32::MIN_POSITIVE)).clamp(0.5, 3.)
+        } else {
+            1.
+        };
+    }
+    lengths
+}
+
 pub(super) struct System<'a> {
     pub edges: &'a [[u32; 2]],
+    pub weights: &'a [f32],
     pub contacts: &'a [Contact],
     pub pins: &'a [Pin],
     pub smooth: f32,
@@ -73,9 +109,9 @@ impl System<'_> {
         for (i, y) in out.iter_mut().enumerate() {
             *y = self.contacts[i].apply(x[i]);
         }
-        for &[a, b] in self.edges {
+        for (&[a, b], &w) in self.edges.iter().zip(self.weights) {
             let (a, b) = (a as usize, b as usize);
-            let d = self.smooth * (x[a] - x[b]);
+            let d = (w * self.smooth) * (x[a] - x[b]);
             out[a] += d;
             out[b] -= d;
         }
@@ -107,13 +143,13 @@ impl Solver {
         }
     }
 
-    pub fn rotations(&mut self, state: &mut State, edges: &[[u32; 2]]) {
+    pub fn rotations(&mut self, state: &mut State, edges: &[[u32; 2]], weights: &[f32]) {
         self.covariance.fill(Mat3::ZERO);
-        for &[a, b] in edges {
+        for (&[a, b], &w) in edges.iter().zip(weights) {
             let (a, b) = (a as usize, b as usize);
             let e = state.rest[a] - state.rest[b];
             let f = e + (state.delta[a] - state.delta[b]);
-            let m = Mat3::from_cols(f * e.x, f * e.y, f * e.z);
+            let m = Mat3::from_cols(f * e.x, f * e.y, f * e.z) * w;
             self.covariance[a] += m;
             self.covariance[b] += m;
         }
@@ -150,16 +186,17 @@ impl Solver {
             inverse[i] = c.tangent + c.plane / 3.;
             residual[i] = c.apply(c.offset - x[i]);
         }
-        for &[a, b] in s.edges {
+        for (&[a, b], &w) in s.edges.iter().zip(s.weights) {
             let (a, b) = (a as usize, b as usize);
-            inverse[a] += s.smooth;
-            inverse[b] += s.smooth;
+            let penalty = s.smooth * w;
+            inverse[a] += penalty;
+            inverse[b] += penalty;
             let e = state.rest[a] - state.rest[b];
             let rotated = (state.rotations[a] * e + state.rotations[b] * e) * 0.5;
             // Blend the rotated reference with the previous iteration's
             // edges. The latter smooths the correction without flattening
             // the detail already recovered from the target.
-            let d = (s.reference * s.smooth) * ((rotated - e) - (x[a] - x[b]));
+            let d = (s.reference * penalty) * ((rotated - e) - (x[a] - x[b]));
             residual[a] += d;
             residual[b] -= d;
         }

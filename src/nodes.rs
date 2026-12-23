@@ -49,6 +49,10 @@ impl Kind {
             Self::SplinesToPointPairs(_) => (Icon::Spline, PURPLE, "Correspondences"),
             Self::RigidAlignment(_) => (Icon::Move, MINT, "Mesh alignment"),
             Self::SoftAlignment(_) => (Icon::Shrinkwrap, MINT, "Mesh alignment"),
+            Self::FixSymmetry(_) => (Icon::FixSymmetry, MINT, "Mesh alignment"),
+            Self::TransferMorphs(_) => (Icon::BlendShape, MINT, "Morph transfer"),
+            Self::TransferAttributes(_) => (Icon::SurfaceDeform, MASK, "Attribute transfer"),
+            Self::Uv(_) => (Icon::Grid, BLUE, "UV mapping"),
             Self::SmoothMesh(_) => (Icon::SmoothMesh, MINT, "Geometry modifier"),
             Self::LaplacianSmooth(_) => (Icon::LaplacianSmooth, MINT, "Geometry modifier"),
             Self::CorrectiveSmooth(_) => (Icon::CorrectiveSmooth, MINT, "Geometry modifier"),
@@ -93,6 +97,8 @@ fn node_size(node: &Node) -> Vec2 {
             | Kind::LaplacianSmooth(_)
             | Kind::CorrectiveSmooth(_)
             | Kind::SurfaceDeform(_)
+            | Kind::TransferMorphs(_)
+            | Kind::TransferAttributes(_)
             | Kind::AutomaticWeights
             | Kind::TriangulateFaces(_)
     ) {
@@ -1119,6 +1125,8 @@ impl NodeEditor {
                         (Kind::InvertAttribute, _) => "Attribute to invert",
                         (Kind::RemapAttribute(_), _) => "Attribute to remap",
                         (Kind::Shrinkwrap(_), _) => "Influence · Optional Vertex Attribute from Source",
+                        (Kind::TransferMorphs(_),_)=>"Influence · Vertex Attribute on Destination",
+                        (Kind::FixSymmetry(_), _) => "Influence · A Vertex Attribute scales the symmetry correction",
                         (Kind::LaplacianSmooth(_), _) => "Influence · A Vertex Attribute scales Factor and Border on each pass",
                         (Kind::SmoothMesh(_) | Kind::CorrectiveSmooth(_), _) => "Influence · A Vertex Attribute multiplies Factor on each pass",
                         (Kind::SurfaceDeform(_) | Kind::MeshDeform(_), _) => {
@@ -1157,7 +1165,13 @@ impl NodeEditor {
                     port.on_hover_text(
                         "Joined curves with their original spline types and materials",
                     );
-                } else if node.kind.smoothing() {
+                } else if matches!(node.kind, Kind::FixSymmetry(_)) {
+                    port.on_hover_text(if input.is_some() {
+                        "Mesh with matching topology across the symmetry plane"
+                    } else {
+                        "Symmetric mesh with the original vertex order"
+                    });
+                } else if node.kind.single_mesh_deform() {
                     port.on_hover_text(if input.is_some() {
                         "Mesh to smooth"
                     } else {
@@ -1175,6 +1189,19 @@ impl NodeEditor {
                         Some(1) => "Target · Edited cage with the same topology as Source",
                         Some(_) => "Deform · Mesh inside the Source cage",
                         None => "Deformed mesh",
+                    });
+                } else if matches!(node.kind, Kind::TransferMorphs(_)) {
+                    port.on_hover_text(match input {
+                        Some(0) => "Base · Original source mesh",
+                        Some(1) => "Morph · Edited source with matching vertex order",
+                        Some(_) => "Destination · Mesh receiving the morph",
+                        None => "Morphed destination mesh",
+                    });
+                } else if matches!(node.kind, Kind::TransferAttributes(_)) {
+                    port.on_hover_text(if input.is_some() {
+                        "Destination · Mesh to receive attributes"
+                    } else {
+                        "Destination mesh"
                     });
                 } else if matches!(node.kind, Kind::SurfaceDeform(_)) {
                     port.on_hover_text(match input {

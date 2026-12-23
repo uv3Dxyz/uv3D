@@ -61,6 +61,44 @@ fn every_type_round_trips_in_json_and_project() {
 }
 
 #[test]
+fn transfer_by_index_keeps_every_field_type_and_default() {
+    use crate::modeling::{Sampling, TransferAttributes};
+    let (mut g, _, id) = field();
+    let dest = g.add(Kind::Source(Primitive::CUBE), None);
+    let node = g.add_from_selection(
+        Kind::TransferAttributes(TransferAttributes {
+            sampling: Sampling::Index,
+            distance: 0.,
+        }),
+        &[id, dest],
+    );
+    let out = g.expose(node, id).unwrap();
+    let key = &g.evaluate_node(dest).parts[0].key;
+    for ty in T::ALL {
+        let value = match ty {
+            T::Boolean => Value::Number(1.),
+            T::Integer => Value::Number(16_777_217.),
+            T::String => Value::Text("silk".into()),
+            T::Float => Value::Number(0.625),
+            _ => Value::Channels((1..=ty.width()).map(|i| i as f32 * 0.1).collect()),
+        };
+        g.attribute_mut(id).unwrap().configure(ty, ty.settings());
+        let original = write(&mut g, id, [(2, value)]);
+        let source = g.attribute(id).unwrap();
+        let transferred = g.evaluated_attribute(out).unwrap();
+        assert_eq!(transferred.data_type, ty);
+        assert_eq!(transferred.settings, source.settings);
+        for i in 0..8 {
+            assert_eq!(
+                transferred.field(key, i),
+                source.field(&original, i),
+                "{ty:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn explicit_zero_overrides_default_through_mask_and_join() {
     let (mut g, mesh, id) = field();
     preset(&mut g, id, Preset::Stiffness);

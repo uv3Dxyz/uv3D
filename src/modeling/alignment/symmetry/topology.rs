@@ -2,6 +2,8 @@
 //! polygon rings in reverse order, independently of vertex numbering and
 //! the current pose. Never fall back to projecting onto a nearby surface.
 use super::*;
+mod search;
+pub(in crate::modeling::alignment) use search::{Reflection, detect, match_shells};
 
 const NONE: u32 = u32::MAX;
 const UNMATCHED: &str = "No matching topology here. Try another axis or turn off Topology.";
@@ -136,10 +138,22 @@ impl Mapping {
     }
 
     fn trace(&mut self, mesh: &Mesh, edges: &Edges, src: Corner, dst: Corner) -> bool {
+        self.trace_into(mesh, edges, mesh, edges, src, dst)
+    }
+
+    fn trace_into(
+        &mut self,
+        mesh: &Mesh,
+        edges: &Edges,
+        target: &Mesh,
+        target_edges: &Edges,
+        src: Corner,
+        dst: Corner,
+    ) -> bool {
         let mut pending = vec![(src, dst)];
         while let Some(((f, i), (other, j))) = pending.pop() {
             let ring = mesh.faces.get(f as usize);
-            let opposite = mesh.faces.get(other as usize);
+            let opposite = target.faces.get(other as usize);
             let n = ring.len();
             if n != opposite.len() {
                 return false;
@@ -162,7 +176,7 @@ impl Mapping {
                     return false;
                 }
                 *v = ma;
-                match (edges.get(&(b, a)), edges.get(&(ma, mb))) {
+                match (edges.get(&(b, a)), target_edges.get(&(ma, mb))) {
                     (Some(&s), Some(&t)) => pending.push((s, t)),
                     (None, None) => (),
                     _ => return false,

@@ -17,7 +17,15 @@ impl Node {
     }
 
     pub fn input_label(&self, link: Connection) -> &'static str {
-        if matches!(self.kind, Kind::BlendShape(_)) {
+        if matches!(self.kind, Kind::TransferMorphs(_)) {
+            ["Base", "Morph", "Destination", "Influence"][link.index]
+        } else if matches!(self.kind, Kind::TransferAttributes(_)) {
+            if link.group {
+                "Source attributes"
+            } else {
+                "Destination"
+            }
+        } else if matches!(self.kind, Kind::BlendShape(_)) {
             ["Deform", "Blend Shapes", "Vertex Attributes"][self.link_socket(link)]
         } else if self.bone_group() {
             ["Mesh", "Bones", "Vertex Attributes"][self.link_socket(link)]
@@ -31,7 +39,7 @@ impl Node {
             ["Mesh", "Selection"][link.index]
         } else if matches!(self.kind, Kind::Subdivision(_)) {
             ["Mesh", "Vertex Crease", "Edge Crease"][link.index]
-        } else if self.kind.smoothing() {
+        } else if self.kind.single_mesh_deform() {
             ["Mesh", "Influence"][link.index]
         } else if self.kind.alignment() || self.kind.point_pairs() {
             ["Floating", "Fixed", "Point pairs", "Influence"][link.index]
@@ -481,6 +489,17 @@ impl Graph {
                     }
                 }
                 result
+            } else if let Kind::TransferAttributes(settings) = op.kind {
+                let (mesh, data) = &values[&sources[0]];
+                let dest = op.inputs[0].ok_or("Connect a destination mesh.")?;
+                self.models.resample(
+                    id,
+                    *mesh,
+                    settings,
+                    &self.evaluate_node(*mesh),
+                    &self.evaluate_node(dest),
+                    data,
+                )?
             } else {
                 let (mesh, data) = &values[&sources[0]];
                 let geometry = op.inputs[0].ok_or("Connect a mesh to the modifier.")?;
@@ -532,10 +551,14 @@ impl Graph {
                             | Kind::Material(_)
                             | Kind::ApplySubset(_)
                             | Kind::SurfaceDeform(_)
+                            | Kind::TransferMorphs(_)
+                            | Kind::TransferAttributes(_)
                             | Kind::MeshDeform(_)
                             | Kind::Shrinkwrap(_)
                             | Kind::RigidAlignment(_)
                             | Kind::SoftAlignment(_)
+                            | Kind::FixSymmetry(_)
+                            | Kind::Uv(_)
                             | Kind::SmoothMesh(_)
                             | Kind::LaplacianSmooth(_)
                             | Kind::CorrectiveSmooth(_)

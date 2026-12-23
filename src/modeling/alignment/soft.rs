@@ -3,6 +3,7 @@ use spatial::Tree;
 mod contacts;
 mod sampling;
 mod solver;
+pub(super) use contacts::Index;
 use contacts::{Contact, Target};
 use sampling::{Adjacency, Controls};
 use solver::{Pin, Solver, System};
@@ -17,6 +18,8 @@ pub struct SoftAlignment {
     pub initial_pose: bool,
     pub normal_angle: f32,
     pub prevent_folds: bool,
+    pub adaptive_stiffness: bool,
+    pub detail_passes: u32,
     pub smooth_start: f32,
     pub smooth_end: f32,
     pub surface: f32,
@@ -33,6 +36,8 @@ impl Default for SoftAlignment {
             initial_pose: true,
             normal_angle: 85.,
             prevent_folds: true,
+            adaptive_stiffness: true,
+            detail_passes: 2,
             smooth_start: 10.,
             smooth_end: 0.2,
             surface: 1.,
@@ -44,14 +49,14 @@ impl Default for SoftAlignment {
 }
 
 #[derive(Debug)]
-pub(super) struct Surface<P> {
+pub(in crate::modeling) struct Surface<P> {
     pub(super) tree: Tree,
     pub(super) triangles: Vec<(usize, [u32; 3])>,
     pub(super) positions: P,
 }
 
 impl<P: AsRef<[Vec3]>> Surface<P> {
-    pub(super) fn new((mesh, data): (&Mesh, P)) -> Self {
+    pub(in crate::modeling) fn new((mesh, data): (&Mesh, P)) -> Self {
         let positions = data.as_ref();
         let triangles: Vec<_> = mesh
             .indices
@@ -79,7 +84,7 @@ impl<P: AsRef<[Vec3]>> Surface<P> {
         }
     }
 
-    pub(super) fn nearest(&self, p: Vec3) -> ResultOf<(Anchor, Vec3)> {
+    pub(in crate::modeling) fn nearest(&self, p: Vec3) -> ResultOf<(Anchor, Vec3)> {
         let positions = self.positions.as_ref();
         let hit = self.tree.nearest(p, |i| {
             if self.triangles.is_empty() {
@@ -101,6 +106,7 @@ impl<P: AsRef<[Vec3]>> Surface<P> {
 impl SoftAlignment {
     pub fn valid(self) -> bool {
         (1..=64).contains(&self.iterations)
+            && self.detail_passes <= 8
             && (1..=6).contains(&self.levels)
             && (0.0..=180.).contains(&self.normal_angle)
             && (0.0..=1.).contains(&self.strength)
@@ -118,7 +124,7 @@ impl SoftAlignment {
     pub(super) fn fit(
         self,
         source: (&Mesh, &[Vec3]),
-        target: (&Mesh, &[Vec3]),
+        target: Option<&Index>,
         pairs: &Correspondences,
         points: &[[Vec3; 2]],
     ) -> ResultOf<Vec<Vec3>> {
@@ -159,7 +165,15 @@ impl SoftAlignment {
             let mid = lengths.len() / 2;
             *lengths.select_nth_unstable_by(mid, f32::total_cmp).1
         };
-        let fixed = (self.surface > 0.).then(|| Target::new(target, self, extent));
+        let fixed = if self.surface > 0. {
+            Some(Target::new(
+                target.ok_or("Connect a fixed surface.")?,
+                self,
+                extent,
+            ))
+        } else {
+            None
+        };
         let registration = Registration {
             settings: self,
             mesh,
@@ -336,8 +350,21 @@ impl Registration<'_> {
         let protect_steps = settings.prevent_folds && graph.is_none() && !project;
         let mut previous = vec![Vec3::ZERO; if protect_steps { n } else { 0 }];
         let steps = settings.iterations as usize;
-        for step in 0..steps {
-            let t = if levels * steps == 1 {
+        let detail = if graph.is_none() && self.fixed.is_some() && !project {
+            settings.detail_passes as usize
+        } else {
+            0
+        };
+        let weights = solver::edge_weights(
+            &state.rest,
+            edges,
+            settings.adaptive_stiffness && graph.is_none() && !project,
+        );
+        for step in 0..steps + detail {
+            if background::cancelled() {
+                return Err("Registration cancelled.");
+            }
+            let t = if levels * steps == 1 || step >= steps {
                 1.
             } else {
                 (step + level * steps) as f32 / (levels * steps - 1) as f32
@@ -345,6 +372,15 @@ impl Registration<'_> {
             let smooth = settings.smooth_end
                 + (settings.smooth_start - settings.smooth_end) * (1. - t).powi(2);
             if let Some(target) = &self.fixed {
+                if step >= steps {
+                    // The last passes smooth only incremental motion. Refresh
+                    // contact normals on the actual deformed surface.
+                    for (i, p) in out.iter_mut().enumerate() {
+                        *p = state.rest[i] + state.delta[i];
+                    }
+                    state.normals = contacts::normals(self.mesh, out);
+                    state.rotations.fill(Quat::IDENTITY);
+                }
                 target.update(&state, &mut contacts, project, spacing, &mut distances);
             }
             if step == 0
@@ -359,16 +395,18 @@ impl Registration<'_> {
             if protect_steps {
                 previous.copy_from_slice(&state.delta);
             }
-            let reference =
-                if graph.is_none() && self.fixed.is_some() && step > 0 && step + 2 >= steps {
-                    smooth / (smooth + settings.surface)
-                } else {
-                    1.
-                };
+            let reference = if step >= steps {
+                0.
+            } else if graph.is_none() && self.fixed.is_some() && step > 0 && step + 2 >= steps {
+                smooth / (smooth + settings.surface)
+            } else {
+                1.
+            };
             solver.solve(
                 &mut state,
                 &System {
                     edges,
+                    weights: &weights,
                     contacts: &contacts,
                     pins: &pins,
                     smooth,
@@ -390,7 +428,7 @@ impl Registration<'_> {
                 }
             }
             if graph.is_some() || step + 1 < steps {
-                solver.rotations(&mut state, edges);
+                solver.rotations(&mut state, edges, &weights);
             }
         }
         if let Some(graph) = graph {

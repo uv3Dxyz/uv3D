@@ -6,17 +6,20 @@ use crate::{
 use glam::Vec3;
 use std::{fs, sync::Arc};
 
+mod background;
 mod bridge;
 mod cage;
 mod cleanup;
 mod corrective;
 mod creases;
 mod fill;
+mod fix_symmetry;
 mod grid_fill;
 mod laplacian;
 mod modifiers;
 mod ngons;
 mod poke;
+mod resample;
 mod shrinkwrap;
 mod smooth_mesh;
 mod solidify;
@@ -24,6 +27,7 @@ mod subset;
 mod surface;
 mod transfer;
 mod triangles;
+mod uv;
 
 fn subdivide(method: Method, levels: u32) -> Kind {
     Kind::Subdivision(Subdivision { method, levels })

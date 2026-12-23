@@ -3,6 +3,8 @@
 mod alignment;
 pub(crate) use alignment::*;
 mod automatic_weights;
+mod background;
+use background::Outcome;
 mod bevel;
 mod blend_shape;
 pub(crate) use blend_shape::ShapeInput;
@@ -22,6 +24,8 @@ mod merge;
 mod paths;
 mod poke;
 mod remove;
+mod resample;
+pub use resample::{Sampling, TransferAttributes, TransferMorphs};
 mod shrinkwrap;
 mod smooth_mesh;
 mod solidify;
@@ -30,6 +34,7 @@ pub(crate) use spatial::Tree as PointTree;
 mod subset;
 mod surface;
 mod triangles;
+pub(crate) mod uv;
 pub use bridge::BridgeEdgeLoops;
 pub use cage::MeshDeform;
 pub use dissolve::{Dissolve, DissolveMode};
@@ -362,6 +367,7 @@ fn same_geometry(a: &[Part], b: &[Part]) -> bool {
 // Keep its generated geometry out of undo snapshots and project files.
 #[derive(Debug, Default)]
 pub struct ModelCache {
+    background: background::Scheduler,
     conversions: RefCell<HashMap<NodeId, conversion::Cache>>,
     smoothing: RefCell<HashMap<NodeId, smooth_mesh::Cache>>,
     blends: RefCell<HashMap<NodeId, blend_shape::Cache>>,
@@ -369,6 +375,9 @@ pub struct ModelCache {
     weights: RefCell<HashMap<NodeId, automatic_weights::Cache>>,
     wraps: RefCell<HashMap<NodeId, shrinkwrap::Cache>>,
     alignments: RefCell<HashMap<NodeId, alignment::Cache>>,
+    symmetry: RefCell<HashMap<NodeId, alignment::SymmetryCache>>,
+    uv: RefCell<HashMap<NodeId, uv::Cache>>,
+    resampling: RefCell<HashMap<(NodeId, NodeId, Element), resample::FieldMap>>,
     drawings: RefCell<HashMap<NodeId, alignment::DrawingCache>>,
     deformers: RefCell<HashMap<NodeId, deform::Cache>>,
     applied: RefCell<HashMap<NodeId, subset::Applied>>,
@@ -378,6 +387,7 @@ pub struct ModelCache {
 
 impl ModelCache {
     pub fn clear(&mut self) {
+        self.background = Default::default();
         self.blends.get_mut().clear();
         self.skinning.get_mut().clear();
         self.weights.get_mut().clear();
@@ -385,6 +395,9 @@ impl ModelCache {
         self.deformers.get_mut().clear();
         self.wraps.get_mut().clear();
         self.alignments.get_mut().clear();
+        self.symmetry.get_mut().clear();
+        self.uv.get_mut().clear();
+        self.resampling.get_mut().clear();
         self.drawings.get_mut().clear();
         self.smoothing.get_mut().clear();
         self.applied.get_mut().clear();
@@ -393,6 +406,16 @@ impl ModelCache {
     }
 
     pub fn error(&self, id: NodeId, index: usize) -> Option<&'static str> {
+        if index == 0
+            && let Some(cache) = self.uv.borrow().get(&id)
+        {
+            return cache.warning;
+        }
+        if index == 0
+            && let Some(cache) = self.symmetry.borrow().get(&id)
+        {
+            return cache.output.as_ref().err().copied();
+        }
         if index == 0
             && let Some(cache) = self.alignments.borrow().get(&id)
         {

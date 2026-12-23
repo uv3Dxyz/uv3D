@@ -9,6 +9,7 @@ const STALE_MASK: &str = "The Vertex Attribute no longer matches the Deform mesh
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Settings {
+    Morph(TransferMorphs),
     Surface(SurfaceDeform),
     Mesh(MeshDeform),
 }
@@ -16,6 +17,7 @@ enum Settings {
 impl Settings {
     fn strength(self) -> f32 {
         match self {
+            Self::Morph(s) => s.strength,
             Self::Surface(s) => s.strength,
             Self::Mesh(s) => s.strength,
         }
@@ -23,6 +25,9 @@ impl Settings {
 
     fn bind(self, source: &Mesh, rest: &[Vec3], points: Vec<Vec3>) -> ResultOf<Binding> {
         match self {
+            Self::Morph(s) => {
+                resample::MorphBinding::new(source, rest, points, s).map(Binding::Morph)
+            }
             Self::Surface(_) => surface::Binding::new(source, rest, points).map(Binding::Surface),
             Self::Mesh(_) => cage::Binding::new(source, rest, points).map(Binding::Mesh),
         }
@@ -30,6 +35,7 @@ impl Settings {
 }
 
 enum Binding {
+    Morph(resample::MorphBinding),
     Surface(surface::Binding),
     Mesh(cage::Binding),
 }
@@ -44,6 +50,9 @@ impl Binding {
         mask: Option<&Attribute>,
     ) -> ResultOf<Changes> {
         apply(deform, mask, |index, influence| match (self, settings) {
+            (Self::Morph(binding), Settings::Morph(s)) => {
+                binding.point(index, rest, target, s, influence)
+            }
             (Self::Surface(binding), Settings::Surface(s)) => {
                 binding.point(index, target, s, influence).map(Some)
             }
@@ -243,6 +252,11 @@ impl Cache {
     }
 
     fn update(&mut self) -> ResultOf<Changes> {
+        if matches!(self.settings, Settings::Morph(_))
+            && (self.source.is_empty() || self.target.is_empty() || self.deform.is_empty())
+        {
+            return Err("Connect Base, Morph and Destination meshes.");
+        }
         if self.source.is_empty() {
             return Err("Connect a mesh to Source.");
         }
@@ -251,6 +265,9 @@ impl Cache {
         }
         if self.deform.is_empty() {
             return Err("Connect the mesh to move to Deform.");
+        }
+        if matches!(self.settings, Settings::Morph(_)) && self.topology.is_err() {
+            return Err("Base and Morph need matching vertex order and polygon connectivity.");
         }
         self.topology?;
         if let Some(mask) = &self.mask
@@ -290,6 +307,19 @@ impl Cache {
 }
 
 impl ModelCache {
+    pub(crate) fn morph_count(&self, id: NodeId) -> usize {
+        self.deformers
+            .borrow()
+            .get(&id)
+            .and_then(|c| c.output.as_ref().ok())
+            .map_or(0, |changes| {
+                changes
+                    .iter()
+                    .map(|(_, change)| change.vertices.len())
+                    .sum()
+            })
+    }
+
     pub(crate) fn cage_bound_count(&self, id: NodeId) -> Option<usize> {
         let caches = self.deformers.borrow();
         match caches.get(&id)?.binding.as_ref()? {
@@ -308,6 +338,7 @@ impl ModelCache {
     ) {
         let id = node.id;
         let settings = match node.kind {
+            Kind::TransferMorphs(s) => Settings::Morph(s),
             Kind::SurfaceDeform(s) => Settings::Surface(s),
             Kind::MeshDeform(s) => Settings::Mesh(s),
             _ => unreachable!("expected a deform node"),
@@ -315,10 +346,35 @@ impl ModelCache {
         let mut caches = self.deformers.borrow_mut();
         let rebind = !caches.get(&id).is_some_and(|c| {
             std::mem::discriminant(&settings) == std::mem::discriminant(&c.settings)
+                && !matches!((settings,c.settings),(Settings::Morph(a),Settings::Morph(b)) if a.sampling!=b.sampling)
                 && same_geometry(source, &c.source)
                 && same_geometry(deform, &c.deform)
         });
-        if rebind {
+        let mut initialize = rebind;
+        if rebind && !source.is_empty() && !target.is_empty() && !deform.is_empty() {
+            let result = self.background.run(
+                id,
+                &node.kind,
+                &[source, target, deform],
+                None,
+                move |job| {
+                    let mut c = Cache::new(&job.meshes[0], &job.meshes[2], settings);
+                    c.set_target(&job.meshes[1]);
+                    c.output = c.update();
+                    Outcome::Deform(Box::new(c))
+                },
+            );
+            match result {
+                Outcome::Pending => return,
+                Outcome::Deform(c) => {
+                    caches.insert(id, *c);
+                    initialize = false;
+                }
+                Outcome::Local => {}
+                _ => unreachable!(),
+            }
+        }
+        if initialize {
             caches.insert(id, Cache::new(source, deform, settings));
         }
         let c = caches.get_mut(&id).unwrap();
@@ -330,7 +386,7 @@ impl ModelCache {
         if mask_changed {
             c.mask = mask.cloned();
         }
-        if rebind || target_changed || mask_changed || c.settings != settings {
+        if initialize || target_changed || mask_changed || c.settings != settings {
             c.settings = settings;
             c.output = c.update();
         }

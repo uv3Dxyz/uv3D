@@ -221,6 +221,17 @@ pub struct Vertex {
     pub part: u32,
 }
 
+impl Vertex {
+    // UV preview meshes are expanded per corner. Reuse the two scalar
+    // channels so ordinary viewport buffers need no additional storage.
+    pub(crate) fn uv_corner(mut self, [u, v]: [f32; 2], selected: bool) -> Self {
+        self.ao = u;
+        self.weight = v;
+        self.preview = [if selected { 255 } else { 0 }, 0, 0, 0];
+        self
+    }
+}
+
 // Edit visibility never renumbers the mesh used by evaluation or picking.
 // Empty masks mean the whole mesh is visible.
 #[derive(Default, Clone, PartialEq, Serialize, Deserialize)]
@@ -232,6 +243,7 @@ pub struct Hidden {
 
 #[derive(Default, Clone)]
 pub struct Mesh {
+    pub uv_preview: bool,
     pub vertices: Vec<Vertex>,
     // Vertex edits and weight previews normally share the base topology.
     pub indices: Arc<Vec<u32>>,

@@ -19,7 +19,7 @@ pub(super) fn properties(
     let input = node
         .primary_input()
         .filter(|_| !node.kind.weighted_deform())
-        .map(|i| graph.evaluate_node(i))
+        .map(|i| graph.models.preview(|| graph.evaluate_node(i)))
         .unwrap_or_default();
     let masked = node.inputs.get(1).is_some_and(Option::is_some);
     let face_mode = |ui: &mut Ui, mode: &mut FaceMode| {
@@ -34,6 +34,77 @@ pub(super) fn properties(
     let node = graph.get_mut(id).unwrap();
     let before = node.kind.tracks_face_selection().then(|| node.kind.clone());
     match &mut node.kind {
+        Kind::FixSymmetry(s) => section(ui, "Fix Symmetry", |ui| {
+            use crate::modeling::SymmetryAxis;
+            filter_choice(
+                ui,
+                "Plane normal",
+                &mut s.axis,
+                &SymmetryAxis::ALL,
+                SymmetryAxis::name,
+            );
+            if s.axis == SymmetryAxis::Auto {
+                property_toggle(ui, "Align to axis", &mut s.align, true);
+            } else {
+                fields.distance(ui, "Plane offset", &mut s.offset, 0., -1e9..=1e9);
+            }
+            fields.property_number(
+                ui,
+                "Side dominance",
+                &mut s.dominance,
+                0.,
+                -1.0..=1.,
+                (0.01, 2, ""),
+            );
+            Frame::NONE
+                .inner_margin(Margin::symmetric(16, 3))
+                .show(ui, |ui| {
+                    let row = ui.horizontal(|ui| {
+                        for (title, v) in [("Negative", -1.), ("Average", 0.), ("Positive", 1.)] {
+                            if ui.selectable_label(s.dominance == v, title).clicked() {
+                                s.dominance = v;
+                            }
+                        }
+                    });
+                    if reset_requested(ui, row.response.rect) {
+                        s.dominance = 0.;
+                    }
+                    ui.weak("Choose which side supplies the shape. Average blends both sides.");
+                });
+            if s.axis == SymmetryAxis::Auto && s.preserve_volume {
+                property_toggle(ui, "Balance pose", &mut s.balance_pose, true);
+                if s.balance_pose && s.dominance != 0. {
+                    fields.property_number(
+                        ui,
+                        "Joint bias",
+                        &mut s.joint_bias,
+                        0.55,
+                        0.0..=1.,
+                        (0.01, 2, ""),
+                    );
+                    ui.weak(
+                        "Higher values follow the dominant side’s joint rotations more closely.",
+                    );
+                }
+                Frame::NONE.inner_margin(Margin::symmetric(16, 3)).show(ui, |ui| {
+                    ui.weak("Balance pose reduces stretching when limbs are posed differently. Turn it off to copy a side exactly.");
+                });
+            }
+            property_toggle(ui, "Preserve volume", &mut s.preserve_volume, true);
+            if s.preserve_volume
+                && (s.dominance.abs() < 1. || (s.balance_pose && s.axis == SymmetryAxis::Auto))
+            {
+                fields.integer(ui, "Iterations", &mut s.iterations, 12, 1..=64);
+            }
+            fields.property_number(ui, "Strength", &mut s.strength, 1., 0.0..=1., (0.01, 2, ""));
+            Frame::NONE.inner_margin(Margin::symmetric(16, 3)).show(ui, |ui| {
+                ui.weak(if s.axis == SymmetryAxis::Auto {
+                    "Auto fits a plane to matching polygons. Align to axis places it on the nearest world coordinate plane."
+                } else {
+                    "Plane offset is measured along the selected world axis. Zero passes through the origin."
+                });
+            });
+        }),
         Kind::CorrectiveSmooth(s) => section(ui, "Corrective Smooth", |ui| {
             use crate::modeling::{CorrectiveSmooth, SmoothType};
             let defaults = CorrectiveSmooth::default();
@@ -238,6 +309,21 @@ pub(super) fn properties(
             Frame::NONE.inner_margin(Margin::symmetric(19, 3)).show(ui, |ui| {
                 ui.weak("Enclose Deform in a closed Source cage. Edit the same cage for Target. The optional Vertex Attribute on Deform controls influence.");
             });
+        }),
+        Kind::TransferMorphs(s) => section(ui, "Transfer Morphs", |ui| {
+            sampling_controls(ui, fields, &mut s.sampling, &mut s.distance);
+            fields.property_number(
+                ui,
+                "Strength",
+                &mut s.strength,
+                1.,
+                -10.0..=10.,
+                (0.01, 3, ""),
+            );
+            if s.sampling == crate::modeling::Sampling::Surface {
+                property_toggle(ui, "Rotate offsets", &mut s.rotate_offset, true);
+            }
+            ui.weak("Transfer the change from Base to Morph onto Destination. Use a Vertex Attribute on Destination to limit influence.");
         }),
         Kind::SurfaceDeform(settings) => section(ui, "Surface Deform", |ui| {
             let defaults = crate::modeling::SurfaceDeform::default();
@@ -557,8 +643,14 @@ pub(super) fn properties(
         let node = graph.get(id).unwrap();
         if node.kind.weighted_deform() {
             let wrap = matches!(node.kind, Kind::Shrinkwrap(_));
-            let smooth = node.kind.smoothing();
-            let result = graph.evaluate_node(id);
+            let single = node.kind.single_mesh_deform();
+            let (result, busy) = graph
+                .models
+                .preview(|| (graph.evaluate_node(id), graph.models.preview_incomplete()));
+            if busy {
+                ui.weak("Computing preview…");
+                return;
+            }
             let mask = graph.modifier_mask(node);
             if let Some(message) = mask
                 .as_ref()
@@ -573,7 +665,9 @@ pub(super) fn properties(
                         if !result.parts.is_empty() {
                             ui.weak(if wrap {
                                 "The Source mesh is unchanged."
-                            } else if smooth {
+                            } else if matches!(node.kind, Kind::TransferMorphs(_)) {
+                                "The destination mesh is unchanged."
+                            } else if single {
                                 "The input mesh is unchanged."
                             } else {
                                 "The Deform mesh is unchanged."
@@ -583,8 +677,38 @@ pub(super) fn properties(
             } else {
                 let total = result.counts().0 as usize;
                 let (title, bound) = match node.kind {
-                    _ if smooth => ("Smoothed vertices", graph.models.smoothed_count(id)),
+                    Kind::FixSymmetry(s) => {
+                        let Some(info) = graph.models.symmetry_info(id) else {
+                            return;
+                        };
+                        for (title, value) in [
+                            ("Closest axis", ["X", "Y", "Z"][info.axis].to_owned()),
+                            ("Mirror pairs", info.pairs.to_string()),
+                            ("Seam vertices", info.seam.to_string()),
+                            ("Part pairs", info.paired_parts.to_string()),
+                        ] {
+                            let field = property(ui, title);
+                            right(ui.painter(), field.right_center(), value, 14., TEXT);
+                        }
+                        if info.unmatched > 0 {
+                            ui.colored_label(
+                                PINK,
+                                format!(
+                                    "Unmatched parts keep their shape. Parts {} · Vertices {}",
+                                    info.unmatched, info.unmatched_vertices
+                                ),
+                            );
+                        }
+                        if !info.closed && s.preserve_volume && s.dominance.abs() < 1. {
+                            ui.weak(
+                                "Open mesh. The solver preserves local edge lengths and widths.",
+                            );
+                        }
+                        ("Moved vertices", info.moved)
+                    }
+                    _ if single => ("Smoothed vertices", graph.models.smoothed_count(id)),
                     Kind::Shrinkwrap(_) => ("Wrapped vertices", graph.models.shrinkwrap_count(id)),
+                    Kind::TransferMorphs(_) => ("Moved vertices", graph.models.morph_count(id)),
                     _ => (
                         "Bound vertices",
                         graph.models.cage_bound_count(id).unwrap_or(total),
@@ -608,7 +732,7 @@ pub(super) fn properties(
                         if bound == 0 { PINK } else { MUTED },
                     );
                 }
-                if smooth {
+                if single {
                     let field = property(ui, "Fixed vertices");
                     right(
                         ui.painter(),
@@ -707,7 +831,7 @@ pub(super) fn properties(
         let mut input_faces = 0;
         let mut input_vertices = 0;
         // Cross-part modifiers can replace several input parts with one output.
-        let result = graph.evaluate_node(id);
+        let result = graph.models.preview(|| graph.evaluate_node(id));
         for (index, r) in ranges(&input).enumerate() {
             input_faces += r.len(Element::Face);
             input_vertices += r.len(Element::Vertex);

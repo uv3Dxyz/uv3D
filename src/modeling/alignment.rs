@@ -4,7 +4,11 @@ use super::*;
 use deform::{Changes, ResultOf};
 use glam::{DQuat, DVec3, Mat4, Quat};
 mod drawing;
+mod fix_symmetry;
+pub(super) use fix_symmetry::SymmetryCache;
+pub use fix_symmetry::{FixSymmetry, SymmetryAxis};
 mod soft;
+pub(super) use soft::Surface;
 mod symmetry;
 pub(super) use drawing::DrawingCache;
 pub use drawing::{DrawSurface, Drawing, SurfaceSpline};
@@ -353,6 +357,7 @@ impl Fit {
         source: &[Part],
         target: &[Part],
         pairs: &Correspondences,
+        index: &mut Option<Arc<soft::Index>>,
     ) -> ResultOf<Self> {
         if source.is_empty() || target.is_empty() {
             return Err("Connect floating and fixed geometry.");
@@ -363,7 +368,19 @@ impl Fit {
         let source_mesh = deform::evaluated(source);
         let target_mesh = deform::evaluated(target);
         let a = deform::world(&source_mesh, source)?;
-        let b = deform::world(&target_mesh, target)?;
+        // Reuse triangle bounds, normals and open-border classification
+        // across changes to the floating mesh, guides and solver settings.
+        let world;
+        if index.is_none() && matches!(kind,Kind::SoftAlignment(s) if s.surface>0.) {
+            let positions = deform::world(&target_mesh, target)?;
+            *index = Some(Arc::new(soft::Index::new((&target_mesh, positions))));
+        }
+        let b = if let Some(fixed) = index {
+            fixed.positions()
+        } else {
+            world = deform::world(&target_mesh, target)?;
+            &world
+        };
         if a.is_empty() || b.is_empty() {
             return Err("Both meshes need vertices.");
         }
@@ -376,12 +393,11 @@ impl Fit {
         {
             return Err("The picked triangles changed. Re-pick landmarks on the current meshes.");
         }
-        let points = pairs.resolve(&a, &b)?;
+        let points = pairs.resolve(&a, b)?;
         match kind {
             Kind::RigidAlignment(settings) => settings.fit(&points),
             Kind::SoftAlignment(settings) => {
-                let offsets =
-                    settings.fit((&source_mesh, &a), (&target_mesh, &b), pairs, &points)?;
+                let offsets = settings.fit((&source_mesh, &a), index.as_deref(), pairs, &points)?;
                 Ok(Self::Soft { rest: a, offsets })
             }
             _ => unreachable!(),
@@ -414,9 +430,36 @@ pub(super) struct Cache {
     kind: Kind,
     pairs: ResultOf<Correspondences>,
     fit: ResultOf<Fit>,
+    index: Option<Arc<soft::Index>>,
     strength: f32,
     mask: ResultOf<Option<Attribute>>,
     pub(super) output: ResultOf<Changes>,
+}
+
+impl Cache {
+    fn solve(
+        kind: Kind,
+        source: &[Part],
+        target: &[Part],
+        pairs: ResultOf<Correspondences>,
+        mut index: Option<Arc<soft::Index>>,
+    ) -> Self {
+        let fit = pairs
+            .as_ref()
+            .map_err(|&e| e)
+            .and_then(|data| Fit::solve(&kind, source, target, data, &mut index));
+        Self {
+            source: source.to_vec(),
+            target: target.to_vec(),
+            kind,
+            pairs,
+            fit,
+            index,
+            strength: 1.,
+            mask: Ok(None),
+            output: Ok(Vec::new()),
+        }
+    }
 }
 
 impl ModelCache {
@@ -450,23 +493,41 @@ impl ModelCache {
                 || !same_geometry(&c.target, target)
         });
         if solve {
-            let fit = pairs
-                .as_ref()
-                .map_err(|&e| e)
-                .and_then(|data| Fit::solve(&kind, source, target, data));
-            caches.insert(
-                node.id,
-                Cache {
-                    source: source.to_vec(),
-                    target: target.to_vec(),
-                    kind,
-                    pairs,
-                    fit,
-                    strength,
-                    mask: Ok(None),
-                    output: Ok(Vec::new()),
-                },
-            );
+            let index = caches
+                .get(&node.id)
+                .filter(|c| same_geometry(&c.target, target))
+                .and_then(|c| c.index.clone());
+            let shared = index.clone();
+            let result = if matches!(kind, Kind::SoftAlignment(_))
+                && !source.is_empty()
+                && !target.is_empty()
+                && pairs.is_ok()
+            {
+                self.background.run(
+                    node.id,
+                    &kind,
+                    &[source, target],
+                    Some(&pairs),
+                    move |job| {
+                        Outcome::Alignment(Box::new(Cache::solve(
+                            job.kind.clone(),
+                            &job.meshes[0],
+                            &job.meshes[1],
+                            job.pairs.clone().unwrap(),
+                            shared,
+                        )))
+                    },
+                )
+            } else {
+                Outcome::Local
+            };
+            let cache = match result {
+                Outcome::Local => Cache::solve(kind, source, target, pairs, index),
+                Outcome::Alignment(c) => *c,
+                Outcome::Pending => return,
+                _ => unreachable!(),
+            };
+            caches.insert(node.id, cache);
         }
         let cache = caches.get_mut(&node.id).unwrap();
         if solve

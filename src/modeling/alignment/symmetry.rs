@@ -4,6 +4,7 @@ use super::*;
 use soft::Surface;
 use std::{ops::Range, sync::Weak};
 mod topology;
+pub(super) use topology::{Reflection, detect, match_shells};
 
 // Use the same origin and axes as the viewport's object transform. A Join
 // has one shared frame, so reflections can reach a different input part.

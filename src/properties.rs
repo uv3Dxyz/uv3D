@@ -485,6 +485,18 @@ pub fn show(
                         property_toggle(ui, "Smooth shading", &mut m.smooth, defaults.smooth);
                     });
                 }
+                Kind::Uv(_) => uv_properties(ui,graph,objects,current),
+                Kind::TransferAttributes(_) => {
+                    let members=graph.attribute_members(current);
+                    let node=graph.get_mut(current).unwrap();
+                    let Kind::TransferAttributes(s)=&mut node.kind else {unreachable!()};
+                    section(ui,"Transfer Attributes",|ui|{
+                        sampling_controls(ui,&mut fields,&mut s.sampling,&mut s.distance);
+                        ui.weak("Connect the receiving mesh and one or more source attributes. Expose a transferred field from the orange output.");
+                        if node.inputs[0].is_none() {ui.colored_label(PINK,"Connect a destination mesh.");}
+                        ui.label(format!("{} source fields",members.len()));
+                    });
+                }
                 Kind::LoopCut(_)
                 | Kind::Subdivision(_)
                 | Kind::Extrude(_)
@@ -501,10 +513,12 @@ pub fn show(
                 | Kind::Subset
                 | Kind::ApplySubset(_)
                 | Kind::SurfaceDeform(_)
+                | Kind::TransferMorphs(_)
                 | Kind::MeshDeform(_)
                 | Kind::Shrinkwrap(_)
                 | Kind::SmoothMesh(_)
                 | Kind::LaplacianSmooth(_)
+                | Kind::FixSymmetry(_)
                 | Kind::CorrectiveSmooth(_)
                 | Kind::BridgeEdgeLoops(_)
                 | Kind::Merge(_) => modeling::properties(ui, graph, current, objects, &mut fields),
@@ -512,7 +526,7 @@ pub fn show(
                 Kind::JoinMesh | Kind::JoinCurve => {
                     let curves = matches!(node.kind, Kind::JoinCurve);
                     let inputs = node.inputs.iter().flatten().count();
-                    let scene = graph.evaluate_node(current);
+                    let scene = graph.models.preview(|| graph.evaluate_node(current));
                     section(ui, if curves { "Joined curves" } else { "Joined mesh" }, |ui| {
                         if !scene.parts.is_empty() || (curves && inputs > 0) {
                             let (v, t) = scene.counts();
@@ -685,7 +699,7 @@ fn conversion_properties(ui: &mut Ui, graph: &mut Graph, id: NodeId, fields: &mu
             });
     });
     section(ui, "Result", |ui| {
-        let scene = graph.evaluate_node(id);
+        let scene = graph.models.preview(|| graph.evaluate_node(id));
         if let Some(message) = graph.models.error(id, 0) {
             Frame::NONE
                 .inner_margin(Margin::symmetric(19, 3))
@@ -759,6 +773,68 @@ fn filter_choice<T: Copy + PartialEq>(
     });
 }
 
+fn sampling_controls(
+    ui: &mut Ui,
+    fields: &mut Parameters,
+    sampling: &mut crate::modeling::Sampling,
+    distance: &mut f32,
+) {
+    use crate::modeling::Sampling;
+    filter_choice(ui, "Mapping", sampling, &Sampling::ALL, Sampling::name);
+    fields.distance(ui, "Max distance", distance, 0., 0.0..=1e9);
+    ui.weak("Zero distance removes the limit. By index requires matching element order.");
+}
+
+fn uv_properties(ui: &mut Ui, graph: &mut Graph, objects: &mut Objects, id: NodeId) {
+    use crate::modeling::uv::Projection;
+    section(ui, "UV mapping", |ui| {
+        let Kind::Uv(settings) = &mut graph.get_mut(id).unwrap().kind else {
+            return;
+        };
+        let old = settings.projection;
+        filter_choice(
+            ui,
+            "Projection",
+            &mut settings.projection,
+            &Projection::ALL,
+            Projection::name,
+        );
+        if settings.projection != old {
+            settings.edits = None;
+        }
+        Frame::NONE
+            .inner_margin(Margin::symmetric(16, 5))
+            .show(ui, |ui| {
+                ui.weak(match settings.projection {
+                    Projection::Auto => "Keep imported UVs and box-project missing coordinates.",
+                    Projection::Box => "Project along the nearest box side and pack the islands.",
+                    Projection::Faces => "Project and pack each polygon separately.",
+                    _ => "Project onto the selected plane. Opposite sides can overlap.",
+                });
+                if settings.edits.is_some() {
+                    ui.weak("Changing projection clears UV edits.");
+                }
+                if ui
+                    .add_enabled(settings.edits.is_some(), Button::new("Reset UV edits"))
+                    .clicked()
+                {
+                    settings.edits = None;
+                }
+            });
+    });
+    let scene = graph.models.preview(|| graph.evaluate_node(id));
+    if let Some(message) = graph.models.error(id, 0) {
+        ui.colored_label(PINK, message);
+    }
+    let Some(atlas) = graph.models.atlas(id).filter(|a| !a.faces.is_empty()) else {
+        ui.weak("Connect a mesh with polygon faces.");
+        return;
+    };
+    if let Kind::Uv(s) = &mut graph.get_mut(id).unwrap().kind {
+        objects.uv_tools(ui, id, s, &atlas, &scene);
+    }
+}
+
 fn obj_properties(ui: &mut Ui, graph: &mut Graph, id: NodeId, objects: &mut Objects) {
     let node = graph.get(id).unwrap();
     let (saving, path, input) = match &node.kind {
@@ -770,7 +846,7 @@ fn obj_properties(ui: &mut Ui, graph: &mut Graph, id: NodeId, objects: &mut Obje
     };
     section(ui, "Wavefront OBJ", |ui| {
         let scene = input
-            .map(|src| graph.evaluate_node(src))
+            .map(|src| graph.models.preview(|| graph.evaluate_node(src)))
             .unwrap_or_default();
         let ready = !saving || !scene.parts.is_empty();
         if !ready {
@@ -1377,7 +1453,7 @@ fn line(ui: &mut Ui, height: f32) -> Rect {
     r
 }
 
-fn section(ui: &mut Ui, name: &str, body: impl FnOnce(&mut Ui)) {
+pub(crate) fn section(ui: &mut Ui, name: &str, body: impl FnOnce(&mut Ui)) {
     let r = line(ui, 21.);
     let response = hit(ui, r, name);
     let id = response.id;

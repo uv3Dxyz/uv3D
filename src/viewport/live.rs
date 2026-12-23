@@ -15,6 +15,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 use wgpu::*;
 use winit::platform::windows::EventLoopBuilderExtWindows;
+mod uv;
 
 const MODES: [&str; 8] = [
     "solid",

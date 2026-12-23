@@ -723,12 +723,16 @@ pub enum Kind {
     Subset,
     ApplySubset(crate::modeling::SharedVertices),
     SurfaceDeform(crate::modeling::SurfaceDeform),
+    TransferMorphs(crate::modeling::TransferMorphs),
+    TransferAttributes(crate::modeling::TransferAttributes),
     MeshDeform(crate::modeling::MeshDeform),
     Shrinkwrap(crate::modeling::Shrinkwrap),
     SelectPointPairs(crate::modeling::PointPairs),
     SplinesToPointPairs(crate::modeling::SplinePairs),
     RigidAlignment(crate::modeling::RigidAlignment),
     SoftAlignment(crate::modeling::SoftAlignment),
+    FixSymmetry(crate::modeling::FixSymmetry),
+    Uv(crate::modeling::uv::Uv),
     SmoothMesh(crate::modeling::SmoothMesh),
     LaplacianSmooth(crate::modeling::LaplacianSmooth),
     CorrectiveSmooth(crate::modeling::CorrectiveSmooth),
@@ -772,18 +776,24 @@ impl Kind {
     }
 
     pub fn deform(&self) -> bool {
-        matches!(self, Self::SurfaceDeform(_) | Self::MeshDeform(_))
-    }
-
-    pub fn smoothing(&self) -> bool {
         matches!(
             self,
-            Self::SmoothMesh(_) | Self::LaplacianSmooth(_) | Self::CorrectiveSmooth(_)
+            Self::SurfaceDeform(_) | Self::MeshDeform(_) | Self::TransferMorphs(_)
+        )
+    }
+
+    pub fn single_mesh_deform(&self) -> bool {
+        matches!(
+            self,
+            Self::SmoothMesh(_)
+                | Self::LaplacianSmooth(_)
+                | Self::CorrectiveSmooth(_)
+                | Self::FixSymmetry(_)
         )
     }
 
     pub fn weighted_deform(&self) -> bool {
-        self.deform() || matches!(self, Self::Shrinkwrap(_)) || self.smoothing()
+        self.deform() || matches!(self, Self::Shrinkwrap(_)) || self.single_mesh_deform()
     }
 
     fn allows_repeated_inputs(&self) -> bool {
@@ -812,18 +822,20 @@ impl Kind {
     pub fn transfers_attributes(&self) -> bool {
         matches!(
             self,
-            Self::Subdivision(_) | Self::JoinMesh | Self::JoinCurve
+            Self::Subdivision(_) | Self::JoinMesh | Self::JoinCurve | Self::TransferAttributes(_)
         ) || (self.masked_modifier()
             && !matches!(self, Self::Transform(_) | Self::MeshToCurve)
-            && !self.smoothing())
+            && !self.single_mesh_deform())
     }
 
     pub fn mask_domain(&self) -> Option<Element> {
         match self {
             Self::SurfaceDeform(_)
+            | Self::TransferMorphs(_)
             | Self::MeshDeform(_)
             | Self::Shrinkwrap(_)
             | Self::SoftAlignment(_)
+            | Self::FixSymmetry(_)
             | Self::SmoothMesh(_)
             | Self::LaplacianSmooth(_)
             | Self::CorrectiveSmooth(_) => Some(Element::Vertex),
@@ -856,6 +868,7 @@ impl Kind {
             self,
             Self::Transform(_)
                 | Self::MeshToCurve
+                | Self::FixSymmetry(_)
                 | Self::SmoothMesh(_)
                 | Self::LaplacianSmooth(_)
                 | Self::CorrectiveSmooth(_)
@@ -998,12 +1011,16 @@ impl Kind {
             Self::Subset => "Subset",
             Self::ApplySubset(_) => "Apply Subset",
             Self::SurfaceDeform(_) => "Surface Deform",
+            Self::TransferMorphs(_) => "Transfer Morphs",
+            Self::TransferAttributes(_) => "Transfer Attributes",
             Self::MeshDeform(_) => "Mesh Deform",
             Self::Shrinkwrap(_) => "Shrinkwrap",
             Self::SelectPointPairs(_) => "Select Point Pairs",
             Self::SplinesToPointPairs(_) => "Splines To Point Pairs",
             Self::RigidAlignment(_) => "Rigid Alignment",
             Self::SoftAlignment(_) => "Soft Alignment",
+            Self::FixSymmetry(_) => "Fix Symmetry",
+            Self::Uv(_) => "UV",
             Self::SmoothMesh(_) => "Smooth Mesh",
             Self::LaplacianSmooth(_) => "Laplacian Smooth",
             Self::CorrectiveSmooth(_) => "Corrective Smooth",
@@ -1049,12 +1066,16 @@ impl Kind {
             Self::Solidify(_) => Self::Solidify(Default::default()),
             Self::ApplySubset(_) => Self::ApplySubset(Default::default()),
             Self::SurfaceDeform(_) => Self::SurfaceDeform(Default::default()),
+            Self::TransferMorphs(_) => Self::TransferMorphs(Default::default()),
+            Self::TransferAttributes(_) => Self::TransferAttributes(Default::default()),
             Self::MeshDeform(_) => Self::MeshDeform(Default::default()),
             Self::Shrinkwrap(_) => Self::Shrinkwrap(Default::default()),
             Self::SelectPointPairs(_) => Self::SelectPointPairs(Default::default()),
             Self::SplinesToPointPairs(_) => Self::SplinesToPointPairs(Default::default()),
             Self::RigidAlignment(_) => Self::RigidAlignment(Default::default()),
             Self::SoftAlignment(_) => Self::SoftAlignment(Default::default()),
+            Self::FixSymmetry(_) => Self::FixSymmetry(Default::default()),
+            Self::Uv(_) => Self::Uv(Default::default()),
             Self::SmoothMesh(_) => Self::SmoothMesh(Default::default()),
             Self::LaplacianSmooth(_) => Self::LaplacianSmooth(Default::default()),
             Self::CorrectiveSmooth(_) => Self::CorrectiveSmooth(Default::default()),
@@ -1701,12 +1722,16 @@ impl Graph {
                 Kind::ApplySubset(_) => slots == 3,
                 // Older projects have only the three mesh inputs.
                 Kind::SurfaceDeform(s) => (3..=4).contains(&slots) && s.valid(),
+                Kind::TransferMorphs(s) => slots == 4 && s.valid(),
+                Kind::TransferAttributes(s) => slots == 1 && s.valid(),
                 Kind::MeshDeform(s) => slots == 4 && s.valid(),
                 Kind::Shrinkwrap(s) => slots == 3 && s.valid(),
                 Kind::SelectPointPairs(ref s) => slots == 2 && !node.visible && s.valid(),
                 Kind::SplinesToPointPairs(ref s) => slots == 2 && !node.visible && s.valid(),
                 Kind::RigidAlignment(_) => slots == 3,
                 Kind::SoftAlignment(s) => slots == 4 && s.valid(),
+                Kind::FixSymmetry(s) => slots == 2 && s.valid(),
+                Kind::Uv(ref s) => slots == 1 && s.valid(),
                 Kind::SmoothMesh(s) => slots == 2 && s.valid(),
                 Kind::LaplacianSmooth(s) => slots == 2 && s.valid(),
                 Kind::CorrectiveSmooth(s) => slots == 2 && s.valid(),
@@ -2226,11 +2251,15 @@ impl Graph {
                 | Kind::BoneDeform(_)
                 | Kind::BlendShape(_)
                 | Kind::Material(_)
+                | Kind::Uv(_)
+                | Kind::TransferAttributes(_)
+                | Kind::TransferMorphs(_)
                 | Kind::Subset
                 | Kind::ApplySubset(_)
                 | Kind::SurfaceDeform(_)
                 | Kind::Shrinkwrap(_)
                 | Kind::SoftAlignment(_)
+                | Kind::FixSymmetry(_)
                 | Kind::SmoothMesh(_)
                 | Kind::LaplacianSmooth(_)
                 | Kind::CorrectiveSmooth(_)
@@ -2298,11 +2327,15 @@ impl Graph {
                 | Kind::BoneDeform(_)
                 | Kind::BlendShape(_)
                 | Kind::Material(_)
+                | Kind::Uv(_)
+                | Kind::TransferAttributes(_)
+                | Kind::TransferMorphs(_)
                 | Kind::ApplySubset(_)
                 | Kind::SurfaceDeform(_)
                 | Kind::Shrinkwrap(_)
                 | Kind::RigidAlignment(_)
                 | Kind::SoftAlignment(_)
+                | Kind::FixSymmetry(_)
                 | Kind::SmoothMesh(_)
                 | Kind::LaplacianSmooth(_)
                 | Kind::CorrectiveSmooth(_)
@@ -2568,11 +2601,14 @@ impl Graph {
                 | Kind::ExtrudeCurve { .. }
                 | Kind::MeshToCurve
                 | Kind::SurfaceDeform(_)
+                | Kind::TransferMorphs(_)
                 | Kind::Shrinkwrap(_)
                 | Kind::RigidAlignment(_)
                 | Kind::SoftAlignment(_)
                 | Kind::BoneDeform(_)
                 | Kind::BlendShape(_)
+                | Kind::Uv(_)
+                | Kind::FixSymmetry(_)
                 | Kind::SmoothMesh(_)
                 | Kind::LaplacianSmooth(_)
                 | Kind::CorrectiveSmooth(_)
@@ -2582,7 +2618,7 @@ impl Graph {
                 | Kind::BridgeEdgeLoops(_) => {
                     let inputs = match node.kind {
                         Kind::BlendShape(_) => node.inputs.len() - 1,
-                        Kind::SurfaceDeform(_) | Kind::MeshDeform(_) => 3,
+                        Kind::SurfaceDeform(_) | Kind::MeshDeform(_) | Kind::TransferMorphs(_) => 3,
                         Kind::ApplySubset(_)
                         | Kind::Shrinkwrap(_)
                         | Kind::CurveToMesh { .. }
@@ -2643,7 +2679,7 @@ impl Graph {
                                 mask.as_ref().map(|m| m.as_deref()).map_err(|&e| e),
                             );
                         }
-                        Kind::SurfaceDeform(_) | Kind::MeshDeform(_) => {
+                        Kind::SurfaceDeform(_) | Kind::MeshDeform(_) | Kind::TransferMorphs(_) => {
                             let mut deform = parts.split_off(starts[2] - first);
                             let (source, target) = parts.split_at(starts[1] - first);
                             if let Ok(mask) = self.modifier_mask(node) {
@@ -2663,6 +2699,13 @@ impl Graph {
                                 Evaluation::Topology => &[],
                             };
                             self.apply_bones(node, &mut parts, preview);
+                        }
+                        Kind::Uv(ref s) => self.models.uv(id, &mut parts, s),
+                        Kind::FixSymmetry(settings) => {
+                            if let Ok(mask) = self.modifier_mask(node) {
+                                self.models
+                                    .fix_symmetry(id, &mut parts, settings, mask.as_deref());
+                            }
                         }
                         Kind::SmoothMesh(_)
                         | Kind::LaplacianSmooth(_)
@@ -2750,7 +2793,7 @@ impl Graph {
                 Kind::Material(m) => {
                     material.get_or_insert(*m);
                 }
-                Kind::JoinMesh | Kind::JoinCurve => {}
+                Kind::JoinMesh | Kind::JoinCurve | Kind::TransferAttributes(_) => {}
                 Kind::Subdivision(s) => {
                     let fields = if s.levels > 0
                         && s.method == crate::modeling::Method::CatmullClark
@@ -3252,7 +3295,7 @@ impl Graph {
     fn add_deform(&mut self, kind: Kind, selected: &[NodeId]) -> NodeId {
         let wrap = matches!(kind, Kind::Shrinkwrap(_));
         let geometry_count = match kind {
-            _ if kind.smoothing() => 1,
+            _ if kind.single_mesh_deform() => 1,
             Kind::Shrinkwrap(_) => 2,
             _ => 3,
         };
@@ -3286,8 +3329,8 @@ impl Graph {
                 break;
             }
         }
-        // Single-mesh smoothing inserts into the current branch like a Transform.
-        if kind.smoothing() {
+        // Single-mesh deformers insert into the current branch like a Transform.
+        if kind.single_mesh_deform() {
             return self.add_node(kind, inputs[0], inputs[1]);
         }
         self.add_branch(kind, inputs, geometry_count, primary)
@@ -3433,6 +3476,24 @@ impl Graph {
         };
         if kind.weighted_deform() {
             return self.add_deform(kind, selected);
+        }
+        if matches!(kind, Kind::TransferAttributes(_)) {
+            let destination = selected
+                .iter()
+                .rev()
+                .copied()
+                .find(|&id| self.get(id).is_some_and(Node::mesh));
+            let node = self.add_branch(kind, vec![destination], 1, 0);
+            for &id in selected {
+                if Some(id) != destination
+                    && self
+                        .source_node(id)
+                        .is_some_and(|n| n.attribute() || n.attribute_output())
+                {
+                    self.connect(id, node, 1);
+                }
+            }
+            return node;
         }
         if matches!(kind, Kind::ApplySubset(_)) {
             return self.add_apply_subset(kind, selected);
@@ -3618,6 +3679,7 @@ impl Graph {
             | Kind::ExtrudeCurve { .. }
             | Kind::MeshToCurve
             | Kind::SurfaceDeform(_)
+            | Kind::TransferMorphs(_)
             | Kind::MeshDeform(_)
             | Kind::SelectPointPairs(_)
             | Kind::SplinesToPointPairs(_)
@@ -3642,6 +3704,9 @@ impl Graph {
             }
             Kind::Transform(_)
             | Kind::Material(_)
+            | Kind::Uv(_)
+            | Kind::TransferAttributes(_)
+            | Kind::FixSymmetry(_)
             | Kind::SmoothMesh(_)
             | Kind::LaplacianSmooth(_)
             | Kind::CorrectiveSmooth(_)

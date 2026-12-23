@@ -123,6 +123,17 @@ fn solid_fs(input: Surface) -> @location(0) vec4f {
     let diffuse = max(dot(n,l), 0.0);
     let bounce = max(dot(n,fill), 0.0);
     let rim = pow(1.0 - saturate(dot(n,v)), 3.0);
+    // In the UV editor the two scalar channels carry per-corner UVs.
+    // Fade distant checks toward their average to suppress moiré.
+    let tile = vec2f(input.ao, input.weight) * 16.0;
+    let footprint = fwidth(tile);
+    if input.settings.z < 0. {
+        let parity = abs(fract((floor(tile.x) + floor(tile.y)) * 0.5) * 2.0);
+        let value = mix(parity, 0.5, smoothstep(0.35, 1.2, max(footprint.x, footprint.y)));
+        let checker = mix(vec3f(0.26,0.31,0.39),vec3f(0.82,0.87,0.94),value);
+        let tint = mix(checker,vec3f(1.0,0.61,0.19),0.72*saturate(input.preview.r));
+        return vec4f(tint * (0.63 + 0.4*diffuse + 0.16*bounce),1.);
+    }
     // MSAA can extrapolate slightly beyond a triangle at its boundary.
     // Only the -1 sentinel should fall back to material shading.
     if input.weight > -0.5 {

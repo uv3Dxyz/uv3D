@@ -72,7 +72,7 @@ pub(super) fn show(
             let Kind::SplinesToPointPairs(settings) = &node.kind else {
                 unreachable!()
             };
-            let scenes = graph.pair_scenes(node);
+            let scenes = graph.models.preview(|| graph.pair_scenes(node));
             let count = if surface {
                 graph
                     .models
@@ -127,6 +127,9 @@ pub(super) fn show(
                     (0.5, 1, "°"),
                 );
                 property_toggle(ui, "Prevent folds", &mut s.prevent_folds, true);
+                property_toggle(ui, "Adaptive stiffness", &mut s.adaptive_stiffness, true);
+                fields.integer(ui, "Detail passes", &mut s.detail_passes, 2, 0..=8);
+                ui.weak("Adaptive stiffness protects short edges. Extra passes refine surface detail and can pick up scan noise.");
                 if s.initial_pose {
                     ui.weak("Three or more widely spaced pairs can set the starting position, rotation and scale.");
                 }
@@ -154,8 +157,13 @@ pub(super) fn show(
     }
     let kind = &graph.get(id).unwrap().kind;
     if kind.alignment() {
-        graph.evaluate_node(id);
-        if let Some(message) = graph.models.error(id, 0) {
+        let busy = graph.models.preview(|| {
+            graph.evaluate_node(id);
+            graph.models.preview_incomplete()
+        });
+        if busy {
+            ui.weak("Computing preview…");
+        } else if let Some(message) = graph.models.error(id, 0) {
             ui.colored_label(PINK, message);
         }
     }
