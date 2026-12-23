@@ -17,10 +17,14 @@ pub(in crate::viewport) struct Cache {
     pub(super) parts: Vec<Part>,
     input: Arc<Mesh>,
     pub original: Arc<Mesh>,
-    frozen: Arc<Mesh>,
+    pub frozen: Arc<Mesh>,
     index: Arc<SculptIndex>,
     pub links: Arc<SurfaceLinks>,
     pub live: Live,
+    paint: Option<std::sync::Weak<Vec<crate::graph::SurfacePaint>>>,
+    show_sets: bool,
+    pub heat: super::display::Heat,
+    mirrors: [Arc<std::sync::OnceLock<Arc<Vec<u32>>>>; 3],
 }
 
 impl Objects {
@@ -97,17 +101,19 @@ impl Cache {
             index,
             links,
             live: LiveMesh::new(&original),
+            paint: Default::default(),
+            show_sets: false,
+            heat: Default::default(),
+            mirrors: Default::default(),
             original,
         }
     }
 
     pub fn matches(&self, scene: &Scene) -> bool {
         crate::modeling::same_geometry(&self.parts, &scene.parts)
-            && self
-                .parts
-                .iter()
-                .zip(&scene.parts)
-                .all(|(p, q)| p.material_ranges == q.material_ranges && p.owner == q.owner)
+            && self.parts.iter().zip(&scene.parts).all(|(p, q)| {
+                p.material_ranges == q.material_ranges && p.owner == q.owner && p.paint == q.paint
+            })
     }
 
     pub fn picker(&self, view: &View) -> Picker {
@@ -119,7 +125,84 @@ impl Cache {
         )
     }
 
-    pub fn preview(&self, scene: &Scene, stroke: &mut Stroke) {
+    pub fn mirror_indices(&self, axis: usize) -> Arc<Vec<u32>> {
+        self.mirrors[axis]
+            .get_or_init(|| Arc::new(crate::modeling::mirror_indices(&self.input, axis)))
+            .clone()
+    }
+
+    pub fn warm_mirror(&self, axis: usize) -> Option<std::thread::JoinHandle<()>> {
+        if self.input.vertices.len() < 100_000 || self.mirrors[axis].get().is_some() {
+            return None;
+        }
+        let target = self.mirrors[axis].clone();
+        let input = self.input.clone();
+        std::thread::Builder::new()
+            .name("Sculpt symmetry".into())
+            .spawn(move || {
+                target.get_or_init(|| Arc::new(crate::modeling::mirror_indices(&input, axis)));
+            })
+            .ok()
+    }
+
+    // Synchronize on load, undo and global mask operations. Interactive
+    // strokes update individual vertices directly in preview and finish.
+    pub fn sync_paint(&mut self, scene: &Scene, sculpt: &Sculpt, show_sets: bool) {
+        if self
+            .paint
+            .as_ref()
+            .is_some_and(|p| p.as_ptr() == Arc::as_ptr(&sculpt.paint))
+            && show_sets == self.show_sets
+        {
+            return;
+        }
+        let pristine = self.paint.is_none();
+        self.paint = Some(Arc::downgrade(&sculpt.paint));
+        self.show_sets = show_sets;
+        if pristine && sculpt.paint.is_empty() {
+            return;
+        }
+        let frozen = Arc::make_mut(&mut self.frozen);
+        let mut live = self.live.write().unwrap();
+        let mut changed = Vec::new();
+        for r in ranges(scene) {
+            let paint = sculpt.surface(&r.part.key);
+            let count = r.len(crate::graph::Element::Vertex);
+            let masks = paint
+                .filter(|p| !p.mask.empty())
+                .map(|p| p.mask.dense(count));
+            let groups = paint
+                .filter(|p| show_sets && !p.sets.empty())
+                .map(|p| p.sets.dense(r.len(crate::graph::Element::Face)));
+            let colors = (!r.part.paint.empty()).then(|| r.part.paint.dense(count));
+            for i in 0..count {
+                let v = r.first + i;
+                let mask = masks.as_ref().map_or(0., |m| m[i]);
+                let mut color = colors.as_ref().map_or([0; 4], |c| c[i]);
+                if let Some(sets) = &groups {
+                    let group = self
+                        .links
+                        .faces(v as u32)
+                        .map(|f| sets[f as usize - r.face])
+                        .find(|&g| g != 0)
+                        .unwrap_or_default();
+                    if group != 0 {
+                        color = super::group_color(group);
+                    }
+                }
+                let vertex = &mut frozen.vertices[v];
+                if vertex.weight != -1. - mask || vertex.preview != color {
+                    vertex.weight = -1. - mask;
+                    vertex.preview = color;
+                    live.mesh.vertices[v] = *vertex;
+                    changed.push(v as u32);
+                }
+            }
+        }
+        live.mark(&changed, &[]);
+    }
+
+    pub fn preview(&mut self, scene: &Scene, stroke: &mut Stroke) {
         let mut live = self.live.write().unwrap();
         let mut changed = Vec::new();
         for r in ranges(scene) {
@@ -128,16 +211,34 @@ impl Cache {
             };
             for i in part.changed.drain(..) {
                 let v = r.first + i as usize;
+                if stroke.brush.kind.paints() {
+                    let vertex = &mut live.mesh.vertices[v];
+                    *vertex = self.frozen.vertices[v];
+                    if let Some(mask) = part.mask.get(&i) {
+                        vertex.weight = -1. - mask;
+                    }
+                    if let Some(&color) = part.colors.get(&i) {
+                        vertex.preview = color;
+                    }
+                    changed.push(v as u32);
+                    continue;
+                }
                 let origin = Vec3::from(self.frozen.vertices[v].position);
                 let delta = part.deltas.get(&i).copied().unwrap_or_default();
-                let p = (origin + delta).to_array();
+                let p = (origin + delta * stroke.inputs.influence.unwrap_or(1.)).to_array();
                 if live.mesh.vertices[v].position != p {
                     live.mesh.vertices[v].position = p;
                     changed.push(v as u32);
                 }
             }
         }
-        self.refresh(&mut live, changed);
+        if stroke.brush.kind.paints() {
+            live.mark(&changed, &[]);
+        } else {
+            self.heat
+                .preview(&self.parts, &mut live.mesh, &self.frozen, &changed);
+            self.refresh(&mut live, changed);
+        }
     }
 
     // Recompute the complete area-weighted normal fan, including unchanged
@@ -195,9 +296,74 @@ impl Cache {
         drop(stroke.picker);
         let mut live = self.live.write().unwrap();
         let mut changed = Vec::new();
+        if stroke.brush.kind.paints() {
+            let frozen = Arc::make_mut(&mut self.frozen);
+            for r in ranges(scene) {
+                let Some(part) = edits.remove(&r.part.key) else {
+                    continue;
+                };
+                if part.mask.is_empty() && part.colors.is_empty() && part.sets.is_empty() {
+                    continue;
+                }
+                for &i in part.mask.keys().chain(part.colors.keys()) {
+                    let v = r.first + i as usize;
+                    if sculpt.is_some() {
+                        frozen.vertices[v] = live.mesh.vertices[v];
+                    } else {
+                        live.mesh.vertices[v] = frozen.vertices[v];
+                    }
+                    changed.push(v as u32);
+                }
+                if let Some(s) = &mut sculpt {
+                    let p = s.surface_mut(&r.part.key);
+                    for (i, w) in part.mask {
+                        p.mask.set(i, w);
+                    }
+                    for (f, set) in part.sets {
+                        p.sets.set(f, set);
+                    }
+                    if stroke.brush.kind == super::BrushKind::FaceSet {
+                        // Only the incident face fans can change color on release.
+                        for &i in part.colors.keys() {
+                            let v = r.first + i as usize;
+                            let color = self
+                                .links
+                                .faces(v as u32)
+                                .map(|f| p.sets.get(f - r.face as u32))
+                                .find(|&g| g != 0)
+                                .map_or_else(|| r.part.paint.get(i), super::group_color);
+                            frozen.vertices[v].preview = color;
+                            live.mesh.vertices[v].preview = color;
+                        }
+                    }
+                    if stroke.brush.kind.color() {
+                        if p.colors.empty() {
+                            p.colors = r.part.paint.clone();
+                        }
+                        for (i, color) in part.colors {
+                            p.colors.set(i, color);
+                        }
+                    }
+                }
+            }
+            if let Some(s) = sculpt {
+                self.paint = Some(Arc::downgrade(&s.paint));
+                for part in &mut scene.parts {
+                    if let Some(p) = s.surface(&part.key)
+                        && !p.colors.empty()
+                    {
+                        part.paint = p.colors.clone();
+                    }
+                }
+                self.parts.clone_from(&scene.parts);
+            }
+            live.mark(&changed, &[]);
+            return;
+        }
         if let Some(s) = &sculpt {
             s.strip(&mut scene.parts);
         }
+        let mut measure = self.heat.stop_preview();
         for r in ranges(scene) {
             let Some(part) = edits.remove(&r.part.key) else {
                 continue;
@@ -220,12 +386,25 @@ impl Cache {
             for (i, d) in deltas {
                 let v = r.first + i as usize;
                 let p = (Vec3::from(self.input.vertices[v].position) + d).to_array();
+                if self.heat.ready() && live.mesh.vertices[v].position != p {
+                    measure.push(v as u32);
+                }
                 live.mesh.vertices[v].position = p;
                 changed.push(v as u32);
             }
         }
+        if sculpt.is_some() && !measure.is_empty() {
+            measure.sort_unstable();
+            measure.dedup();
+            // Only outstanding measurements need to be flushed on release.
+            measure.retain(|&v| {
+                live.mesh.vertices[v as usize].position != self.frozen.vertices[v as usize].position
+            });
+            self.heat.update(&self.parts, &mut live.mesh, &measure);
+        }
         let (vertices, faces) = self.refresh(&mut live, changed);
         if let Some(s) = sculpt {
+            self.heat.record(&vertices);
             s.apply(&mut scene.parts);
             self.parts.clone_from(&scene.parts);
             if !vertices.is_empty() {

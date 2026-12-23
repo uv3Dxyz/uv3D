@@ -1,6 +1,6 @@
 [package]
 name = "uv3d"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.95"
 
@@ -10,6 +10,7 @@ bytemuck = { version = "1.25", features = ["derive"] }
 eframe = { version = "0.38", default-features = false, features = ["clipboard", "default_fonts", "wgpu_no_default_features", "x11", "wayland"] }
 glam = { version = "0.30", features = ["serde"] }
 itoa = "1"
+image = { version = "0.25", default-features = false, features = ["png"] }
 rfd = "0.16"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }

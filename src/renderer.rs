@@ -19,6 +19,16 @@ use crate::{
 
 pub const SAMPLES: u16 = 4;
 pub const DEPTH_BITS: u8 = 32;
+mod matcap;
+pub use matcap::MatCap;
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Shading {
+    pub matcap: MatCap,
+    pub flip: bool,
+    pub deviation: f32,
+    pub reference: Option<([u8; 3], f32)>,
+}
 
 // Keep the ordinary vertex budget. Face attributes and UV seams can expand
 // one vertex into several corners, so request room for those buffers too.
@@ -45,6 +55,8 @@ struct Uniforms {
     inverse: [[f32; 4]; 4],
     eye: [f32; 4],
     settings: [f32; 4],
+    shading: [f32; 4],
+    tint: [f32; 4],
 }
 
 #[repr(C)]
@@ -93,7 +105,15 @@ pub fn paint(
     mesh: Arc<Mesh>,
     display: Display<'_>,
 ) {
-    paint_live(painter, rect, scene, mesh, display, None);
+    paint_live(
+        painter,
+        rect,
+        scene,
+        mesh,
+        display,
+        None,
+        Shading::default(),
+    );
 }
 
 pub fn paint_live(
@@ -103,6 +123,7 @@ pub fn paint_live(
     mesh: Arc<Mesh>,
     display: Display<'_>,
     live: Option<Live>,
+    shading: Shading,
 ) {
     let Display {
         view_proj,
@@ -115,6 +136,16 @@ pub fn paint_live(
         domain,
     } = display;
     let uniforms = Uniforms {
+        shading: [
+            shading.matcap as u8 as f32,
+            if shading.flip { -1. } else { 1. },
+            shading.deviation,
+            f32::from(shading.reference.is_some()),
+        ],
+        tint: shading.reference.map_or([0.; 4], |(rgb, a)| {
+            let [r, g, b] = rgb.map(|c| c as f32 / 255.);
+            [r, g, b, a]
+        }),
         view_proj: view_proj.to_cols_array_2d(),
         inverse: view_proj.inverse().to_cols_array_2d(),
         eye: eye.extend(if xray { 0.42 } else { 1. }).to_array(),
@@ -524,6 +555,8 @@ struct OverlayPipelines {
 }
 
 struct Renderer {
+    maps: matcap::Maps,
+    reset_depth: RenderPipeline,
     background: RenderPipeline,
     depth: RenderPipeline,
     solid: RenderPipeline,
@@ -548,6 +581,7 @@ fn part_bindings(
     layout: &BindGroupLayout,
     uniforms: &Buffer,
     count: usize,
+    maps: &matcap::Maps,
 ) -> (Buffer, BindGroup) {
     let parts = device.create_buffer(&BufferDescriptor {
         label: Some("Mesh transforms and materials"),
@@ -559,6 +593,14 @@ fn part_bindings(
         label: Some("Viewport bindings"),
         layout,
         entries: &[
+            BindGroupEntry {
+                binding: 2,
+                resource: BindingResource::TextureView(&maps.view),
+            },
+            BindGroupEntry {
+                binding: 3,
+                resource: BindingResource::Sampler(&maps.sampler),
+            },
             BindGroupEntry {
                 binding: 0,
                 resource: uniforms.as_entire_binding(),
@@ -572,14 +614,14 @@ fn part_bindings(
     (parts, group)
 }
 
-fn view_buffers(device: &Device, layout: &BindGroupLayout) -> ViewBuffers {
+fn view_buffers(device: &Device, layout: &BindGroupLayout, maps: &matcap::Maps) -> ViewBuffers {
     let uniforms = device.create_buffer(&BufferDescriptor {
         label: Some("Viewport uniforms"),
         size: size_of::<Uniforms>() as u64,
         usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-    let (parts, group) = part_bindings(device, layout, &uniforms, 1);
+    let (parts, group) = part_bindings(device, layout, &uniforms, 1, maps);
     ViewBuffers {
         uniforms,
         parts,
@@ -595,6 +637,22 @@ pub fn install(state: &RenderState) {
     let bindings = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
         label: Some("Viewport bindings"),
         entries: &[
+            BindGroupLayoutEntry {
+                binding: 2,
+                visibility: ShaderStages::FRAGMENT,
+                ty: BindingType::Texture {
+                    sample_type: TextureSampleType::Float { filterable: true },
+                    view_dimension: TextureViewDimension::D2Array,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            BindGroupLayoutEntry {
+                binding: 3,
+                visibility: ShaderStages::FRAGMENT,
+                ty: BindingType::Sampler(SamplerBindingType::Filtering),
+                count: None,
+            },
             BindGroupLayoutEntry {
                 binding: 0,
                 visibility: ShaderStages::VERTEX_FRAGMENT,
@@ -625,6 +683,7 @@ pub fn install(state: &RenderState) {
     #[derive(PartialEq)]
     enum Pass {
         Background,
+        ResetDepth,
         Depth,
         Solid,
         Wire,
@@ -635,10 +694,10 @@ pub fn install(state: &RenderState) {
     }
 
     let pipeline = |vertex, fragment, pass: Pass, hidden: bool| {
-        let background = pass == Pass::Background;
+        let background = matches!(pass, Pass::Background | Pass::ResetDepth);
         let solid = matches!(pass, Pass::Solid | Pass::Depth);
         let mut target: ColorTargetState = state.target_format.into();
-        if pass == Pass::Depth {
+        if matches!(pass, Pass::Depth | Pass::ResetDepth) {
             target.write_mask = ColorWrites::empty();
         } else if hidden {
             target.blend = Some(BlendState {
@@ -695,8 +754,10 @@ pub fn install(state: &RenderState) {
             },
             depth_stencil: Some(DepthStencilState {
                 format: TextureFormat::Depth32Float,
-                depth_write_enabled: Some(solid),
-                depth_compare: Some(if hidden {
+                depth_write_enabled: Some(solid || pass == Pass::ResetDepth),
+                depth_compare: Some(if pass == Pass::ResetDepth {
+                    CompareFunction::Always
+                } else if hidden {
                     CompareFunction::Greater
                 } else {
                     CompareFunction::LessEqual
@@ -728,6 +789,8 @@ pub fn install(state: &RenderState) {
         selected_edges: pipeline("edge_vs", "edge_fs", Pass::SelectedEdges, hidden),
     };
     let renderer = Renderer {
+        maps: matcap::Maps::new(state),
+        reset_depth: pipeline("screen_vs", "background_fs", Pass::ResetDepth, false),
         background: pipeline("screen_vs", "background_fs", Pass::Background, false),
         depth: pipeline("depth_vs", "depth_fs", Pass::Depth, false),
         solid: pipeline("mesh_vs", "solid_fs", Pass::Solid, false),
@@ -754,9 +817,11 @@ impl egui_wgpu::CallbackTrait for Draw {
         shared.prepared += 1;
         self.slot.store(slot, Ordering::Relaxed);
         if slot == shared.views.len() {
-            shared
-                .views
-                .push(view_buffers(device, &shared.solid.get_bind_group_layout(0)));
+            shared.views.push(view_buffers(
+                device,
+                &shared.solid.get_bind_group_layout(0),
+                &shared.maps,
+            ));
         }
         let renderer = &mut shared.views[slot];
         queue.write_buffer(&renderer.uniforms, 0, bytemuck::bytes_of(&self.uniforms));
@@ -768,6 +833,7 @@ impl egui_wgpu::CallbackTrait for Draw {
                     &shared.solid.get_bind_group_layout(0),
                     &renderer.uniforms,
                     self.parts.len(),
+                    &shared.maps,
                 );
             }
             queue.write_buffer(&renderer.parts, 0, bytes);
@@ -828,16 +894,24 @@ impl egui_wgpu::CallbackTrait for Draw {
     ) {
         let renderer = resources.get::<Renderer>().unwrap();
         let view = &renderer.views[self.slot.load(Ordering::Relaxed)];
-        pass.set_pipeline(&renderer.background);
         pass.set_bind_group(0, &view.group, &[]);
-        pass.draw(0..3, 0..1);
+        let overlay = self.uniforms.shading[3] > 0.;
+        if !overlay || self.xray {
+            // X-ray reference has its own depth, restricted to this panel.
+            pass.set_pipeline(if overlay {
+                &renderer.reset_depth
+            } else {
+                &renderer.background
+            });
+            pass.draw(0..3, 0..1);
+        }
         if self.parts.is_empty() || self.mesh.vertices.is_empty() {
             return;
         }
         let mesh = view.mesh.as_ref().unwrap();
         pass.set_vertex_buffer(0, mesh.vertices.slice(..));
         pass.set_index_buffer(mesh.triangles.slice(..), IndexFormat::Uint32);
-        if self.xray {
+        if self.xray || overlay {
             // Resolve the nearest surface before blending it over the grid.
             // This keeps opacity independent of triangle submission order.
             pass.set_pipeline(&renderer.depth);
@@ -851,6 +925,9 @@ impl egui_wgpu::CallbackTrait for Draw {
         }
         pass.set_pipeline(&renderer.solid);
         pass.draw_indexed(0..mesh.triangle_indices, 0, 0..1);
+        if overlay {
+            return;
+        }
         if self.outline {
             pass.set_pipeline(&renderer.outline);
             pass.draw_indexed(0..mesh.triangle_indices, 0, 0..1);

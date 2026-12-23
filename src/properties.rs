@@ -5,6 +5,7 @@ mod weights;
 pub(crate) use attributes::value_popup;
 mod curve;
 mod modeling;
+mod sculpt;
 mod splines;
 use eframe::egui::*;
 use std::ops::RangeInclusive;
@@ -808,9 +809,30 @@ fn sculpt_properties(
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = vec2(4., 4.);
                 ui.spacing_mut().button_padding.x = 5.;
-                ui.horizontal_wrapped(|ui| brush.sculpt_tools(ui));
+                ui.horizontal_wrapped(|ui| brush.sculpt_tools(ui, &mut objects.library, id));
             });
         brush_properties(ui, fields, brush, AttributeType::Float);
+        if brush.kind == BrushKind::Mask {
+            sculpt::mask_tools(ui, brush);
+        }
+        if brush.kind.color() {
+            let rect = property(ui, "Paint color");
+            ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
+                ui.color_edit_button_srgb(&mut brush.tip.color);
+            });
+        }
+        if brush.kind == BrushKind::MirrorClone {
+            filter_choice(ui, "Mirror axis", &mut brush.tip.axis, &[0, 1, 2], |i| {
+                ["X", "Y", "Z"][i]
+            });
+        }
+        if brush.kind == BrushKind::FaceSet {
+            let rect = property(ui, "Face set");
+            ui.place(
+                rect,
+                DragValue::new(&mut brush.tip.group).range(1..=u16::MAX),
+            );
+        }
         let inputs = &graph.get(id).unwrap().inputs;
         let reference = inputs[1].and_then(|source| graph.get(source));
         let source = inputs[2].and_then(|source| graph.get(source));
@@ -834,7 +856,7 @@ fn sculpt_properties(
         if brush.kind.clones() {
             property_toggle(ui, "Copy positions", &mut brush.clone_positions, false);
         }
-        if brush.kind.projects() {
+        if brush.kind.projects() || brush.kind == BrushKind::SceneProject {
             fields.distance(
                 ui,
                 "Max distance",
@@ -862,13 +884,17 @@ fn sculpt_properties(
                 let count = sculpt.count();
                 ui.label(format!("{count} sculpted vertices"));
                 if ui
-                    .add_enabled(count > 0, Button::new("Clear sculpt"))
+                    .add_enabled(count > 0 && !sculpt.layers().iter().any(|l|l.locked), Button::new("Clear sculpt"))
+                    .on_hover_text("Clear all displacement layers. Masks, colors and face sets are kept.")
                     .clicked()
                 {
+                    let paint = sculpt.paint.clone();
                     *sculpt = Default::default();
+                    sculpt.paint = paint;
                 }
             });
     });
+    sculpt::panels(ui, graph, objects, id, fields);
 }
 
 fn brush_properties(

@@ -13,6 +13,19 @@ pub(crate) struct SculptReference {
 }
 
 impl SculptReference {
+    pub fn display(&self) -> (crate::graph::Scene, Arc<Mesh>) {
+        (
+            crate::graph::Scene {
+                parts: self.parts.clone(),
+            },
+            self.mesh.clone(),
+        )
+    }
+    pub fn deviation(&self, point: Vec3) -> f32 {
+        self.tree
+            .get()
+            .map_or(0., |tree| tree.deviation(point, |i| self.triangle(i)))
+    }
     pub fn new(parts: Vec<Part>) -> Result<Self, &'static str> {
         let mesh = deform::evaluated(&parts);
         let positions = deform::world(&mesh, &parts)?;

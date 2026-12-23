@@ -434,7 +434,9 @@ All parts share one mirror plane. The node matches opposite sides within a centr
 
 Select a mesh and use **Tab → Sculpt** in the Node Editor. The new node opens in **Sculpt Mode** and previews its own output. Press **Tab** over the viewport to switch between Sculpt and Object modes. You can also choose a mode from the viewport header.
 
-Choose a brush from the viewport brush menu or the buttons in Node Properties. Strokes follow connected faces.
+Press **B** over the viewport to browse all 74 brushes. Use a family tab or search by name, then click a thumbnail or press **Enter** for the first match. Search recognizes Wrap names such as **Relax**, **Move** and **Sculpt** for **Smooth**, **Grab** and **Draw**. Hover for a tool description. Click the star or right-click a thumbnail to add it to **Favorites**. The project saves favorites and custom presets. The viewport brush button and **More brushes…** in Node Properties open the same library.
+
+The thumbnails illustrate the stroke shape on a sample surface. A preset's strength, falloff, tip image and paint color affect its preview. Results on your mesh also depend on local topology, masks, the view angle and any connected reference.
 
 | Brush | Drag | Ctrl + drag |
 |---|---|---|
@@ -453,16 +455,55 @@ Choose a brush from the viewport brush menu or the buttons in Node Properties. S
 | **Project** | Move vertices onto the reference surface | Same |
 | **CloneProject** | Clone a patch and project it onto the reference in one stroke | Same |
 
-- Hold **Shift** before dragging to temporarily smooth with any brush.
+- Hold **Shift** before dragging with a geometry brush to temporarily smooth. With **Mask**, Shift softens the mask.
 - Use **F** for radius, **Shift+F** for strength, or **[** and **]** to resize the brush. The viewport and Node Properties both offer **X**, **Y** and **Z** symmetry and a **Falloff** curve.
-- Release to commit one stroke. **Esc** or right-click cancels a stroke. **Ctrl+Z** undoes a stroke and **Clear sculpt** removes all edits on this node.
+- Release to commit one stroke. **Esc** or right-click cancels a stroke. **Ctrl+Z** undoes a stroke. **Clear sculpt** resets displacement layers when all are unlocked. It keeps masks, face sets and colors.
 - Paint and Sculpt wait for a background mesh calculation to finish before accepting new strokes. If the view or input geometry changes during a stroke, the stroke is canceled.
 
 Sculpt moves existing vertices. Add **Subdivision** before Sculpt for finer detail, especially on a cube. The project saves vertex offsets on the Sculpt node. If the input source, join path or topology changes, incompatible edits stay inactive until the matching input returns.
 
 On large meshes, **Preparing brush geometry** appears while uv3D builds the picking and reference indexes in the background. You can navigate during setup. Starting a stroke immediately can briefly wait for the index. Subsequent strokes reuse it across camera changes and mirrored views.
 
-The viewport updates the affected patch at full resolution. A wide brush, zooming far out or enabling several symmetry axes can cover many more vertices per stroke. Zoom in or reduce the radius with **[** for finer, faster adjustments. See the [large-mesh measurements](PERFORMANCE.md#sculpting-millions-of-vertices) for all 14 brushes.
+The viewport updates the affected patch at full resolution. A wide brush, zooming far out or enabling several symmetry axes can cover many more vertices per stroke. Zoom in or reduce the radius with **[** for finer, faster adjustments. See the [large-mesh measurements](PERFORMANCE.md#sculpting-millions-of-vertices) for results across all 74 brushes.
+
+### MatCaps and reference overlays
+
+Click the shaded sphere in the viewport toolbar or open **Viewport shading** in Node Properties. Choose **Material** to use the scene materials, or choose **Porcelain**, **Clay**, **Graphite**, **Copper**, **Pearl** or **Chrome** for view-relative lighting. **Flip lighting** moves highlights to the opposite side. These controls affect the Sculpt viewport only.
+
+Connect a mesh to the second Sculpt input, **Reference**. Enable **Show reference** to draw it over your sculpt. Set the tint and opacity, then enable **X-ray** to see it through the working mesh. The overlay leaves the working surface available for picking and sculpting.
+
+**Surface deviation** colors each sculpt vertex by its distance to the nearest reference triangle. Green indicates a match. Orange is in front of that triangle and blue is behind it, according to its winding. Set **Full color at ±** in world units. Inconsistent reference normals can reverse the colors locally. The first measurement runs in the background on large meshes. During a wide stroke, the colors may follow the geometry by a few frames. Release finishes any outstanding measurements.
+
+### Masks, face sets and layers
+
+- Press **M** to paint protection. Darker vertices move less. **Ctrl** erases, **Shift** softens, **Alt+M** clears and **Ctrl+I** inverts.
+- In the Mask brush settings, select **Box** or **Lasso** and drag to outline a region. **Feather** softens the inside edge in screen pixels. **Linear** and **Radial** fade from full protection at the start to zero at the end of the drag. Choose **Add**, **Subtract**, **Replace** or **Intersect** and adjust **Strength**. The shape applies on release to projected vertices in the viewport. It reaches through the mesh. **Front faces only** filters by normal direction, so a hidden surface facing the camera may still receive the mask.
+- Use **Masking** to fill, grow, shrink, soften or sharpen a mask. **Filter passes** controls the number of iterations. **Mask by geometry** replaces the mask using cavities, ridges, unsigned curvature or open boundaries. For curvature masks, raise **Threshold** to ignore gentle bends and adjust **Contrast** to strengthen the result. **From attribute…** copies a matching scalar vertex field, clamped to 0–1.
+- **Face Set Paint** assigns a numbered group to polygons. Ctrl removes assignments. The group overlay appears while this brush is active. **Mask this set** protects the vertices of the chosen group. Invert that mask to work inside the group.
+- **New layer** adds a displacement layer above the active one. Select a row to rename it or adjust its strength. Visibility, locking, duplication, reordering and clearing are independent. Negative strength reverses displacement. **Merge down** combines two visible, unlocked layers at their current strengths. Masks and paint belong to the Sculpt node and are shared across its layers.
+- **Erase** removes the active layer's contribution. **Erase Displacement** removes its normal component. **Smear Displacement** pulls detail from a neighboring vertex. These operate on the active layer at the current resolution. The **Layer** brush builds toward a specified height on that layer.
+
+### Custom brushes
+
+Start with a brush and adjust radius, strength, falloff and symmetry. Under **Custom brush**, choose a stroke method for a stamping tool. **Freehand** follows the pointer, **Line** previews a straight stroke, **Drag Dot** moves one stamp and **Anchored** keeps its center fixed while you drag to resize and rotate. Grab and cloth tools have their own drag behavior.
+
+**Spacing** is a percentage of tip diameter. Zero gives continuous strokes. **Stabilize** sets the trailing distance in pixels. **Pen radius** and **Pen strength** respond to pressure when the input device supplies it. **Load PNG tip** uses brightness multiplied by opacity, with white giving full influence. Use angle, scale, tiling and stroke direction to adjust the tip.
+
+**Hardness** widens the full-strength center of tips that use the falloff curve. **Grazing fade** softens strokes on surfaces viewed nearly edge-on. **Protect open edges** pins boundary vertices. Leave this off when using the boundary brushes. Cloth brushes expose **Stiffness** to control how strongly they preserve edge lengths. **Height** controls buildup or groove depth on brushes such as Draw, Clay Strips and Crease.
+
+Give the brush a name and choose **Save as new**. Project brushes appear at the top of the **B** palette. Use **Update** to overwrite a preset or **Save as new** to make a variation. **Export** and **Import** share settings and the embedded tip between projects in uv3D's `.uvbrush` format. A Blender `.blend` brush library requires recreating its settings and exporting its brush tip as a PNG.
+
+### Additional brush families
+
+| Family | What to try |
+|---|---|
+| Shape | Draw Sharp, Clay, Clay Thumb, Blob, Crease Sharp, Fill, Scrape Multiplane, Plateau and Trim build volumes or refine edges. Density redistributes existing vertices and preserves vertex count. |
+| Deform | Try Grab 2D, Grab Silhouette, Elastic Grab, Elastic Snake Hook, Pull, Thumb, Nudge, Pose or Twist. Relax Slide and Relax Pinch redistribute vertices along the surface. Boundary tools need an open edge within reach. |
+| Wrap | Move Surface and Relax Surface slide over connected triangles. Mirror Clone finds corresponding vertices across a local axis using the input topology. Relax Project and Move Project combine smoothing or dragging with projection onto Reference. Scene Project uses other visible meshes. |
+| Cloth | Grab, planar and random grab, drag, push, inflate, expand, pinch, folds, stretch, bend and boundary variants solve local edge-length constraints with the surrounding mesh pinned. They work on the existing mesh without a scene-wide cloth simulation or collisions. |
+| Color | Use hard, soft, pressure or square tips, Paint Blend, Airbrush, the Blend variants, Blur, Sharpen and Smear. Ctrl removes color. The project stores vertex colors and displays them in Object Mode. Standard OBJ export omits this paint. |
+
+These are native uv3D tools for fixed-topology meshes. Dynamic topology, multiresolution subdivision grids and Blender's brush file format are outside this workflow.
 
 ### Using a reference mesh
 

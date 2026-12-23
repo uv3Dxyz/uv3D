@@ -22,6 +22,9 @@ fn ring_edges(ring: &[u32]) -> impl Iterator<Item = (u32, u32)> + '_ {
 }
 
 impl Mapping {
+    pub(super) fn indices(self) -> Vec<u32> {
+        self.vertices
+    }
     pub(super) fn build(mesh: &Mesh, rest: &[Vec3], axis: usize) -> Self {
         let faces = &mesh.faces;
         let mut map = Self {

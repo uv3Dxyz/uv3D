@@ -56,6 +56,10 @@ pub struct Objects {
     // display on edits without copying an otherwise unshared selection.
     pub(super) editing: BTreeMap<NodeId, Arc<Edit>>,
     pub brushes: BTreeMap<NodeId, Brush>,
+    #[serde(default)]
+    pub library: super::sculpt::Library,
+    #[serde(default)]
+    pub sculpt_display: super::sculpt::SculptDisplay,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub typed_values: BTreeMap<NodeId, (AttributeType, Value)>,
     #[serde(skip)]
@@ -106,6 +110,8 @@ pub struct SavedTools {
     snapping: Snapping,
     overlays: [bool; 4],
     brushes: BTreeMap<NodeId, Brush>,
+    library: super::sculpt::Library,
+    sculpt_display: super::sculpt::SculptDisplay,
     typed_values: BTreeMap<NodeId, (AttributeType, Value)>,
 }
 
@@ -123,12 +129,16 @@ impl SavedTools {
             snapping: tools.snapping,
             overlays: tools.overlays.flags(),
             brushes: tools.brushes.clone(),
+            library: tools.library.clone(),
+            sculpt_display: tools.sculpt_display,
             typed_values: tools.typed_values.clone(),
         }
     }
 
     pub fn matches(&self, tools: &Objects) -> bool {
         self.typed_values == tools.typed_values
+            && self.library == tools.library
+            && self.sculpt_display == tools.sculpt_display
             && self.selection == tools.selection
             && self.settings == tools.settings
             && self.snapping == tools.snapping
@@ -228,13 +238,9 @@ impl Objects {
             .typed_values
             .values()
             .any(|(t, v)| !v.matches(*t) || !v.finite())
-            || self.brushes.values().any(|b| {
-                !b.weight.is_finite()
-                    || !(0.0..=1.).contains(&b.strength)
-                    || !(2.0..=300.).contains(&b.radius)
-                    || !(0.0..=1e9).contains(&b.project_distance)
-                    || !b.falloff.valid()
-            })
+            || self.brushes.values().any(|b| !b.valid())
+            || !self.library.valid()
+            || !self.sculpt_display.valid()
         {
             return Err("Invalid paint settings.");
         }
@@ -253,6 +259,7 @@ impl Objects {
                     .get(*id)
                     .is_some_and(|n| matches!(n.kind, Kind::Sculpt(_)))
         });
+        self.library.retain(&self.brushes);
         self.typed_values
             .retain(|id, _| graph.attribute(*id).is_some());
         if self.brushes.is_empty() {

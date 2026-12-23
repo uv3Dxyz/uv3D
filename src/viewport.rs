@@ -19,6 +19,8 @@ mod pairs;
 mod pick;
 pub(crate) mod proportional;
 mod sculpt;
+pub(crate) use sculpt::StrokeMethod;
+pub(crate) use sculpt::masking;
 mod selection;
 mod smooth;
 mod snap;
@@ -581,15 +583,47 @@ impl Viewport {
             objects.prepare_sculpt(&scene, s, press, ui.ctx());
         }
         if let Some(id) = sculpt
+            && objects.sculpt.is_none()
+            && let Some(cache) = &mut objects.sculpt_cache
+            && let Kind::Sculpt(s) = &graph.get(id).unwrap().kind
+        {
+            cache.sync_paint(&scene, s, objects.brushes[&id].kind == BrushKind::FaceSet);
+        }
+        if let Some(id) = sculpt
             && owns_tools
             && objects.sculpt.is_none()
             && let Some(cache) = &objects.sculpt_cache
             && !ui.input(|i| i.pointer.primary_pressed())
         {
-            objects
-                .sculpt_inputs
-                .prepare(graph, id, objects.brushes[&id].kind, cache, ui.ctx());
+            objects.sculpt_inputs.prepare(
+                graph,
+                id,
+                objects.brushes[&id],
+                cache,
+                objects.sculpt_display.needs_reference(),
+                ui.ctx(),
+            );
         }
+        let lighting = objects.sculpt_display;
+        let reference = sculpt
+            .filter(|_| lighting.needs_reference())
+            .and_then(|id| objects.sculpt_inputs.overlay(graph, id));
+        if let Some(cache) = &mut objects.sculpt_cache
+            && objects.sculpt.is_none()
+        {
+            cache.heat.sync(
+                reference.clone().filter(|_| lighting.deviation),
+                &scene.parts,
+                &mut cache.frozen,
+                &cache.live,
+                ui.ctx(),
+            );
+        }
+        let measured = reference.is_some()
+            && objects
+                .sculpt_cache
+                .as_ref()
+                .is_some_and(|c| c.heat.ready());
         if sculpt.is_some() && objects.preparing_sculpt() {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(16));
@@ -607,6 +641,13 @@ impl Viewport {
             filter_id.is_none()
                 && objects.interact(&response, &self.view(body), &mut scene, graph, selected)
         };
+        if objects.sculpt.is_some()
+            && let Some(cache) = &mut objects.sculpt_cache
+        {
+            cache
+                .heat
+                .tick(&scene.parts, &cache.frozen, &cache.live, ui.ctx());
+        }
         if !interacting && response.dragged_by(PointerButton::Middle) {
             if ui.input(|i| i.modifiers.shift) {
                 let (right, up, _) = self.axes();
@@ -687,7 +728,45 @@ impl Viewport {
                     }),
             },
             live,
+            if sculpt.is_some() {
+                lighting.shading(measured)
+            } else {
+                Default::default()
+            },
         );
+        if let Some(surface) = &reference {
+            if lighting.show && lighting.opacity > 0. {
+                let (ref_scene, ref_mesh) = surface.display();
+                renderer::paint_live(
+                    &p,
+                    body,
+                    &ref_scene,
+                    ref_mesh,
+                    renderer::Display {
+                        view_proj: view.vp,
+                        eye,
+                        grid: false,
+                        xray: lighting.xray,
+                        wire: false,
+                        selected: &[],
+                        edit: None,
+                        domain: None,
+                    },
+                    None,
+                    renderer::Shading {
+                        reference: Some((lighting.tint, lighting.opacity)),
+                        ..Default::default()
+                    },
+                );
+            }
+            if lighting.deviation {
+                lighting.legend(&p, body, measured);
+                if !measured {
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(32));
+                }
+            }
+        }
         if owns_tools && filter_id.is_none() && sculpt.is_none() {
             objects.overlay(&p, response.id, &view, &scene, selected, graph);
         }
@@ -724,19 +803,35 @@ impl Viewport {
                 brush.menu(ui, menus, a, painting, &mut objects.typed_values, id);
                 a.data_type
             } else {
-                brush.sculpt_menu(ui, menus);
+                let shortcut = owns_tools
+                    && objects.sculpt.is_none()
+                    && objects.adjustment.is_none()
+                    && paint::over_canvas(&response)
+                    && !ui.ctx().egui_wants_keyboard_input()
+                    && ui.input(|i| pressed_once(i, Key::B, Modifiers::NONE));
+                brush.sculpt_menu(ui, menus, shortcut, &mut objects.library, id);
+                // Sculpt replaces the edit-mode X-ray control in the shading
+                // cluster. In compact panels, put it next to brush settings.
+                let center = if small {
+                    menus + vec2(if body.width() >= 311. { 317. } else { 190. }, 0.)
+                } else {
+                    pos(110.)
+                };
+                objects
+                    .sculpt_display
+                    .menu(ui, center, graph.get(id).unwrap().inputs[1].is_some());
                 crate::graph::AttributeType::Float
             };
             if owns_tools && let Some(control) = &objects.adjustment {
                 control.show(&p, *brush);
             } else if owns_tools && painting && objects.pie.is_none() {
-                let brush = objects
-                    .sculpt
-                    .as_ref()
-                    .map_or(*brush, |stroke| stroke.brush);
+                let (brush, contact) = objects.sculpt.as_ref().map_or((*brush, None), |stroke| {
+                    let (brush, center) = stroke.guide(&p);
+                    (brush, Some(center))
+                });
                 if brush.symmetry.contains(&true)
                     && (paint::over_canvas(&response) || objects.busy())
-                    && let Some(pos) = ui.ctx().pointer_interact_pos()
+                    && let Some(pos) = contact.or_else(|| ui.ctx().pointer_interact_pos())
                     && let Some(hit) = if let Some(cache) = &objects.sculpt_cache {
                         cache.picker(&view).surface(pos)
                     } else if sculpt.is_some() {
@@ -747,7 +842,14 @@ impl Viewport {
                 {
                     brush.mirror_cursors(&p, &scene, &view, hit);
                 }
-                brush.cursor(&p, &response, data_type, objects.busy(), sculpt.is_some());
+                brush.cursor(
+                    &p,
+                    &response,
+                    data_type,
+                    objects.busy(),
+                    sculpt.is_some(),
+                    contact,
+                );
             }
         } else if filter_id.is_some() {
             label(

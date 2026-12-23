@@ -16,8 +16,9 @@ pub(crate) fn sculpt_grid(studio: &mut Studio) -> NodeId {
     for j in 0..=N {
         for i in 0..=N {
             let a = positions.len() as u32;
-            let x = i as f32 * 0.008 - 5.8;
-            let z = j as f32 * 0.008 - 5.8;
+            // Center the seam between the middle columns for Mirror Clone.
+            let x = (i as f32 - N as f32 * 0.5) * 0.008;
+            let z = (j as f32 - N as f32 * 0.5) * 0.008;
             positions.push([x, 0.02 * (x * 25.).sin() * (z * 16.).cos(), z]);
             if i < N && j < N {
                 faces.push(smallvec::smallvec![a, a + 1, a + N + 2, a + N + 1]);

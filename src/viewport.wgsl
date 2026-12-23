@@ -3,6 +3,8 @@ struct Uniforms {
     inverse: mat4x4f,
     eye: vec4f, // camera position or orthographic view direction, surface opacity
     settings: vec4f, // grid, wire, NDC units per UI point
+    shading: vec4f, // MatCap layer, horizontal sign, deviation range, reference pass
+    tint: vec4f,
 }
 
 struct Part {
@@ -14,6 +16,8 @@ struct Part {
 }
 @group(0) @binding(0) var<uniform> scene: Uniforms;
 @group(0) @binding(1) var<storage, read> parts: array<Part>;
+@group(0) @binding(2) var captures: texture_2d_array<f32>;
+@group(0) @binding(3) var capture_filter: sampler;
 
 struct Screen {
     @builtin(position) clip: vec4f,
@@ -78,14 +82,15 @@ struct Surface {
     @location(4) @interpolate(flat) settings: vec3f,
     @location(5) weight: f32,
     @location(6) preview: vec4f,
+    @location(7) deviation: f32,
 }
 
 @vertex
-fn mesh_vs(@location(0) position: vec3f, @location(1) normal: vec3f, @location(2) ao: f32, @location(3) part_index: u32, @location(5) weight: f32, @location(6) preview: vec4f) -> Surface {
+fn mesh_vs(@location(0) position: vec3f, @location(1) normal: vec3f, @location(2) ao: f32, @location(3) part_index: u32, @location(4) selection: u32, @location(5) weight: f32, @location(6) preview: vec4f) -> Surface {
     let part = parts[part_index];
     let world = part.model * vec4f(position, 1);
     let n = normalize((part.normal * vec4f(normal, 0)).xyz);
-    return Surface(part.clip_from_local * vec4f(position, 1), world.xyz, n, ao, part.color, part.settings.xyz, weight, preview);
+    return Surface(part.clip_from_local * vec4f(position, 1), world.xyz, n, ao, part.color, part.settings.xyz, weight, preview,bitcast<f32>(selection));
 }
 
 // Share the exact clip transform with the color pass. No lighting or
@@ -127,6 +132,10 @@ fn solid_fs(input: Surface) -> @location(0) vec4f {
     // Fade distant checks toward their average to suppress moiré.
     let tile = vec2f(input.ao, input.weight) * 16.0;
     let footprint = fwidth(tile);
+    if scene.shading.w > 0. {
+        let edge = pow(1.0 - saturate(abs(dot(n,v))), 2.0);
+        return vec4f(scene.tint.rgb * (0.50 + 0.44 * abs(dot(n,l)) + 0.26 * edge),scene.tint.a);
+    }
     if input.settings.z < 0. {
         let parity = abs(fract((floor(tile.x) + floor(tile.y)) * 0.5) * 2.0);
         let value = mix(parity, 0.5, smoothstep(0.35, 1.2, max(footprint.x, footprint.y)));
@@ -144,13 +153,28 @@ fn solid_fs(input: Surface) -> @location(0) vec4f {
     let shine = pow(saturate(dot(reflected,l)), mix(110.,4.,sqrt(roughness)));
     let softbox = pow(saturate(dot(reflected,fill)), 10.);
     let sky = 0.32 + 0.12 * n.z;
-    let base = input.color.rgb;
+    let base = mix(input.color.rgb, input.preview.rgb, saturate(input.preview.a));
     let tint = mix(vec3f(1), base, metal);
     var color = base * (sky + 0.65 * diffuse + 0.30 * bounce) * (1 - 0.36 * metal);
     color += tint * (0.50 * shine + 0.39 * softbox) * (1 - 0.85 * roughness + metal);
     color += vec3f(0.60,0.72,1.0) * (0.25 * rim + 0.35 * pow(bounce, 5.0));
     color += vec3f(0.11,0.065,0.16) * max(0.0, -n.z);
-    return vec4f(color * input.ao, scene.eye.w);
+    // Sculpt stores protection below the unpainted weight sentinel.
+    let protection = saturate(-1.0 - input.weight);
+    if scene.shading.x > 0. {
+        let camera = transpose(scene.view_proj);
+        let right = normalize(camera[0].xyz);
+        let up = normalize(camera[1].xyz);
+        let uv = vec2f(dot(n,right)*scene.shading.y,-dot(n,up))*0.497 + vec2f(0.5);
+        let lighting = textureSampleLevel(captures,capture_filter,uv,i32(scene.shading.x),0.0).rgb;
+        color = mix(lighting,input.preview.rgb*(0.39+0.57*diffuse+0.15*bounce),saturate(input.preview.a));
+    }
+    if scene.shading.z > 0. {
+        let t = clamp(input.deviation/scene.shading.z,-1.0,1.0);
+        let pole = select(vec3f(0.15,0.42,1.0),vec3f(1.,0.28,0.13),t>0.);
+        color = mix(vec3f(0.32,0.90,0.63),pole,abs(t))*(0.64+0.32*diffuse+0.10*bounce);
+    }
+    return vec4f(color * input.ao * (1.0 - protection * 0.76), scene.eye.w);
 }
 
 struct Wire {
@@ -209,7 +233,7 @@ fn handle_vs(@builtin(vertex_index) corner:u32, @location(0) position:vec3f, @lo
     if part.settings.z < 1.5 && !points { return Handle(vec4f(0.,0.,-1.,1.),uv,selected,-1.,preview); }
     let clip = part.clip_from_local * vec4f(position,1);
     let curve = part.settings.y == 2.;
-    let marked = select(selected, 1u, points && part.settings.z == 1.);
+    let marked = select(selected & 1u, 1u, points && part.settings.z == 1.);
     let size = select(2.6,4.0,marked != 0u) + select(0.,2.,curve);
     let xy = clip.xy + uv * scene.settings.zw * size * clip.w;
     return Handle(vec4f(xy, clip.z - 0.000001 * clip.w, clip.w),uv,marked,select(-1.,weight,curve || points),preview);

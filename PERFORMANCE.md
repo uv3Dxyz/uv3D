@@ -44,6 +44,8 @@ The duplication test clones the graph for each trial, then duplicates every node
 
 The large-mesh tests use a rippled grid of 2,102,500 vertices and 4,199,202 triangles. Each tool makes a horizontal stroke at strength 0.12 with symmetry off. The cursor moves four pixels per update and the original grid serves as the reference. Each brush builds on the previous edits. Keep several GB of RAM available.
 
+The first table records the earlier optimization of the original 14 tools. See [live measurements for all 74 brushes](#live-measurements-for-all-74-brushes) for the current results.
+
 The first two columns compare median CPU time per move over 17 moves at a 42 px radius. Both headless builds use the same increased capacity for expanded face data so the grid can load. The baseline uses the original sculpt algorithms. The last four columns show the optimized build running in a 1920 × 1080 editor window on an NVIDIA GeForce RTX 4090, driver 621.24, with Vulkan, 4× MSAA and VSync off. These are intervals between frame starts during the stroke, measured over 32 intervals per brush. All times are in milliseconds.
 
 | Brush | CPU before | CPU after | 42 px median | 42 px p95 | 90 px median | 90 px p95 |
@@ -73,6 +75,98 @@ Run the headless test and the self-closing Windows Vulkan test separately. Set `
 cargo test --locked --release benchmark_sculpt_millions -- --ignored --nocapture --test-threads=1
 cargo test --locked --release live_sculpt_millions -- --ignored --nocapture --test-threads=1
 ```
+
+### Live measurements for all 74 brushes
+
+The current Vulkan test runs all 74 tools on the 2,102,500-vertex grid at 42 px and 90 px. The grid is centered on the mirror plane. The camera moves to an untouched open edge for each boundary brush. Scene Project has a second visible mesh. The test cycles through Material and all six MatCaps. Project displays a depth-tested reference. CloneProject and Mask display the X-ray reference and signed deviation together.
+
+On the RTX 4090, the highest per-brush 95th percentile was **4.09 ms at 42 px** (CloneProject) and **14.44 ms at 90 px** (CloneProject). These are intervals between frame starts during motion. They exclude one-time preparation, press, release and whole-mesh mask operations. The stroke path, accumulated edits and local vertex density affect how many vertices each tool touches. These figures describe the tested workload and hardware.
+
+The separate CPU benchmark for the original 14 brushes measured 341 ms to prepare the working grid, 105 ms to prepare the clone source and 174 ms to build its projection index. After setup, the longest press was 3.72 ms and the longest release was 1.86 ms at 42 px, with deviation disabled.
+
+Cloth tools reuse a local constraint graph throughout a stroke. Surface sliding and projection split large patches across up to eight workers. Surface deviation uses the reference triangle index and measures changed vertices. Large drags keep one background measurement in flight and combine subsequent updates. A release finalizes the outstanding distances and a canceled stroke restores the previous colors.
+
+<details>
+<summary>Median and 95th percentile by brush in milliseconds</summary>
+
+| Brush | 42 px median | 42 px p95 | 90 px median | 90 px p95 |
+|---|---:|---:|---:|---:|
+| Draw | 1.42 | 1.64 | 4.38 | 4.59 |
+| Subtract | 1.43 | 1.58 | 4.34 | 4.89 |
+| Smooth | 1.44 | 1.91 | 4.42 | 4.77 |
+| Grab | 1.02 | 1.05 | 2.69 | 3.03 |
+| Inflate | 1.44 | 1.56 | 4.67 | 5.28 |
+| Flatten | 1.46 | 1.60 | 4.81 | 5.26 |
+| Crease | 1.51 | 1.61 | 4.91 | 5.63 |
+| Clay Strips | 1.40 | 1.52 | 4.36 | 4.55 |
+| Pinch | 1.50 | 1.59 | 4.98 | 5.29 |
+| Scrape | 1.41 | 1.50 | 4.47 | 4.60 |
+| Snake Hook | 0.83 | 1.11 | 2.69 | 3.30 |
+| Clone | 1.62 | 1.85 | 5.46 | 5.89 |
+| Project | 2.11 | 2.39 | 6.37 | 7.33 |
+| CloneProject | 3.55 | 4.09 | 11.21 | 14.44 |
+| Draw Sharp | 1.57 | 1.79 | 5.57 | 7.25 |
+| Clay | 1.55 | 1.68 | 5.17 | 5.58 |
+| Clay Thumb | 1.58 | 1.77 | 5.34 | 8.20 |
+| Layer | 1.58 | 1.74 | 5.45 | 5.88 |
+| Blob | 1.54 | 1.71 | 5.09 | 5.35 |
+| Crease Sharp | 1.51 | 1.68 | 4.93 | 5.40 |
+| Fill | 1.48 | 1.57 | 4.71 | 4.98 |
+| Scrape Multiplane | 1.44 | 1.52 | 4.54 | 5.50 |
+| Plateau | 1.55 | 1.64 | 5.11 | 5.61 |
+| Trim | 1.43 | 1.57 | 4.69 | 4.91 |
+| Density (redistribute) | 1.90 | 2.28 | 6.22 | 8.28 |
+| Grab 2D | 1.04 | 1.18 | 2.70 | 2.89 |
+| Grab Silhouette | 0.89 | 0.93 | 2.43 | 2.63 |
+| Elastic Grab | 0.87 | 0.91 | 2.46 | 2.63 |
+| Elastic Snake Hook | 0.77 | 0.91 | 2.35 | 2.63 |
+| Pull | 0.77 | 0.94 | 2.66 | 3.86 |
+| Thumb | 0.84 | 0.88 | 2.47 | 2.86 |
+| Nudge | 1.49 | 1.87 | 5.29 | 5.91 |
+| Twist | 0.77 | 0.83 | 1.84 | 1.97 |
+| Pose | 0.80 | 1.01 | 2.18 | 2.47 |
+| Boundary | 0.89 | 0.94 | 2.00 | 2.36 |
+| Relax Slide | 1.92 | 2.21 | 6.12 | 6.86 |
+| Relax Pinch | 1.95 | 2.21 | 6.24 | 6.83 |
+| Scene Project | 1.96 | 2.29 | 6.03 | 6.68 |
+| Relax Project | 2.00 | 2.29 | 6.33 | 6.95 |
+| Move Project | 1.89 | 2.00 | 4.81 | 5.68 |
+| Move Surface | 1.13 | 1.16 | 4.40 | 4.53 |
+| Relax Surface | 1.89 | 2.25 | 6.13 | 6.80 |
+| Mirror Clone | 1.50 | 1.76 | 5.04 | 5.52 |
+| Erase | 1.56 | 1.68 | 5.44 | 5.97 |
+| Face Set Paint | 1.33 | 1.51 | 4.38 | 4.67 |
+| Erase Displacement | 1.65 | 1.81 | 5.52 | 5.81 |
+| Smear Displacement | 1.76 | 1.92 | 6.00 | 6.68 |
+| Grab Cloth | 0.93 | 0.96 | 2.46 | 2.52 |
+| Grab Planar Cloth | 0.79 | 0.83 | 2.25 | 2.36 |
+| Grab Random Cloth | 0.70 | 0.76 | 1.63 | 1.67 |
+| Drag Cloth | 0.67 | 0.70 | 1.15 | 1.19 |
+| Push Cloth | 0.57 | 0.59 | 0.73 | 0.78 |
+| Inflate Cloth | 0.57 | 0.62 | 0.72 | 0.78 |
+| Expand / Contract Cloth | 0.57 | 0.59 | 0.69 | 0.77 |
+| Pinch Point Cloth | 0.57 | 0.60 | 0.68 | 0.71 |
+| Pinch Folds Cloth | 0.57 | 0.61 | 0.69 | 0.73 |
+| Stretch / Move Cloth | 0.67 | 0.70 | 0.83 | 0.88 |
+| Bend / Twist Cloth | 0.67 | 0.69 | 0.79 | 0.83 |
+| Bend Boundary Cloth | 1.06 | 1.11 | 2.62 | 2.79 |
+| Twist Boundary Cloth | 1.07 | 1.13 | 2.59 | 2.69 |
+| Paint Hard | 1.25 | 1.57 | 3.73 | 3.99 |
+| Paint Soft | 1.32 | 1.52 | 4.10 | 4.56 |
+| Paint Hard Pressure | 1.26 | 1.47 | 3.84 | 4.02 |
+| Paint Soft Pressure | 1.32 | 1.53 | 4.20 | 4.39 |
+| Paint Square | 1.30 | 1.50 | 3.86 | 4.12 |
+| Paint Blend | 1.34 | 1.60 | 4.15 | 4.42 |
+| Airbrush | 1.96 | 2.21 | 7.39 | 8.14 |
+| Blend Hard | 1.26 | 1.48 | 3.87 | 4.13 |
+| Blend Soft | 1.47 | 1.57 | 4.06 | 4.43 |
+| Blend Square | 1.27 | 1.56 | 3.98 | 4.30 |
+| Blur | 1.36 | 1.58 | 4.27 | 4.62 |
+| Sharpen | 1.36 | 1.56 | 4.27 | 4.56 |
+| Smear | 1.39 | 1.62 | 4.43 | 4.83 |
+| Mask | 1.36 | 1.69 | 4.10 | 4.66 |
+
+</details>
 
 ## Loading and saving a geometry-only OBJ
 

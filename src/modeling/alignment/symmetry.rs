@@ -4,6 +4,14 @@ use super::*;
 use soft::Surface;
 use std::{ops::Range, sync::Weak};
 mod topology;
+pub(crate) fn mirror_indices(mesh: &Mesh, axis: usize) -> Vec<u32> {
+    let rest: Vec<_> = mesh
+        .vertices
+        .iter()
+        .map(|v| Vec3::from(v.position))
+        .collect();
+    topology::Mapping::build(mesh, &rest, axis).indices()
+}
 pub(super) use topology::{Reflection, detect, match_shells};
 
 // Use the same origin and axes as the viewport's object transform. A Join

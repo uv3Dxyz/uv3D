@@ -73,6 +73,67 @@ fn spread(mut x: u32) -> u32 {
 }
 
 impl SculptTree {
+    // Branch and bound over the same hierarchy used by projection brushes.
+    // Return the signed closest distance using the reference face winding.
+    pub fn deviation(&self, point: Vec3, triangle: impl Fn(usize) -> [Vec3; 3]) -> f32 {
+        let bound = |i: usize| {
+            let b = self.boxes[i];
+            (b.lo - point)
+                .max(point - b.hi)
+                .max(Vec3::ZERO)
+                .length_squared()
+        };
+        let mut stack = smallvec::SmallVec::<[(usize, f32); 32]>::new();
+        stack.push((1, 0.));
+        let mut best = f32::INFINITY;
+        let mut sign = 1.;
+        let mut winner = usize::MAX;
+        while let Some((node, d)) = stack.pop() {
+            if d > best {
+                continue;
+            }
+            if node >= self.boxes.len() / 2 {
+                for &t in &self.order[self.range(node)] {
+                    let id = t as usize;
+                    let [a, b, c] = triangle(id);
+                    let hit = super::spatial::closest([a, b, c], point);
+                    if hit.distance_sq < best || (hit.distance_sq == best && id < winner) {
+                        if hit.distance_sq == 0. {
+                            return 0.;
+                        }
+                        winner = id;
+                        best = hit.distance_sq;
+                        sign = if (b - a).cross(c - a).dot(hit.offset) < 0. {
+                            -1.
+                        } else {
+                            1.
+                        };
+                    }
+                }
+            } else {
+                let i = node * 2;
+                let (l, r) = (bound(i), bound(i + 1));
+                let mut push = |j, d| {
+                    if d <= best && d < f32::INFINITY {
+                        stack.push((j, d));
+                    }
+                };
+                if l < r {
+                    push(i + 1, r);
+                    push(i, l);
+                } else {
+                    push(i, l);
+                    push(i + 1, r);
+                }
+            }
+        }
+        if best.is_finite() {
+            sign * best.sqrt()
+        } else {
+            0.
+        }
+    }
+
     pub fn new(count: usize, triangle: impl Fn(usize) -> [Vec3; 3], editable: bool) -> Self {
         let mut bounds = Bounds::EMPTY;
         let mut centers = Vec::with_capacity(count);
@@ -244,6 +305,16 @@ fn sculpt_rays_match_exhaustive_search_before_and_after_a_refit() {
         for x in 0..38 {
             for y in 0..23 {
                 let p = Vec3::new(x as f32 * 0.25, y as f32 * 0.25, 15.);
+                // Every triangle faces +Z. Test both sides and points
+                // outside the footprint, where a ray would miss the mesh.
+                for sample in [p, p - Vec3::Z * 16.] {
+                    let nearest = tris
+                        .iter()
+                        .map(|&t| super::spatial::closest(t, sample).distance_sq)
+                        .fold(f32::INFINITY, f32::min);
+                    let signed = nearest.sqrt().copysign(sample.z);
+                    assert!((tree.deviation(sample, |i| tris[i]) - signed).abs() < 1e-5);
+                }
                 for dir in [-Vec3::Z, Vec3::new(-0.15, 0.07, -1.)] {
                     let expected = tris
                         .iter()

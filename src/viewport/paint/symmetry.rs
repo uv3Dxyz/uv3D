@@ -105,6 +105,9 @@ pub(in crate::viewport) struct Mirrors {
 }
 
 impl Mirrors {
+    pub fn links(&self) -> &crate::viewport::pick::SurfaceLinks {
+        &self.surface.links
+    }
     pub fn new(axes: [bool; 3], scene: &Scene, picker: &Picker, surface: SurfaceBrush) -> Self {
         let frame = frame(scene);
         // Reflect the evaluated mesh into the original brush projection. This

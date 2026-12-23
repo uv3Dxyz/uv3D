@@ -12,7 +12,7 @@ pub(super) use soft::Surface;
 mod symmetry;
 pub(super) use drawing::DrawingCache;
 pub use drawing::{DrawSurface, Drawing, SurfaceSpline};
-pub(crate) use symmetry::{PairMirrors, symmetry_frame};
+pub(crate) use symmetry::{PairMirrors, mirror_indices, symmetry_frame};
 
 const MAX_PAIRS: usize = 65536;
 

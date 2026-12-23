@@ -572,6 +572,7 @@ pub struct MeshCache {
     material_ranges: Vec<Arc<[crate::graph::MaterialRange]>>,
     base: Arc<Mesh>,
     layers: Vec<Vec<Deformation>>,
+    colors: Vec<crate::graph::PaintField<[u8; 4]>>,
     marked: Vec<u32>,
     editing: Option<EditDisplay>,
     selection_center: Option<Vec3>,
@@ -782,7 +783,8 @@ impl MeshCache {
                 .iter()
                 .map(|p| &p.material_ranges)
                 .eq(&self.material_ranges);
-        let deformed = !scene.parts.iter().map(|p| &p.deformations).eq(&self.layers);
+        let deformed = !scene.parts.iter().map(|p| &p.deformations).eq(&self.layers)
+            || !scene.parts.iter().map(|p| &p.paint).eq(&self.colors);
         if !rebuild
             && !deformed
             && let Some((id, state)) = editing
@@ -877,7 +879,14 @@ impl MeshCache {
         }
         if rebuild || selection_changed || hidden != self.mesh.hidden || deformed {
             self.layers = scene.parts.iter().map(|p| p.deformations.clone()).collect();
+            self.colors = scene.parts.iter().map(|p| p.paint.clone()).collect();
             self.mesh = self.base.clone();
+            for r in ranges(scene).filter(|r| !r.part.paint.empty()) {
+                let mesh = Arc::make_mut(&mut self.mesh);
+                for i in 0..r.len(Element::Vertex) {
+                    mesh.vertices[r.first + i].preview = r.part.paint.get(i as u32);
+                }
+            }
             self.hidden_count = hidden.mask(domain).iter().filter(|&&b| b).count();
             self.hidden_vertices = hidden.vertices.iter().filter(|&&b| b).count();
             if !hidden.vertices.is_empty() {

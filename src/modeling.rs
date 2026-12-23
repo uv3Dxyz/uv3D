@@ -34,6 +34,9 @@ mod shrinkwrap;
 mod smooth_mesh;
 mod solidify;
 mod spatial;
+pub(crate) fn surface_offset(points: [Vec3; 3], point: Vec3) -> Vec3 {
+    spatial::closest(points, point).offset
+}
 pub(crate) use spatial::Tree as PointTree;
 mod subset;
 mod surface;

@@ -11,7 +11,7 @@ pub use branches::{BranchPosition, SplineBranch, SplineRef};
 mod embedded;
 mod names;
 mod sculpt;
-pub use sculpt::Sculpt;
+pub use sculpt::{PaintField, Sculpt, SurfacePaint};
 mod weights;
 pub use blend_shape::BlendShape;
 pub use bone::BoneSpace;
@@ -326,6 +326,7 @@ pub struct Part {
     pub owner: NodeId,
     pub key: MeshKey,
     pub deformations: Vec<Deformation>,
+    pub paint: PaintField<[u8; 4]>,
     pub shape: Primitive,
     pub spline: Option<Arc<Spline>>,
     pub(crate) branch: Option<branches::BranchLink>,
@@ -395,6 +396,7 @@ impl Part {
                 obj,
             },
             deformations: Vec::new(),
+            paint: Default::default(),
             shape,
             spline: None,
             branch: None,

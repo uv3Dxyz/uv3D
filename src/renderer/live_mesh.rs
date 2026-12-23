@@ -16,6 +16,10 @@ const VERTICES: usize = 128;
 const INDICES: usize = 1024;
 
 impl LiveMesh {
+    pub(crate) fn mark_all_vertices(&mut self) {
+        self.revision += 1;
+        self.vertices.fill(self.revision);
+    }
     pub fn new(source: &Mesh) -> Live {
         Arc::new(RwLock::new(Self {
             mesh: source.clone(),

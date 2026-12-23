@@ -2,6 +2,8 @@ use super::*;
 use crate::viewport::{MeshCache, Mode};
 use glam::Vec3 as V3;
 mod brushes;
+mod painting;
+mod refinement;
 
 fn setup() -> (Harness, NodeId, NodeId) {
     let mut h = transforms::cube();

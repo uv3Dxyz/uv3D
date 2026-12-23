@@ -39,6 +39,66 @@ pub enum BrushKind {
     Clone,
     Project,
     CloneProject,
+    DrawSharp,
+    Clay,
+    ClayThumb,
+    Layer,
+    Blob,
+    CreaseSharp,
+    Fill,
+    ScrapeMultiplane,
+    Plateau,
+    Trim,
+    Sharpen,
+    Density,
+    Grab2D,
+    GrabSilhouette,
+    ElasticGrab,
+    ElasticSnake,
+    PullTip,
+    Thumb,
+    Nudge,
+    Twist,
+    Pose,
+    Boundary,
+    RelaxSlide,
+    RelaxPinch,
+    SceneProject,
+    RelaxProject,
+    MoveProject,
+    MoveSurface,
+    RelaxSurface,
+    MirrorClone,
+    Erase,
+    Mask,
+    FaceSet,
+    EraseDisplacement,
+    SmearDisplacement,
+    GrabCloth,
+    GrabPlanarCloth,
+    GrabRandomCloth,
+    DragCloth,
+    PushCloth,
+    InflateCloth,
+    ExpandCloth,
+    PinchCloth,
+    FoldsCloth,
+    StretchCloth,
+    BendCloth,
+    BendBoundary,
+    TwistBoundary,
+    PaintHard,
+    PaintSoft,
+    PaintHardPressure,
+    PaintSoftPressure,
+    PaintSquare,
+    PaintBlend,
+    Airbrush,
+    BlendHard,
+    BlendSoft,
+    BlendSquare,
+    Blur,
+    Smear,
 }
 
 impl BrushKind {
@@ -73,6 +133,66 @@ impl BrushKind {
             Self::Clone => "Clone",
             Self::Project => "Project",
             Self::CloneProject => "CloneProject",
+            Self::DrawSharp => "Draw Sharp",
+            Self::Clay => "Clay",
+            Self::ClayThumb => "Clay Thumb",
+            Self::Layer => "Layer",
+            Self::Blob => "Blob",
+            Self::CreaseSharp => "Crease Sharp",
+            Self::Fill => "Fill",
+            Self::ScrapeMultiplane => "Scrape Multiplane",
+            Self::Plateau => "Plateau",
+            Self::Trim => "Trim",
+            Self::Sharpen => "Sharpen",
+            Self::Density => "Density (redistribute)",
+            Self::Grab2D => "Grab 2D",
+            Self::GrabSilhouette => "Grab Silhouette",
+            Self::ElasticGrab => "Elastic Grab",
+            Self::ElasticSnake => "Elastic Snake Hook",
+            Self::PullTip => "Pull",
+            Self::Thumb => "Thumb",
+            Self::Nudge => "Nudge",
+            Self::Twist => "Twist",
+            Self::Pose => "Pose",
+            Self::Boundary => "Boundary",
+            Self::RelaxSlide => "Relax Slide",
+            Self::RelaxPinch => "Relax Pinch",
+            Self::SceneProject => "Scene Project",
+            Self::RelaxProject => "Relax Project",
+            Self::MoveProject => "Move Project",
+            Self::MoveSurface => "Move Surface",
+            Self::RelaxSurface => "Relax Surface",
+            Self::MirrorClone => "Mirror Clone",
+            Self::Erase => "Erase",
+            Self::Mask => "Mask",
+            Self::FaceSet => "Face Set Paint",
+            Self::EraseDisplacement => "Erase Displacement",
+            Self::SmearDisplacement => "Smear Displacement",
+            Self::GrabCloth => "Grab Cloth",
+            Self::GrabPlanarCloth => "Grab Planar Cloth",
+            Self::GrabRandomCloth => "Grab Random Cloth",
+            Self::DragCloth => "Drag Cloth",
+            Self::PushCloth => "Push Cloth",
+            Self::InflateCloth => "Inflate Cloth",
+            Self::ExpandCloth => "Expand / Contract Cloth",
+            Self::PinchCloth => "Pinch Point Cloth",
+            Self::FoldsCloth => "Pinch Folds Cloth",
+            Self::StretchCloth => "Stretch / Move Cloth",
+            Self::BendCloth => "Bend / Twist Cloth",
+            Self::BendBoundary => "Bend Boundary Cloth",
+            Self::TwistBoundary => "Twist Boundary Cloth",
+            Self::PaintHard => "Paint Hard",
+            Self::PaintSoft => "Paint Soft",
+            Self::PaintHardPressure => "Paint Hard Pressure",
+            Self::PaintSoftPressure => "Paint Soft Pressure",
+            Self::PaintSquare => "Paint Square",
+            Self::PaintBlend => "Paint Blend",
+            Self::Airbrush => "Airbrush",
+            Self::BlendHard => "Blend Hard",
+            Self::BlendSoft => "Blend Soft",
+            Self::BlendSquare => "Blend Square",
+            Self::Blur => "Blur",
+            Self::Smear => "Smear",
         }
     }
 
@@ -122,6 +242,8 @@ pub struct Brush {
     pub project_distance: f32,
     #[serde(default)]
     pub clone_positions: bool,
+    #[serde(default)]
+    pub tip: super::sculpt::Tip,
 }
 
 impl Default for Brush {
@@ -136,6 +258,7 @@ impl Default for Brush {
             falloff: Falloff::default(),
             project_distance: 0.,
             clone_positions: false,
+            tip: Default::default(),
         }
     }
 }
@@ -346,20 +469,26 @@ impl Brush {
             .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
                 ui.strong("Brush settings");
-                let radius = ui.add(
-                    Slider::new(&mut self.radius, 2.0..=300.)
-                        .custom_parser(ui::evaluate_number)
-                        .integer()
-                        .suffix(" px")
-                        .text("Radius"),
-                );
-                ui::numeric_shortcuts(
-                    ui,
-                    radius.rect,
-                    &mut self.radius,
-                    Self::default().radius,
-                    2.0..=300.,
-                );
+                if self.kind == BrushKind::Mask {
+                    ui.set_width(286.);
+                    self.mask_options(ui);
+                }
+                if !self.area_mask() {
+                    let radius = ui.add(
+                        Slider::new(&mut self.radius, 2.0..=300.)
+                            .custom_parser(ui::evaluate_number)
+                            .integer()
+                            .suffix(" px")
+                            .text("Radius"),
+                    );
+                    ui::numeric_shortcuts(
+                        ui,
+                        radius.rect,
+                        &mut self.radius,
+                        Self::default().radius,
+                        2.0..=300.,
+                    );
+                }
                 let strength = ui.add(
                     Slider::new(&mut self.strength, 0.0..=1.)
                         .custom_parser(ui::evaluate_number)
@@ -375,7 +504,9 @@ impl Brush {
                 if data_type == AttributeType::Boolean {
                     ui.weak("Strength controls mask coverage");
                 }
-                ui.weak(hint);
+                if !self.area_mask() {
+                    ui.weak(hint);
+                }
             });
     }
 
@@ -386,17 +517,22 @@ impl Brush {
         data_type: AttributeType,
         active: bool,
         sculpt: bool,
+        contact: Option<Pos2>,
     ) {
         let ctx = &response.ctx;
         if !(over_canvas(response) || active) {
             return;
         }
-        let Some(pos) = ctx
-            .pointer_interact_pos()
+        let Some(pos) = contact
+            .or_else(|| ctx.pointer_interact_pos())
             .filter(|&pos| response.rect.contains(pos))
         else {
             return;
         };
+        if sculpt && self.area_mask() {
+            ctx.set_cursor_icon(CursorIcon::Crosshair);
+            return;
+        }
         ctx.set_cursor_icon(CursorIcon::None);
         let mods = ctx.input(|i| i.modifiers);
         let action = if sculpt && active && self.kind.pulls() {
@@ -418,10 +554,23 @@ impl Brush {
             Action::Add(_) => ui::BLUE,
             _ => Color32::WHITE,
         };
-        p.circle_stroke(pos, self.radius, (3., Color32::from_black_alpha(155)));
-        p.circle_stroke(pos, self.radius, (1.3, color));
-        let core = self.falloff.core(data_type);
-        if core > 0. && core < 1. {
+        let square = sculpt && matches!(self.kind, BrushKind::PaintSquare | BrushKind::BlendSquare);
+        for line in [(3., Color32::from_black_alpha(155)), (1.3, color)] {
+            if square {
+                let area = Rect::from_center_size(
+                    pos,
+                    Vec2::splat(self.radius * std::f32::consts::SQRT_2),
+                );
+                p.rect_stroke(area, 1., line, StrokeKind::Middle);
+            } else {
+                p.circle_stroke(pos, self.radius, line);
+            }
+        }
+        let mut core = self.falloff.core(data_type);
+        if sculpt {
+            core += self.tip.hardness * (1. - core);
+        }
+        if !square && core > 0. && core < 1. {
             p.circle_stroke(pos, self.radius * core, (1., color.gamma_multiply(0.65)));
         }
         p.circle_filled(pos, 2.5, Color32::BLACK);
