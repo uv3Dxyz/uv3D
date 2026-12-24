@@ -68,7 +68,7 @@ impl<T: Copy + Default + PartialEq> PaintField<T> {
             .or_insert_with(|| vec![self.base; PAGE as usize].into());
         Arc::make_mut(page)[(i % PAGE) as usize] = value;
     }
-    fn valid(&self, len: u32, check: impl Fn(T) -> bool) -> bool {
+    pub(crate) fn valid(&self, len: u32, check: impl Fn(T) -> bool) -> bool {
         check(self.base)
             && self.pages.iter().all(|(&index, p)| {
                 index < len.div_ceil(PAGE)

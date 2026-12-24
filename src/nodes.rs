@@ -55,6 +55,7 @@ impl Kind {
             Self::Uv(_) => (Icon::Grid, BLUE, "UV mapping"),
             Self::Sculpt(_) => (Icon::Brush, MINT, "Mesh deformation"),
             Self::SmoothMesh(_) => (Icon::SmoothMesh, MINT, "Geometry modifier"),
+            Self::Process(_) => (Icon::SmoothMesh, MINT, "Mesh processing"),
             Self::LaplacianSmooth(_) => (Icon::LaplacianSmooth, MINT, "Geometry modifier"),
             Self::CorrectiveSmooth(_) => (Icon::CorrectiveSmooth, MINT, "Geometry modifier"),
             Self::Subdivision(_) => (Icon::Subdivision, MINT, "Geometry modifier"),

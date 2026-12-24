@@ -1,5 +1,33 @@
 # Performance measurements
 
+## Scan processing in v0.3.0
+
+The Windows release build processed a synthetic rippled grid of 2,102,500 vertices and 4,199,202 triangles. Each first evaluation below is one CPU wall-clock measurement on this machine. The cached column averages 100 consecutive graph evaluations with unchanged inputs. It measures lookup and shared output reuse, excluding viewport preparation and drawing.
+
+| Operation | First evaluation | Cached evaluation | Settings and result |
+|---|---:|---:|---|
+| Mesh Analysis | 153 ms | 0.70 µs | Polygon boundary, manifold, winding, isolation and area checks |
+| Geometry Cache | 8.7 µs | 0.54 µs | Identity transform and existing immutable polygon buffers, no disk write |
+| Decimate | 1.60 s | 0.59 µs | 10% target, 1% relative error, locked border, no source UVs, 419,920 output triangles |
+| Voxel Remesh | 294 ms | 0.60 µs | 192 cells on the longest axis, open shell, three smoothing passes, 87,430 output vertices |
+| Mesh Repair | 692 ms | 0.58 µs | Exact weld, no winding correction or hole caps |
+| Register Scans | 341 ms | 0.97 µs | Identical reference, centroid alignment, 85% inliers, early convergence |
+| UV Unwrap | 7.49 s | 0.48 µs | 2048 px, 4 px padding, 65° chart angle, no previous seams |
+| Project surface detail | 944 ms | — | 2,102,500 closest-point hits on the same surface |
+
+The matching surface cases measure index construction and lookup. A displaced reference can require more search and registration iterations. Detailed closed surfaces, dense UV seams, many layers, large brushes and high-resolution occlusion bakes can cost substantially more time and memory. The benchmark requires several GB of available RAM.
+
+The live Vulkan test exercised all 74 brushes with a 42 px radius on the same grid at 1920 × 1080 on an NVIDIA GeForce RTX 4090. Per-brush median frame intervals ranged from 0.58 ms to 5.03 ms. CloneProject, with a reference overlay and deviation active, measured 5.03 ms median and 5.68 ms at the 95th percentile. These numbers cover stroke motion with VSync off and exclude startup and initial index preparation.
+
+Run the two measurements separately. The second opens a self-closing Windows test window.
+
+```sh
+cargo test --locked --release benchmark_processing_millions -- --ignored --nocapture --test-threads=1
+cargo test --locked --release live_sculpt_millions -- --ignored --nocapture --test-threads=1
+```
+
+## Smaller grid baseline
+
 The test mesh is a 300 × 300 grid of quads, with 90,601 vertices and 180,000 triangles. Timings are medians in milliseconds on the same Windows PC. Lower values are faster. The benchmark covers this scene and these operations. Larger assets, materials, non-manifold topology and different hardware can change the results.
 
 ## Editing, graph evaluation and curve previews

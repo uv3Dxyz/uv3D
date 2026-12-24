@@ -1,6 +1,6 @@
 [package]
 name = "uv3d"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.95"
 
@@ -9,6 +9,10 @@ ahash = "0.8"
 bytemuck = { version = "1.25", features = ["derive"] }
 eframe = { version = "0.38", default-features = false, features = ["clipboard", "default_fonts", "wgpu_no_default_features", "x11", "wayland"] }
 glam = { version = "0.30", features = ["serde"] }
+gltf = { version = "1.4.1", default-features = false, features = ["utils"] }
+meshopt = "0.7"
+rayon = "1.11"
+uvunwrap = "0.3"
 itoa = "1"
 image = { version = "0.25", default-features = false, features = ["png"] }
 rfd = "0.16"

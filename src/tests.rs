@@ -17,6 +17,7 @@ mod curve_primitives;
 mod filters;
 mod join_attributes;
 mod join_curve;
+mod mesh_tools;
 mod modal_tools;
 mod modeling_nodes;
 mod obj_files;

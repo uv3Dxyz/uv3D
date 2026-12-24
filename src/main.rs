@@ -5,6 +5,7 @@ mod curve;
 mod files;
 mod geometry;
 mod graph;
+mod mesh_tools;
 mod modeling;
 mod nodes;
 mod obj;
@@ -83,6 +84,8 @@ enum Workspace {
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct Studio {
+    #[serde(skip)]
+    mesh_tools: mesh_tools::Tools,
     #[serde(skip)]
     project: ProjectSession,
     #[serde(skip)]
@@ -227,6 +230,11 @@ impl Studio {
                 action = Some(recent);
                 ui.close();
             }
+            if let Some(copy) = self.recovery_menu(ui) {
+                action = Some(copy);
+                ui.close();
+            }
+            self.exchange_menu(ui);
             ui.separator();
             for (name, shortcut, command) in [
                 ("Save", "Ctrl+S", ProjectAction::Save),
@@ -244,6 +252,8 @@ impl Studio {
             }
         });
         menu(193., 56., "Scene").show(|ui| {
+            self.mesh_tools_menu(ui);
+            ui.separator();
             if ui.button("Reset demo scene").clicked() {
                 self.graph = Graph::default();
                 self.camera = Viewport::default();
@@ -507,6 +517,12 @@ impl eframe::App for Studio {
         let ctx = ui.ctx().clone();
         let full = ui.max_rect();
         ui.painter().rect_filled(full, 0, BORDER);
+        if self.mesh_tools_ui(ui) {
+            if ctx.input(|i| i.viewport().close_requested()) {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            }
+            return;
+        }
         if self.project.pending.is_none()
             && !self.objects.busy()
             && !self.placing_nodes()
@@ -598,6 +614,7 @@ impl eframe::App for Studio {
             self.project_action(action, &ctx);
         }
         self.update_project_title(&ctx);
+        self.autosave(&ctx);
         if self.graph.models.take_preview_refresh() {
             ctx.request_repaint();
         }

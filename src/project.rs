@@ -1,6 +1,7 @@
 //! A project embeds the editable graph and workspace. Runtime caches, in-flight
 //! tools, the undo stack and the destination path belong to the current session.
 mod recent;
+mod recovery;
 
 use crate::{
     Graph, Layouts, Studio, Viewport, Workspace, files,
@@ -39,6 +40,8 @@ pub struct ProjectSession {
     node_views: Vec<(u32, (Vec2, f32))>,
     tools: SavedTools,
     recent: Recent,
+    recovery: recovery::Recovery,
+    recovered: bool,
     pub pending: Option<ProjectAction>,
     prompt_error: Option<String>,
     pub closing: bool,
@@ -91,6 +94,7 @@ pub enum ProjectAction {
     Quit,
     Open,
     OpenPath(PathBuf),
+    Recover(PathBuf),
     Save,
     SaveAs,
 }
@@ -176,6 +180,7 @@ impl Studio {
         // Avoid adding multiple indented lines per painted element.
         files::write_file(path, |w| serde_json::to_writer(w, &file))?;
         self.project.path = Some(path.to_owned());
+        self.project.recovered = false;
         self.mark_saved();
         self.project.recent.remember(path);
         Ok(())
@@ -259,7 +264,8 @@ impl Studio {
     }
 
     pub fn dirty(&self) -> bool {
-        self.project.saved != self.graph
+        self.project.recovered
+            || self.project.saved != self.graph
             || self.project.camera != self.camera
             || self.project.layout != (self.workspace, self.sidebar_width, self.editor_fraction)
             || self.project.layouts != self.layouts
@@ -314,6 +320,7 @@ impl Studio {
                 self.load_project(&path).map(|_| "Opened")
             }
             ProjectAction::OpenPath(path) => self.load_project(&path).map(|_| "Opened"),
+            ProjectAction::Recover(path) => self.recover_copy(&path).map(|_| "Recovered"),
             ProjectAction::Save | ProjectAction::SaveAs => {
                 match self.save_dialog(action == ProjectAction::SaveAs) {
                     Ok(false) => return,

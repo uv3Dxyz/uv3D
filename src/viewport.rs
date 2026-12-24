@@ -18,6 +18,7 @@ mod paint;
 mod pairs;
 mod pick;
 pub(crate) mod proportional;
+pub(crate) mod retopo;
 mod sculpt;
 pub(crate) use sculpt::StrokeMethod;
 pub(crate) use sculpt::masking;

@@ -57,6 +57,7 @@ You can open a project directly with `uv3d "path to model.uv"`. Windows builds e
 | New Project | **Ctrl+N** | Start with an empty graph, default workspace and fresh undo history. |
 | Open Project… | **Ctrl+O** | Open a `.uv` project or an older `.uv3d` file. |
 | Open Recent | | Choose from the last ten successfully opened or saved projects. Hover for the full path. **Clear Recent** keeps the files on disk. |
+| Recover Autosave | | Open a recovery snapshot as an unsaved copy. Save it under a new name to keep the original file. |
 | Save | **Ctrl+S** | Choose a `.uv` file the first time, then update the current file. Saving a legacy project asks for a new `.uv` destination. |
 | Save As… | **Ctrl+Shift+S** | Choose a new file. Subsequent saves go to that file. |
 
@@ -67,6 +68,42 @@ Project files use versioned JSON. They store the graph, node positions, connecti
 The project also restores the panel layout, camera, editor pan and zoom, grid, snapping, overlays, modes, selections and paint settings. Opening a project starts a fresh undo history. An invalid file leaves the current project in place.
 
 Click the active node's name at the top of **Node Properties** to rename it. **Enter** confirms and **Esc** cancels. Adding, duplicating or renaming a node automatically resolves conflicts with a numbered suffix such as **Cube.001** or **Cube.002**. Connections follow node IDs, so renaming keeps all wires intact.
+
+While a project has unsaved changes, uv3D schedules a background recovery snapshot every two minutes. It waits for active edits and writes each snapshot to a temporary file before replacing one of two rotating copies. Windows stores these in `%APPDATA%\uv3D\Recovery`. Untitled projects share one pair of slots. Use **File → Recover Autosave** after an interruption. Only completed snapshots appear here. Finish a retopology session with **Create mesh** to include the new mesh in the graph and recovery files.
+
+## Scan and sculpt workflow in v0.3.0
+
+Start with **File → Import PLY or GLB…** or the existing **Load OBJ** node. Select a mesh, then open **Scene → Mesh processing** or press **Tab** over the Node Editor. Editing a node leaves its input available for comparison. Large previews run in the background. The status bar indicates when the viewport is still displaying the input.
+
+| Node | When to use it |
+|---|---|
+| **Mesh Analysis** | Inspect open boundaries in orange, non-manifold edges and degenerate faces in red, inconsistent winding in violet and isolated vertices in blue. The inspector reports counts. |
+| **Mesh Repair** | Merge exact duplicates at zero weld distance or weld nearby points in world units. Remove collapsed and duplicate faces and unreferenced vertices. Optionally correct winding and cap simple loops up to the specified edge count. Check open borders before enabling caps. |
+| **Register Scans** | Select the moving mesh first and the fixed reference second. This rigid closest-point fit samples up to 16,384 vertices per iteration. Limit correspondence distance and lower the inlier fraction for partial overlap. Start with **Rigid Alignment** and landmarks for large rotations. Follow registration with **Soft Alignment** for local wrapping. |
+| **Voxel Remesh** | Rebuild a quad surface at 16–384 cells along the longest axis. Enable volume filling for closed objects. Open sheets can produce two sides. Additional smoothing softens the grid pattern. |
+| **Decimate** | Set the fraction of triangles to keep, maximum relative error and optional boundary lock. UVs influence simplification and the output carries surviving colors. Constraints may prevent reaching the exact target. |
+| **Geometry Cache** | Reuse an evaluated mesh. **Freeze geometry** stores positions, connectivity, UVs, colors and materials inside the project and skips upstream nodes. **Resume live input** reconnects updates. **Clear evaluated meshes** on the Mesh processing menu releases temporary caches. |
+| **UV Unwrap** | Generate and pack charts with an angle limit, distortion threshold, tile size, padding and optional existing seam constraints. Extra pages use UDIM coordinates. Add a **UV** node set to **Auto** to inspect and edit the result. |
+
+Repair and voxel remeshing generate fresh topology and discard UVs and paint. Keep the original branch for projection. To compare a scan with its simplified mesh, select the two nodes in the order required by each command.
+
+### Multiresolution and reprojection
+
+**Scene → Multiresolution sculpt → Subdivide and sculpt** creates a base Sculpt node if necessary, then adds a Catmull–Clark subdivision and a new Sculpt node. Use **Lower level** and **Higher level** to switch. Each level keeps its own layers. Editing the coarse shape updates finer levels while their local offsets stay attached to matching vertex indices. Changing upstream connectivity may make those offsets inactive.
+
+Select the source first, then the destination. **Scene → Reproject sculpt** creates a Sculpt node on the destination with the original source connected as a reference. **Project surface detail** offsets destination vertices to their nearest source triangles. **Transfer layers, masks and paint** uses the source Sculpt node's undeformed input for correspondence and transfers each layer individually, including visibility, strength, locks, colors, masks and face sets. Set a maximum world distance to avoid reaching across gaps. Zero allows any distance.
+
+### Manual retopology
+
+Select the reference and choose **Scene → Manual retopology…**. Click four corners in order to draw a quad, or enable **Triangles**. Nearby corners snap together. **Continue strip** carries the last edge into the next face. **Shift** and left drag move a point along the reference. **Relax** evens the spacing of interior points and projects them back to the surface. Orbit with middle drag, pan with **Shift** and middle drag, and zoom with the wheel. Right-click, **Backspace** or **Ctrl+Z** undo a drawing action. **Create mesh** commits the faces to a separate editable mesh and hides the reference. **Cancel** discards the session.
+
+### Texture baking and exchange
+
+Select the high-resolution source first and the UV destination last. For a self-bake, select only the UV mesh. Open **Scene → Bake texture** and choose a tile, resolution and pixel padding. Tangent normals use positive Y. Displacement is a 16-bit grayscale PNG with zero at mid-gray and the selected positive and negative range in world units. Color includes vertex paint and material color. Ambient occlusion uses hemisphere rays with adjustable length and sample count. Projection uses the nearest triangle, so separate tightly overlapping parts for predictable results. Baking supports cancellation before writing the PNG.
+
+**File → Export selected PLY…** writes binary little-endian polygon geometry with normals, RGB and face-corner texture coordinates. Import accepts ASCII and both binary byte orders. **Export selected GLB…** writes static triangles or point geometry with normals, colors and the first UV set. GLB import flattens the active scene's node transforms, converts Y-up coordinates to Z-up and reads embedded geometry. Existing vertex colors become a paint layer on import. Mesh exchange excludes animation, skinning, texture images, loose lines and the procedural graph. Save a **.uv** file to retain editable nodes.
+
+See [dense-mesh measurements](PERFORMANCE.md#scan-processing-in-v030) for benchmark inputs and limitations.
 
 ## Curves and spline attributes
 

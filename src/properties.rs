@@ -485,6 +485,7 @@ pub fn show(
                     });
                 }
                 Kind::Uv(_) => uv_properties(ui,graph,objects,current),
+                Kind::Process(_) => crate::modeling::process::properties(ui,graph,current),
                 Kind::Sculpt(_) => sculpt_properties(ui,graph,objects,current,&mut fields),
                 Kind::TransferAttributes(_) => {
                     let members=graph.attribute_members(current);

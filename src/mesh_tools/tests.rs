@@ -1,0 +1,291 @@
+use super::*;
+use crate::{geometry::Primitive, graph::Part};
+use glam::{Mat4, Vec3};
+use smallvec::smallvec;
+
+fn cube() -> (Graph, NodeId) {
+    let mut g = Graph::empty();
+    let id = g.add(Kind::Source(Primitive::CUBE), None);
+    (g, id)
+}
+fn obj(scene: &Scene) -> Arc<ObjMesh> {
+    let Primitive::Obj(Some(o)) = &scene.parts[0].shape else {
+        panic!("expected polygon mesh")
+    };
+    o.clone()
+}
+pub(super) fn textured() -> Scene {
+    let (mut g, base) = cube();
+    let id = g.add(
+        Kind::Process(Process::Unwrap {
+            angle: 52.,
+            size: 256,
+            padding: 2,
+            distortion: 4.,
+            retain: false,
+        }),
+        Some(base),
+    );
+    mesh(&g, id).unwrap()
+}
+
+#[test]
+fn processing_nodes_round_trip_keep_input_and_use_matching_cache() {
+    for mut process in Process::ALL {
+        let (mut g, id) = cube();
+        let other = g.add(Kind::Source(Primitive::CUBE), None);
+        if let Process::Voxel { resolution, .. } = &mut process {
+            *resolution = 24;
+        }
+        let inputs = process.inputs();
+        let label = process.name();
+        let n = g.add_from_selection(Kind::Process(process), &[id, other][..inputs]);
+        g.validate().unwrap_or_else(|e| panic!("{label} · {e}"));
+        let scene = mesh(&g, n).unwrap_or_else(|e| panic!("{label} · {e}"));
+        assert_eq!(scene.parts.len(), 1);
+        assert_eq!(scene.parts[0].owner, n);
+        assert_eq!(g.evaluate_node(id).parts[0].shape, Primitive::CUBE);
+        if let Primitive::Obj(Some(o)) = &scene.parts[0].shape {
+            assert!(Arc::ptr_eq(o, &obj(&g.evaluate_node(n))));
+            o.validate().unwrap();
+        }
+        let bytes = serde_json::to_vec(&g).unwrap();
+        let loaded: Graph = serde_json::from_slice(&bytes).unwrap();
+        loaded.validate().unwrap();
+        assert_eq!(g, loaded);
+    }
+}
+
+#[test]
+fn cache_invalidates_then_freezes_and_bypasses_missing_upstream() {
+    let (mut g, base) = cube();
+    let id = g.add(Kind::Process(Process::Cache { frozen: None }), Some(base));
+    let a = obj(&g.evaluate_node(id));
+    g.get_mut(base).unwrap().kind = Kind::Source(Primitive::Cube { size: 5. });
+    let b = obj(&g.evaluate_node(id));
+    assert_ne!(a.positions, b.positions);
+    g.get_mut(id).unwrap().kind = Kind::Process(Process::Cache {
+        frozen: crate::modeling::process::Frozen::from_part(&g.evaluate_node(id).parts[0]),
+    });
+    g.remove(&[base]);
+    let restored: Graph = serde_json::from_slice(&serde_json::to_vec(&g).unwrap()).unwrap();
+    restored.validate().unwrap();
+    assert_eq!(obj(&restored.evaluate_node(id)), b);
+}
+
+#[test]
+fn repair_welds_duplicates_discards_isolated_and_fills_a_hole() {
+    let points = vec![
+        [0., 0., 0.],
+        [1., 0., 0.],
+        [0., 1., 0.],
+        [0., 0., 1.],
+        [0., 0., 0.],
+        [5.; 3],
+    ];
+    let faces = vec![
+        smallvec![0, 1, 2],
+        smallvec![0, 1, 3],
+        smallvec![1, 3, 2],
+        smallvec![4, 1, 2],
+    ];
+    let raw = ObjMesh::generated(points, faces, vec![], vec![], vec![]).unwrap();
+    let mut g = Graph::empty();
+    let id = g.add(Kind::Source(Primitive::Obj(Some(raw.into()))), None);
+    let analysis = g.add(Kind::Process(Process::Analysis), Some(id));
+    let input = mesh(&g, analysis).unwrap();
+    assert_ne!(input.parts[0].paint.get(5)[3], 0);
+    let repair = g.add(
+        Kind::Process(Process::Repair {
+            weld: 0.,
+            fill: 3,
+            winding: true,
+        }),
+        Some(analysis),
+    );
+    let result = obj(&mesh(&g, repair).unwrap());
+    assert_eq!(result.positions.len(), 4);
+    assert_eq!(result.topology.faces.len(), 4);
+    assert_eq!(result.topology.edges.len(), 6);
+}
+
+#[test]
+fn voxel_outputs_outward_quads_and_decimate_reduces_triangle_count() {
+    let (mut g, base) = cube();
+    let id = g.add(
+        Kind::Process(Process::Voxel {
+            resolution: 20,
+            smooth: 2,
+            solid: true,
+        }),
+        Some(base),
+    );
+    let raw = obj(&mesh(&g, id).unwrap());
+    assert!(raw.topology.faces.len() > 1000);
+    assert!(raw.topology.faces.iter().all(|f| {
+        let p = |i: usize| Vec3::from(raw.positions[f[i] as usize]);
+        f.len() == 4 && (p(1) - p(0)).cross(p(2) - p(0)).dot(p(0)) > 0.
+    }));
+    let id = g.add(
+        Kind::Process(Process::Decimate {
+            ratio: 0.25,
+            error: 0.1,
+            border: false,
+        }),
+        Some(id),
+    );
+    let simple = obj(&mesh(&g, id).unwrap());
+    assert!(simple.topology.triangles < raw.topology.triangles / 2);
+    assert!(simple.topology.faces.iter().all(|f| f.len() == 3));
+}
+
+#[test]
+fn multires_coarse_edits_propagate_without_erasing_fine_layers() {
+    let (mut g, base) = cube();
+    let fine = subdivide(&mut g, base).unwrap();
+    let coarse = levels(&g, fine).0.unwrap();
+    assert_eq!(levels(&g, coarse).1, Some(fine));
+    let before = mesh(&g, fine).unwrap();
+    let key = before.parts[0].key.clone();
+    assert_eq!(before.parts[0].shape.counts().0, 26);
+    let Kind::Sculpt(s) = &mut g.get_mut(fine).unwrap().kind else {
+        unreachable!()
+    };
+    s.accumulate(&key, &mut [(0, Vec3::Z)]);
+    let base_key = g.evaluate_node(coarse).parts[0].key.clone();
+    let Kind::Sculpt(s) = &mut g.get_mut(coarse).unwrap().kind else {
+        unreachable!()
+    };
+    s.accumulate(&base_key, &mut [(0, Vec3::X)]);
+    let after = mesh(&g, fine).unwrap();
+    assert_ne!(obj(&after).positions, obj(&before).positions);
+    assert!(!after.parts[0].deformations.is_empty());
+    g.validate().unwrap();
+}
+
+#[test]
+fn layer_projection_transforms_displacements_and_preserves_layer_controls_and_paint() {
+    let (g, id) = cube();
+    let src = mesh(&g, id).unwrap();
+    let key = &src.parts[0].key;
+    let mut s = Sculpt::default();
+    s.accumulate(key, &mut [(0, Vec3::X)]);
+    s.add(false);
+    s.accumulate(key, &mut [(1, Vec3::Y)]);
+    s.edit(1, |l| {
+        l.locked = true;
+        l.visible = false;
+        l.name = "Pores".into();
+        l.strength = 0.25;
+    });
+    let paint = s.surface_mut(key);
+    paint.mask.set(0, 0.75);
+    paint.colors.set(1, [123, 45, 67, 255]);
+    paint.sets.set(0, 42);
+    let (out, hits) = Sculpt::project(&src, Some(&s), &src, 0.01).unwrap();
+    assert_eq!(hits, 8);
+    assert_eq!(s, out);
+    let mut target = mesh(&g, id).unwrap();
+    target.parts[0].model = Mat4::from_translation(Vec3::splat(50.));
+    assert!(Sculpt::project(&src, None, &target, 0.1).is_err());
+    let (out, hits) = Sculpt::project(&src, None, &target, 0.).unwrap();
+    assert_eq!(out.count(), hits);
+}
+
+#[test]
+fn registration_fits_a_translated_mesh_and_preserves_keys() {
+    let (mut g, base) = cube();
+    let mut other = obj(&textured()).as_ref().clone();
+    for p in &mut other.positions {
+        p[0] += 3.;
+    }
+    let reference = g.add(Kind::Source(Primitive::Obj(Some(other.into()))), None);
+    let id = g.add_from_selection(
+        Kind::Process(Process::Register {
+            iterations: 10,
+            trim: 0.8,
+            distance: 0.1,
+            center: true,
+        }),
+        &[base, reference],
+    );
+    let part = mesh(&g, id).unwrap().parts.remove(0);
+    assert_eq!(part.key.source, base);
+    assert!(
+        part.model
+            .transform_point3(Vec3::ZERO)
+            .distance(Vec3::X * 3.)
+            < 1e-5
+    );
+}
+
+#[test]
+fn decimation_preserves_corner_seams_and_vertex_colors() {
+    let scene = textured();
+    let mut graph = Graph::empty();
+    let id = graph.add(Kind::Source(scene.parts[0].shape.clone()), None);
+    let key = graph.evaluate_node(id).parts[0].key.clone();
+    let mut sculpt = Sculpt::default();
+    sculpt.surface_mut(&key).colors = PaintField::from_values(&[[34, 52, 61, 255]; 8]);
+    let id = graph.add(Kind::Sculpt(sculpt), Some(id));
+    let id = graph.add(
+        Kind::Process(Process::Decimate {
+            ratio: 0.6,
+            error: 0.1,
+            border: false,
+        }),
+        Some(id),
+    );
+    let out = mesh(&graph, id).unwrap();
+    let o = obj(&out);
+    assert!(o.uv.len() > o.positions.len());
+    assert_eq!(o.uv_faces.len(), o.topology.faces.len());
+    assert_eq!(out.parts[0].paint.get(0), [34, 52, 61, 255]);
+}
+
+#[test]
+fn atlas_and_binary_formats_preserve_surface_uvs_and_colors() {
+    let mut scene = textured();
+    let src = obj(&scene);
+    assert_eq!(src.topology.faces.len(), 6);
+    assert!(src.uv_faces.iter().flatten().all(Option::is_some));
+    assert!(src.uv.iter().flatten().all(|x| (0.0..=1.).contains(x)));
+    scene.parts[0].paint = PaintField::from_values(&[[34, 52, 61, 255]; 8]);
+    let dir = tempfile::tempdir().unwrap();
+    for ext in ["ply", "glb"] {
+        let path = dir.path().join(format!("geometry.{ext}"));
+        exchange::save(&path, &scene.parts, ext).unwrap();
+        let Output::Mesh(o, colors, _) = exchange::load(&path).unwrap() else {
+            panic!()
+        };
+        assert_eq!(o.topology.triangles, 12);
+        assert!(!o.uv.is_empty());
+        assert!(o.positions.iter().all(|p| src.positions.contains(p)));
+        assert_eq!(colors, vec![[34, 52, 61, 255]; o.positions.len()]);
+        if ext == "ply" {
+            assert_eq!(o.topology.faces.len(), 6);
+        }
+    }
+}
+
+#[test]
+fn ascii_ply_supports_unordered_fields_and_rejects_bad_indices() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("scan.ply");
+    let file = "ply\nformat ascii 1.0\nelement vertex 3\nproperty float z\nproperty float x\nproperty float y\nelement face 1\nproperty list uchar int vertex_indices\nend_header\n0 0 0\n0 1 0\n0 0 1\n3 0 1 2\n";
+    std::fs::write(&path, file).unwrap();
+    let Output::Mesh(o, _, _) = exchange::load(&path).unwrap() else {
+        panic!()
+    };
+    assert_eq!(o.positions[1], [1., 0., 0.]);
+    std::fs::write(&path, file.replace("3 0 1 2", "3 0 8 2")).unwrap();
+    assert!(exchange::load(&path).is_err());
+}
+
+#[test]
+fn retopology_surface_ray_selects_nearest_visible_triangle() {
+    let p = Part::new(1, 1, vec![], Primitive::CUBE, Default::default());
+    let s = surface_map::Surface::new(&[p]).unwrap();
+    let (_, t) = s.ray(Vec3::Y * 3., -Vec3::Y, 10.).unwrap();
+    assert!((t - 2.).abs() < 1e-5);
+}

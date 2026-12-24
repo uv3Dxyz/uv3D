@@ -1,5 +1,6 @@
 use super::*;
 mod paint;
+mod project;
 pub use paint::{PaintField, SurfacePaint};
 use std::sync::OnceLock;
 

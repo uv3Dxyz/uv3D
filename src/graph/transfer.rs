@@ -41,6 +41,11 @@ impl Node {
             ["Mesh", "Vertex Crease", "Edge Crease"][link.index]
         } else if self.kind.single_mesh_deform() {
             ["Mesh", "Influence"][link.index]
+        } else if matches!(
+            self.kind,
+            Kind::Process(crate::modeling::Process::Register { .. })
+        ) {
+            ["Moving mesh", "Fixed reference"][link.index]
         } else if self.kind.alignment() || self.kind.point_pairs() {
             ["Floating", "Fixed", "Point pairs", "Influence"][link.index]
         } else if matches!(self.kind, Kind::Shrinkwrap(_)) {

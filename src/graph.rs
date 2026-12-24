@@ -699,6 +699,7 @@ pub enum Kind {
     SoftAlignment(crate::modeling::SoftAlignment),
     FixSymmetry(crate::modeling::FixSymmetry),
     Uv(crate::modeling::uv::Uv),
+    Process(crate::modeling::Process),
     Sculpt(Sculpt),
     SmoothMesh(crate::modeling::SmoothMesh),
     LaplacianSmooth(crate::modeling::LaplacianSmooth),
@@ -990,6 +991,7 @@ impl Kind {
             Self::SoftAlignment(_) => "Soft Alignment",
             Self::FixSymmetry(_) => "Fix Symmetry",
             Self::Uv(_) => "UV",
+            Self::Process(s) => s.name(),
             Self::Sculpt(_) => "Sculpt",
             Self::SmoothMesh(_) => "Smooth Mesh",
             Self::LaplacianSmooth(_) => "Laplacian Smooth",
@@ -1046,6 +1048,7 @@ impl Kind {
             Self::SoftAlignment(_) => Self::SoftAlignment(Default::default()),
             Self::FixSymmetry(_) => Self::FixSymmetry(Default::default()),
             Self::Uv(_) => Self::Uv(Default::default()),
+            Self::Process(s) => Self::Process(s.defaults()),
             Self::Sculpt(_) => Self::Sculpt(Default::default()),
             Self::SmoothMesh(_) => Self::SmoothMesh(Default::default()),
             Self::LaplacianSmooth(_) => Self::LaplacianSmooth(Default::default()),
@@ -1704,6 +1707,7 @@ impl Graph {
                 Kind::SoftAlignment(s) => slots == 4 && s.valid(),
                 Kind::FixSymmetry(s) => slots == 2 && s.valid(),
                 Kind::Uv(ref s) => slots == 1 && s.valid(),
+                Kind::Process(ref s) => slots == s.inputs() && s.valid(),
                 // Older projects may omit Clone Source or both optional inputs.
                 Kind::Sculpt(ref s) => matches!(slots, 1..=3) && s.valid(),
                 Kind::SmoothMesh(s) => slots == 2 && s.valid(),
@@ -2199,6 +2203,7 @@ impl Graph {
                 | Kind::BlendShape(_)
                 | Kind::Material(_)
                 | Kind::Uv(_)
+                | Kind::Process(_)
                 | Kind::Sculpt(_)
                 | Kind::TransferAttributes(_)
                 | Kind::TransferMorphs(_)
@@ -2254,6 +2259,7 @@ impl Graph {
                 | Kind::ExtrudeCurve { .. }
                 | Kind::MeshToCurve
                 | Kind::Subset
+                | Kind::Process(_)
                 | Kind::Subdivision(_)
                 | Kind::LoopCut(_)
                 | Kind::Extrude(_)
@@ -2557,6 +2563,7 @@ impl Graph {
                 | Kind::BoneDeform(_)
                 | Kind::BlendShape(_)
                 | Kind::Uv(_)
+                | Kind::Process(_)
                 | Kind::Sculpt(_)
                 | Kind::FixSymmetry(_)
                 | Kind::SmoothMesh(_)
@@ -2567,6 +2574,7 @@ impl Graph {
                 | Kind::Fill(_)
                 | Kind::BridgeEdgeLoops(_) => {
                     let inputs = match node.kind {
+                        Kind::Process(ref s) => s.inputs(),
                         Kind::BlendShape(_) => node.inputs.len() - 1,
                         Kind::SurfaceDeform(_) | Kind::MeshDeform(_) | Kind::TransferMorphs(_) => 3,
                         Kind::ApplySubset(_)
@@ -2596,6 +2604,7 @@ impl Graph {
                         stack.push((id, material, slots, layers, Some(starts)));
                         // Muted targets can be entire modeling branches. Skip their evaluation.
                         if let Some(input) = node.inputs[slot]
+                            && !matches!(&node.kind,Kind::Process(s) if s.pinned())
                             && (slot == 0
                                 || !matches!(node.kind, Kind::BlendShape(_))
                                 || node.shape_weight(input) > 0.)
@@ -2651,6 +2660,14 @@ impl Graph {
                             self.apply_bones(node, &mut parts, preview);
                         }
                         Kind::Uv(ref s) => self.models.uv(id, &mut parts, s),
+                        Kind::Process(ref s) => {
+                            let target = if inputs == 2 {
+                                parts.split_off(starts[1] - first)
+                            } else {
+                                Vec::new()
+                            };
+                            self.models.process(node, root, s, &mut parts, &target);
+                        }
                         Kind::Sculpt(ref sculpt) => sculpt.apply(&mut parts),
                         Kind::FixSymmetry(settings) => {
                             if let Ok(mask) = self.modifier_mask(node) {
@@ -3325,7 +3342,7 @@ impl Graph {
 
     // Multi-input and type-changing nodes start a new branch. Existing
     // consumers must keep their original, type-compatible connections.
-    fn add_branch(
+    pub(crate) fn add_branch(
         &mut self,
         kind: Kind,
         inputs: Vec<Option<NodeId>>,
@@ -3433,6 +3450,14 @@ impl Graph {
         if kind.weighted_deform() {
             return self.add_deform(kind, selected);
         }
+        if matches!(&kind, Kind::Process(s) if s.inputs()==2) {
+            let mut meshes = selected
+                .iter()
+                .copied()
+                .filter(|&id| self.get(id).is_some_and(Node::mesh));
+            let inputs = vec![meshes.next(), meshes.next()];
+            return self.add_branch(kind, inputs, 2, 0);
+        }
         if matches!(kind, Kind::Sculpt(_)) {
             let mut meshes = selected
                 .iter()
@@ -3477,6 +3502,9 @@ impl Graph {
     }
 
     pub fn add(&mut self, kind: Kind, selected: Option<NodeId>) -> NodeId {
+        if matches!(&kind,Kind::Process(s) if s.inputs()==2) {
+            return self.add_from_selection(kind, selected.as_slice());
+        }
         if matches!(
             kind,
             Kind::Curve(_)
@@ -3672,6 +3700,7 @@ impl Graph {
             Kind::Transform(_)
             | Kind::Material(_)
             | Kind::Uv(_)
+            | Kind::Process(_)
             | Kind::Sculpt(_)
             | Kind::TransferAttributes(_)
             | Kind::FixSymmetry(_)

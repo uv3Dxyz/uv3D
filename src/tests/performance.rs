@@ -8,6 +8,76 @@ use crate::{
 };
 use std::{io::Write, time::Instant};
 
+#[test]
+#[ignore = "dense mesh processing benchmark, needs several GB of RAM"]
+fn benchmark_processing_millions() {
+    use crate::modeling::Process;
+    let mut studio = Studio::default();
+    let input = sculpt_grid(&mut studio);
+    for settings in [
+        Process::Analysis,
+        Process::Cache { frozen: None },
+        Process::Decimate {
+            ratio: 0.1,
+            error: 0.01,
+            border: true,
+        },
+        Process::Voxel {
+            resolution: 192,
+            smooth: 3,
+            solid: false,
+        },
+        Process::Repair {
+            weld: 0.,
+            fill: 0,
+            winding: false,
+        },
+        Process::Register {
+            iterations: 10,
+            trim: 0.85,
+            distance: 0.,
+            center: true,
+        },
+        Process::Unwrap {
+            angle: 65.,
+            size: 2048,
+            padding: 4,
+            distortion: 4.,
+            retain: false,
+        },
+    ] {
+        let label = settings.name();
+        let mut graph = studio.graph.clone();
+        let reference = graph.get(input).unwrap().inputs[0].unwrap();
+        let id = if settings.inputs() == 2 {
+            graph.add_from_selection(Kind::Process(settings), &[input, reference])
+        } else {
+            graph.add(Kind::Process(settings), Some(input))
+        };
+        let now = Instant::now();
+        let scene = graph.evaluate_node(id);
+        let fresh = now.elapsed();
+        assert_eq!(graph.models.error(id, 0), None);
+        let now = Instant::now();
+        for _ in 0..100 {
+            std::hint::black_box(graph.evaluate_node(id));
+        }
+        println!(
+            "{label} · {:?} · first {fresh:.2?} · cached {:.2?}",
+            scene.parts[0].shape.counts(),
+            now.elapsed() / 100
+        );
+    }
+    let scene = studio.graph.evaluate_node(input);
+    let now = Instant::now();
+    let (_, hits) = crate::graph::Sculpt::project(&scene, None, &scene, 0.).unwrap();
+    assert_eq!(hits, 2_102_500);
+    println!(
+        "Sculpt detail projection · {hits} hits · {:.2?}",
+        now.elapsed()
+    );
+}
+
 // Use a rippled surface so every brush can do real work.
 pub(crate) fn sculpt_grid(studio: &mut Studio) -> NodeId {
     const N: u32 = 1449;

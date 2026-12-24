@@ -30,7 +30,7 @@ pub struct EmbeddedAttribute {
 }
 
 impl MeshData {
-    pub(super) fn valid_materials(&self) -> bool {
+    pub(crate) fn valid_materials(&self) -> bool {
         self.material.valid()
             && self.ranges.iter().all(|r| {
                 r.start > 0 && r.start < self.geometry.topology.vertices && r.material.valid()

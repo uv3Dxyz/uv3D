@@ -215,6 +215,7 @@ impl NodeMenu {
         .chain(Element::ALL.map(Kind::save))
         .chain(Element::ALL.map(Kind::load))
         .chain([Kind::Source(Primitive::Obj(None)), Kind::SaveObj(None)])
+        .chain(crate::modeling::Process::ALL.map(Kind::Process))
         .filter(|item| {
             let name = item
                 .name()

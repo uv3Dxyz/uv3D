@@ -4,7 +4,10 @@ mod alignment;
 pub(crate) use alignment::*;
 mod automatic_weights;
 mod background;
+pub(crate) mod process;
+pub(crate) mod surface_map;
 use background::Outcome;
+pub use process::Process;
 mod bevel;
 mod blend_shape;
 pub(crate) use blend_shape::ShapeInput;
@@ -374,6 +377,7 @@ pub(crate) fn same_geometry(a: &[Part], b: &[Part]) -> bool {
 // Keep its generated geometry out of undo snapshots and project files.
 #[derive(Debug, Default)]
 pub struct ModelCache {
+    processing: RefCell<HashMap<NodeId, process::ResultCache>>,
     background: background::Scheduler,
     conversions: RefCell<HashMap<NodeId, conversion::Cache>>,
     smoothing: RefCell<HashMap<NodeId, smooth_mesh::Cache>>,
@@ -394,6 +398,7 @@ pub struct ModelCache {
 
 impl ModelCache {
     pub fn clear(&mut self) {
+        self.processing.get_mut().clear();
         self.background = Default::default();
         self.blends.get_mut().clear();
         self.skinning.get_mut().clear();
@@ -413,6 +418,11 @@ impl ModelCache {
     }
 
     pub fn error(&self, id: NodeId, index: usize) -> Option<&'static str> {
+        if index == 0
+            && let Some(cache) = self.processing.borrow().get(&id)
+        {
+            return cache.error();
+        }
         if index == 0
             && let Some(cache) = self.uv.borrow().get(&id)
         {
@@ -708,7 +718,7 @@ fn generate(
 
 // Reserve space for the base mesh and the extra corners needed for face
 // weight previews before committing a potentially exponential refinement.
-fn check_size(vertices: usize, faces: usize) -> Result<(), &'static str> {
+pub(crate) fn check_size(vertices: usize, faces: usize) -> Result<(), &'static str> {
     let max =
         wgpu::Limits::default().max_buffer_size as usize / size_of::<crate::geometry::Vertex>();
     if vertices > max || vertices + 4 * faces > crate::renderer::corner_capacity() {

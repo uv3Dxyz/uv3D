@@ -21,15 +21,18 @@ impl Snapshot {
         &self.kind == kind
             && self.pairs.as_ref() == pairs
             && self.meshes.len() == inputs.len()
-            && self
-                .meshes
-                .iter()
-                .zip(inputs)
-                .all(|(a, b)| same_geometry(a, b))
+            && self.meshes.iter().zip(inputs).all(|(a, b)| {
+                if matches!(kind, Kind::Process(_)) {
+                    process::same_input(a, b)
+                } else {
+                    same_geometry(a, b)
+                }
+            })
     }
 }
 
 pub(super) enum Outcome {
+    Process(Box<process::ResultCache>),
     Local,
     Pending,
     Alignment(Box<alignment::Cache>),
@@ -43,6 +46,10 @@ thread_local! {
 
 pub(super) fn cancelled() -> bool {
     STOP.with_borrow(|flag| flag.as_ref().is_some_and(|f| f.load(Ordering::Relaxed)))
+}
+pub(super) fn cancellation() -> impl Fn() -> bool + Sync {
+    let stop = STOP.with_borrow(Clone::clone);
+    move || stop.as_ref().is_some_and(|f| f.load(Ordering::Relaxed))
 }
 
 struct Task {
@@ -117,7 +124,14 @@ impl Scheduler {
                 .flat_map(|m| m.iter())
                 .map(|p| p.shape.counts().0 as usize)
                 .sum::<usize>()
-                < 1024
+                < if matches!(
+                    kind,
+                    Kind::Process(Process::Voxel { .. } | Process::Unwrap { .. })
+                ) {
+                    1
+                } else {
+                    1024
+                }
         {
             tasks.remove(&id);
             return Outcome::Local;

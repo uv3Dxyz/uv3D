@@ -76,6 +76,18 @@ impl SculptTree {
     // Branch and bound over the same hierarchy used by projection brushes.
     // Return the signed closest distance using the reference face winding.
     pub fn deviation(&self, point: Vec3, triangle: impl Fn(usize) -> [Vec3; 3]) -> f32 {
+        self.nearest(point, triangle).map_or(0., |(_, _, d)| d)
+    }
+
+    pub(crate) fn nearest(
+        &self,
+        point: Vec3,
+        triangle: impl Fn(usize) -> [Vec3; 3],
+    ) -> Option<(usize, glam::Vec2, f32)> {
+        if self.order.is_empty() || !point.is_finite() {
+            return None;
+        }
+        let mut bary = glam::Vec2::ZERO;
         let bound = |i: usize| {
             let b = self.boxes[i];
             (b.lo - point)
@@ -99,9 +111,10 @@ impl SculptTree {
                     let hit = super::spatial::closest([a, b, c], point);
                     if hit.distance_sq < best || (hit.distance_sq == best && id < winner) {
                         if hit.distance_sq == 0. {
-                            return 0.;
+                            return Some((id, hit.bary, 0.));
                         }
                         winner = id;
+                        bary = hit.bary;
                         best = hit.distance_sq;
                         sign = if (b - a).cross(c - a).dot(hit.offset) < 0. {
                             -1.
@@ -128,9 +141,9 @@ impl SculptTree {
             }
         }
         if best.is_finite() {
-            sign * best.sqrt()
+            Some((winner, bary, sign * best.sqrt()))
         } else {
-            0.
+            None
         }
     }
 
