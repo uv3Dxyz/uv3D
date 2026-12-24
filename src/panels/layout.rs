@@ -12,16 +12,23 @@ pub(crate) enum Editor {
     Viewport,
     Nodes,
     Properties,
+    Timeline,
 }
 
 impl Editor {
-    pub(super) const ALL: [Self; 3] = [Self::Viewport, Self::Nodes, Self::Properties];
+    pub(super) const ALL: [Self; 4] = [
+        Self::Viewport,
+        Self::Nodes,
+        Self::Properties,
+        Self::Timeline,
+    ];
 
     pub(super) fn title(self) -> &'static str {
         match self {
             Self::Viewport => "3D Viewport",
             Self::Nodes => "Node Editor",
             Self::Properties => "Node Properties",
+            Self::Timeline => "Timeline",
         }
     }
 
@@ -30,6 +37,7 @@ impl Editor {
             Self::Viewport => Icon::Cube,
             Self::Nodes => Icon::Graph,
             Self::Properties => Icon::Sliders,
+            Self::Timeline => Icon::Timeline,
         }
     }
 
@@ -37,6 +45,7 @@ impl Editor {
         match self {
             Self::Viewport => vec2(360., 250.),
             Self::Nodes | Self::Properties => vec2(310., 180.),
+            Self::Timeline => vec2(310., 126.),
         }
     }
 }
@@ -152,7 +161,10 @@ impl Layouts {
                 return Err("Unexpected node editor.");
             }
         }
-        if copies.iter().any(|p| p.editor != Editor::Properties) {
+        if copies
+            .iter()
+            .any(|p| !matches!(p.editor, Editor::Properties | Editor::Timeline))
+        {
             return Err("Missing panel view.");
         }
         Ok(())

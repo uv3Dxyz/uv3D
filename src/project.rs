@@ -170,15 +170,19 @@ impl Studio {
         Ok(())
     }
 
-    pub fn save_project(&mut self, path: &Path) -> Result<(), String> {
+    pub(crate) fn write_project_copy(&self, path: &Path) -> Result<(), String> {
         self.validate_project()?;
         let file = Project {
             format: FORMAT.into(),
             version: VERSION,
-            studio: &*self,
+            studio: self,
         };
         // Avoid adding multiple indented lines per painted element.
-        files::write_file(path, |w| serde_json::to_writer(w, &file))?;
+        files::write_file(path, |w| serde_json::to_writer(w, &file))
+    }
+
+    pub fn save_project(&mut self, path: &Path) -> Result<(), String> {
+        self.write_project_copy(path)?;
         self.project.path = Some(path.to_owned());
         self.project.recovered = false;
         self.mark_saved();
@@ -186,7 +190,7 @@ impl Studio {
         Ok(())
     }
 
-    pub fn load_project(&mut self, path: &Path) -> Result<(), String> {
+    pub(crate) fn read_project(path: &Path) -> Result<Self, String> {
         let bytes = fs::read(path).map_err(|e| e.to_string())?;
         let file: Project<Studio> =
             serde_json::from_slice(&bytes).map_err(|e| format!("Invalid uv3D project. {e}"))?;
@@ -197,6 +201,11 @@ impl Studio {
         loaded.validate_project()?;
         loaded.graph.normalize_after_load();
         loaded.objects.retain(&loaded.graph);
+        Ok(loaded)
+    }
+
+    pub fn load_project(&mut self, path: &Path) -> Result<(), String> {
+        let loaded = Self::read_project(path)?;
         self.replace_project(loaded, Some(path));
         Ok(())
     }

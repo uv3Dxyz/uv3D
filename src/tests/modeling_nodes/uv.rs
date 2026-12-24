@@ -157,6 +157,24 @@ fn uv_canvas_moves_a_vertex_and_escape_cancels_the_preview() {
 }
 
 #[test]
+fn uv_editor_exposes_texture_preview_and_keeps_checker_as_fallback() {
+    let mut h = transforms::cube();
+    let id = h.add("UV");
+    h.frame(vec![]);
+    let before = output(&h.studio.graph, id);
+    h.click(h.label("3D checker"));
+    h.label("Workbench");
+    h.click(h.label("Texture"));
+    h.label("Open PNG…");
+    h.click(h.label("Normal"));
+    let camera = serde_json::to_value(&h.studio.camera).unwrap();
+    assert_eq!(camera["texture"]["map"], "Normal");
+    assert_eq!(camera["workbench"]["colors"], "Texture");
+    assert_eq!(*output(&h.studio.graph, id), *before);
+    h.label("3D checker");
+}
+
+#[test]
 fn uv_editor_select_transform_and_undo() {
     let mut h = transforms::cube();
     let id = h.add("UV");

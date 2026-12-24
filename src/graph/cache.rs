@@ -188,6 +188,7 @@ impl Clone for Graph {
     fn clone(&self) -> Self {
         Self {
             nodes: self.nodes.clone(),
+            timeline: self.timeline,
             next_id: self.next_id,
             filters: FilterCache::default(),
             splines: Default::default(),
@@ -198,6 +199,6 @@ impl Clone for Graph {
 
 impl PartialEq for Graph {
     fn eq(&self, other: &Self) -> bool {
-        self.next_id == other.next_id && self.nodes == other.nodes
+        self.next_id == other.next_id && self.same_animation_state(other)
     }
 }

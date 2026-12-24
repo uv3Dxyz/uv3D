@@ -1,3 +1,14 @@
+struct Workbench {
+    engine: vec4f, // EEVEE exposure multiplier (zero for Workbench), sun, sky, SSAO
+    lights: array<vec4f, 4>,
+    studio: vec4f, // ambient, highlights, flat, vertex paint
+    background: vec4f,
+    outline: vec4f,
+    detail: vec4f, // ridge, valley, cull, use material
+    sun: vec4f, // direction to light, shadow strength
+    light_matrix: mat4x4f,
+}
+
 struct Uniforms {
     view_proj: mat4x4f,
     inverse: mat4x4f,
@@ -5,6 +16,8 @@ struct Uniforms {
     settings: vec4f, // grid, wire, NDC units per UI point
     shading: vec4f, // MatCap layer, horizontal sign, deviation range, reference pass
     tint: vec4f,
+    workbench: Workbench,
+    image: vec4f, // single tile origin, map kind (0 = no texture), UDIM set
 }
 
 struct Part {
@@ -12,12 +25,19 @@ struct Part {
     clip_from_local: mat4x4f,
     normal: mat4x4f,
     color: vec4f,    // RGB, metallic
-    settings: vec4f, // roughness, primitive (flat/smooth/curve/points), selection mode, orientation
+    settings: vec4f, // roughness, primitive, selection mode, signed object ID
 }
 @group(0) @binding(0) var<uniform> scene: Uniforms;
 @group(0) @binding(1) var<storage, read> parts: array<Part>;
 @group(0) @binding(2) var captures: texture_2d_array<f32>;
 @group(0) @binding(3) var capture_filter: sampler;
+@group(1) @binding(0) var surfaces: texture_2d<u32>;
+@group(1) @binding(1) var surface_depth: texture_depth_2d;
+@group(1) @binding(2) var shadows: texture_depth_2d;
+@group(1) @binding(3) var shadow_filter: sampler_comparison;
+@group(2) @binding(0) var image_map: texture_2d_array<f32>;
+@group(2) @binding(1) var image_filter: sampler;
+@group(2) @binding(2) var<storage, read> tile_layers: array<u32>;
 
 struct Screen {
     @builtin(position) clip: vec4f,
@@ -56,6 +76,7 @@ fn background_fs(input: Screen) -> @location(0) vec4f {
     let ndc = input.ndc;
     let glow = max(0.0, 1.0 - 0.48 * dot(ndc, ndc) - ndc.y * 0.3);
     var color = vec3f(0.124, 0.134, 0.162) + vec3f(0.066, 0.072, 0.09) * glow;
+    color = mix(color, scene.workbench.background.rgb, scene.workbench.background.a);
     if scene.settings.x == 0. { return vec4f(color, 1); }
     let ortho = orthographic();
     let near = unproject(ndc, select(0., 0.5, ortho));
@@ -83,14 +104,41 @@ struct Surface {
     @location(5) weight: f32,
     @location(6) preview: vec4f,
     @location(7) deviation: f32,
+    @location(8) @interpolate(flat) object: f32,
+    @location(9) projected: vec4f,
+    @location(10) @interpolate(flat) slot: u32,
+    @location(11) local_pos: vec3f,
+    @location(12) bary: vec3f,
+    @location(13) @interpolate(flat) vertex_id:u32,
 }
 
 @vertex
-fn mesh_vs(@location(0) position: vec3f, @location(1) normal: vec3f, @location(2) ao: f32, @location(3) part_index: u32, @location(4) selection: u32, @location(5) weight: f32, @location(6) preview: vec4f) -> Surface {
+fn mesh_vs(@location(0) position: vec3f, @location(1) normal: vec3f, @location(2) ao: f32, @location(3) part_index: u32, @location(4) selection: u32, @location(5) weight: f32, @location(6) preview: vec4f, @builtin(vertex_index) vertex:u32) -> Surface {
     let part = parts[part_index];
     let world = part.model * vec4f(position, 1);
     let n = normalize((part.normal * vec4f(normal, 0)).xyz);
-    return Surface(part.clip_from_local * vec4f(position, 1), world.xyz, n, ao, part.color, part.settings.xyz, weight, preview,bitcast<f32>(selection));
+    let clip = part.clip_from_local * vec4f(position, 1);
+    var bary=vec3f(0.);
+    bary[vertex%3u]=1.;
+    return Surface(clip, world.xyz, n, ao, part.color, part.settings.xyz, weight, preview, bitcast<f32>(selection), part.settings.w, clip, part_index, position,bary,vertex);
+}
+
+@vertex
+fn shadow_vs(@location(0) position: vec3f, @location(3) index: u32) -> @builtin(position) vec4f {
+    return scene.workbench.light_matrix * (parts[index].model * vec4f(position, 1));
+}
+
+fn surface_normal(input: Surface, front: bool) -> vec3f {
+    let face = cross(dpdy(input.position), dpdx(input.position));
+    let interpolated = select(-input.normal, input.normal, front == (input.object > 0.));
+    return normalize(select(face, interpolated, input.settings.y > 0.5 && dot(interpolated, interpolated) > 1e-10));
+}
+
+@fragment
+fn surface_fs(input: Surface, @builtin(front_facing) front: bool) -> @location(0) vec2u {
+    let n = surface_normal(input, front);
+    if scene.workbench.detail.z > 0. && front != (input.object > 0.) { discard; }
+    return vec2u(pack4x8snorm(vec4f(n, 0.)), u32(abs(input.object)));
 }
 
 // Share the exact clip transform with the color pass. No lighting or
@@ -116,10 +164,175 @@ fn field_color(weight:f32, preview:vec4f) -> vec3f {
     return select(weight_color(weight),preview.rgb,preview.a > 0.5);
 }
 
+// Four softboxes in either view or world space. Uniform colors ignore
+// material roughness and metallic so object comparisons stay consistent.
+fn studio_color(base: vec3f, n: vec3f, v: vec3f, roughness: f32, metallic: f32) -> vec3f {
+    let rig = scene.workbench;
+    let rough = mix(0.52, roughness, rig.detail.w);
+    let reflected = reflect(-v, n);
+    let exponent = 2. + 126. * pow(1. - rough, 3.);
+    let specular = mix(vec3f(0.33), base, metallic) * (1. - 0.82 * rough) * rig.studio.y;
+    let diffuse = base * (1. - 0.50 * metallic * rig.studio.y);
+    var color = diffuse * rig.studio.x;
+    let tint = array(vec3f(1., 0.975, 0.95), vec3f(0.84, 0.91, 1.),
+                     vec3f(0.89, 0.96, 1.), vec3f(1., 0.87, 0.83));
+    for (var i = 0u; i < 4u; i++) {
+        let light = rig.lights[i];
+        let facing = dot(n, light.xyz);
+        let wrap = saturate((facing + 0.19) / 1.19);
+        let gloss = pow(saturate(dot(reflected, light.xyz)), exponent) * smoothstep(0., 0.25, facing);
+        color += tint[i] * light.w * (diffuse * wrap + specular * gloss);
+    }
+    return color;
+}
+
+fn shadow_factor(position: vec3f, n: vec3f) -> f32 {
+    let light = scene.workbench.sun;
+    if light.w == 0. { return 1.; }
+    let texel = 1. / f32(textureDimensions(shadows).x);
+    let p = scene.workbench.light_matrix * vec4f(position, 1.);
+    let light_normal = normalize((scene.workbench.light_matrix * vec4f(n, 0.)).xy + vec2f(1e-10));
+    let facing = dot(light.xyz, n);
+    let uv = p.xy * vec2f(0.5, -0.5) + 0.5 + light_normal * vec2f(1.,-1.) * (1. - saturate(facing)) * texel;
+    let z = p.z - 0.7 * texel;
+    // Four bilinear depth comparisons soften the edge of a cast shadow.
+    var visibility = 0.;
+    for (var i = 0u; i < 4u; i++) {
+        let offset = vec2f(f32(i & 1u), f32(i >> 1u)) - 0.5;
+        visibility += textureSampleCompareLevel(shadows, shadow_filter, uv + offset * texel, z);
+    }
+    return mix(1. - light.w, 1., 0.25 * visibility * smoothstep(0., 0.26, facing));
+}
+
+// Use panel-local projected positions. The main render target can contain
+// many viewports, each with its own single-sample surface buffer.
+fn surface_detail(input: Surface, n: vec3f, color: vec3f) -> vec3f {
+    let rig = scene.workbench;
+    let cavity = any(rig.detail.xy > vec2f(0.));
+    if !cavity && rig.outline.a == 0. { return color; }
+    let dim = vec2i(textureDimensions(surfaces));
+    let uv = input.projected.xy / input.projected.w * vec2f(0.5, -0.5) + 0.5;
+    let pixel = clamp(vec2i(uv * vec2f(dim)), vec2i(0), dim - 1);
+    let id = u32(abs(input.object));
+    let axes = transpose(scene.view_proj);
+    let right = normalize(axes[0].xyz);
+    let up = normalize(axes[1].xyz);
+    let scale = 2. * input.projected.w / (f32(dim.y) * length(axes[1].xyz));
+    let directions = array(vec2i(1,0), vec2i(-1,0), vec2i(0,1), vec2i(0,-1));
+    var curvature = 0.;
+    var occlusion = 0.;
+    for (var i = 0u; i < 4u; i++) {
+        let step = directions[i];
+        if rig.outline.a > 0. {
+            let q = clamp(pixel + step, vec2i(0), dim - 1);
+            if textureLoad(surfaces, q, 0).y != id && textureLoad(surface_depth, q, 0) >= input.clip.z {
+                return rig.outline.rgb;
+            }
+        }
+        if !cavity { continue; }
+        let q = clamp(pixel + step * 2, vec2i(0), dim - 1);
+        let adjacent = textureLoad(surfaces, q, 0);
+        // A fold can project two distant parts of the same object next
+        // to each other. Do not treat the occlusion edge as a crease.
+        let ndc_near = ((vec2f(q) + 0.5) / vec2f(dim) - 0.5) * vec2f(2., -2.);
+        let adjacent_pos = unproject(ndc_near, textureLoad(surface_depth, q, 0));
+        if adjacent.y == id && distance(input.position, adjacent_pos) < scale * 12. {
+            let normal = unpack4x8snorm(adjacent.x).xyz;
+            let axis = right * f32(step.x) - up * f32(step.y);
+            curvature += dot(normal - n, axis);
+        }
+        // A wider depth tap catches nearby surfaces in recesses. Reject
+        // distant geometry and empty pixels to prevent silhouette halos.
+        let far = clamp(pixel + step * 7, vec2i(0), dim - 1);
+        let depth = textureLoad(surface_depth, far, 0);
+        if depth < 1. {
+            let ndc = ((vec2f(far) + 0.5) / vec2f(dim) - 0.5) * vec2f(2., -2.);
+            let delta = unproject(ndc, depth) - input.position;
+            let distance = max(length(delta), scale);
+            occlusion += saturate(dot(delta, n) / distance - 0.09) * (1. - smoothstep(8., 28., distance / scale));
+        }
+    }
+    let ridge = min(max(curvature, 0.), 1.) * rig.detail.x;
+    let valley = (min(max(-curvature, 0.), 1.) + occlusion * 0.38) * rig.detail.y;
+    return color * max(0.25, 1. - 0.32 * valley) + vec3f(0.19 * ridge);
+}
+
+fn linear_rgb(color: vec3f) -> vec3f {
+    let c = max(color,vec3f(0.));
+    return select(c / 12.92, pow((c + 0.055) / 1.055,vec3f(2.4)), c > vec3f(0.04045));
+}
+
+fn display_rgb(color: vec3f) -> vec3f {
+    let c = max(color,vec3f(0.));
+    return select(c * 12.92, 1.055 * pow(c,vec3f(1./2.4)) - 0.055, c > vec3f(0.0031308));
+}
+
+fn display_surface(linear: vec3f) -> vec3f {
+    if scene.workbench.engine.x == 0. {return display_rgb(linear);}
+    let x = min(max(linear,vec3f(0.))*scene.workbench.engine.x,vec3f(1e4));
+    // Filmic shoulder to keep the highlights of metallic surfaces readable.
+    return display_rgb(saturate((x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14)));
+}
+
+fn ambient_visibility(input: Surface, n: vec3f) -> f32 {
+    let strength=scene.workbench.engine.w;
+    if strength == 0. {return 1.;}
+    let dims = vec2f(textureDimensions(surface_depth));
+    let center = (input.projected.xy/input.projected.w*vec2f(0.5,-0.5)+0.5)*dims;
+    let scale = 2.*input.projected.w/(dims.y*length(transpose(scene.view_proj)[1].xyz));
+    let radius = clamp(dims.y*0.045,5.,62.);
+    var occlusion=0.;
+    for (var i=0u;i<12u;i++){
+        let phi=f32(i)*2.399963;
+        let pixel=floor(center+vec2f(cos(phi),sin(phi))*(2.+radius*(f32(i)+0.5)/12.));
+        if any(pixel<vec2f(0.)) || any(pixel>=dims) {continue;}
+        let depth=textureLoad(surface_depth,vec2i(pixel),0);
+        if depth>=1. {continue;}
+        let world=unproject(((pixel+0.5)/dims-0.5)*vec2f(2.,-2.),depth);
+        let d=world-input.position;
+        let dist=max(length(d),scale);
+        occlusion+=saturate(dot(n,d)/dist-0.065)*(1.-smoothstep(radius,3.*radius,dist/scale));
+    }
+    return 1.-strength*saturate(occlusion/6.);
+}
+
+fn sky(direction: vec3f,rough:f32)->vec3f{
+    let t=smoothstep(-0.45,0.65,direction.z);
+    let diffuse=mix(vec3f(0.092,0.084,0.081),vec3f(0.44,0.54,0.71),t);
+    let reflection=pow(saturate(dot(direction,normalize(vec3f(0.8,0.35,0.58)))),mix(90.,2.,rough));
+    let horizon=pow(1.-abs(clamp(direction.z,-1.,1.)),mix(24.,2.,rough));
+    return (diffuse+(0.42*horizon+2.6*reflection)*(1.-rough))*scene.workbench.engine.z;
+}
+
+// Linear-light forward shading with a GGX distribution, height-correlated
+// Smith visibility and Schlick Fresnel. Only direct light receives sun shadows.
+fn eevee_surface(input: Surface, base:vec3f,n:vec3f,v:vec3f,roughness:f32,metalness:f32,specular:vec3f,visibility:f32)->vec3f {
+    let light=scene.workbench.sun.xyz;
+    let h=normalize(v+light+vec3f(1e-8));
+    let nv=max(dot(n,v),0.0001);
+    let nl=saturate(dot(n,light));
+    let nh=saturate(dot(n,h));
+    let lh=saturate(dot(light,h));
+    let metal=saturate(metalness);
+    let rough=clamp(roughness,0.065,1.);
+    let f0=mix(saturate(specular),base,metal);
+    let f=f0+(1.-f0)*pow(1.-lh,5.);
+    let a2=rough*rough*rough*rough;
+    let denom=nh*nh*(a2-1.)+1.;
+    let distribution=a2/(3.14159265*denom*denom);
+    let smith=0.5/max(nl*sqrt(nv*nv*(1.-a2)+a2)+nv*sqrt(nl*nl*(1.-a2)+a2),1e-5);
+    let albedo=(1.-metal)*base;
+    let direct=albedo*(1.-f)/3.14159265+distribution*smith*f;
+    let sun=vec3f(1.,0.952,0.887)*scene.workbench.engine.y*nl*shadow_factor(input.position,n);
+    let indirect=sky(n,1.)*albedo*(1.-f0);
+    let grazing=max(f0,vec3f(1.-rough));
+    let spec=(f0+(grazing-f0)*pow(saturate(1.-nv),5.))*(1.-0.5*rough);
+    return direct*sun + visibility*(indirect+sky(reflect(-v,n),rough)*spec);
+}
+
 @fragment
-fn solid_fs(input: Surface) -> @location(0) vec4f {
-    let face = normalize(cross(dpdy(input.position), dpdx(input.position)));
-    let n = select(face, normalize(input.normal), input.settings.y > 0.5);
+fn solid_fs(input: Surface, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+    var n = surface_normal(input, front);
     let v = toward_eye(input.position);
     let l = normalize(vec3f(-0.55,-0.60,0.86));
     let fill = normalize(vec3f(0.85,0.35,0.45));
@@ -128,15 +341,39 @@ fn solid_fs(input: Surface) -> @location(0) vec4f {
     let diffuse = max(dot(n,l), 0.0);
     let bounce = max(dot(n,fill), 0.0);
     let rim = pow(1.0 - saturate(dot(n,v)), 3.0);
-    // In the UV editor the two scalar channels carry per-corner UVs.
-    // Fade distant checks toward their average to suppress moiré.
-    let tile = vec2f(input.ao, input.weight) * 16.0;
+    // Both the checker and textured mesh carry UVs in the two scalar
+    // channels. The baker rasterizes with a downward image Y axis.
+    let coord = vec2f(input.ao, input.weight);
+    let tile = coord * 16.0;
     let footprint = fwidth(tile);
+    let tiled = scene.image.w > 0.;
+    let origin = select(scene.image.xy, floor(coord), tiled);
+    let local = coord - origin;
+    let image_uv = vec2f(local.x, 1. - local.y);
+    // Take derivatives before wrapping. Adjacent tiles need independent
+    // filtering even if the boundary cuts across one triangle.
+    let dx = dpdx(coord) * vec2f(1., -1.);
+    let dy = dpdy(coord) * vec2f(1., -1.);
+    let px = dpdx(input.position);
+    let py = dpdy(input.position);
+    let textured = scene.image.z > 0.;
+    var layer = 0i;
+    if tiled {
+        layer = -1;
+        if all(origin >= vec2f(0.)) && origin.x < 10. && origin.y < 900. {
+            let index = u32(origin.x + 10. * origin.y);
+            if index < arrayLength(&tile_layers) {
+                layer = i32(tile_layers[index]) - 1;
+            }
+        }
+    }
+    let covered = textured && layer >= 0 && all(local >= vec2f(0.)) && all(local <= vec2f(1.));
+    if scene.workbench.detail.z > 0. && front != (input.object > 0.) { discard; }
     if scene.shading.w > 0. {
         let edge = pow(1.0 - saturate(abs(dot(n,v))), 2.0);
         return vec4f(scene.tint.rgb * (0.50 + 0.44 * abs(dot(n,l)) + 0.26 * edge),scene.tint.a);
     }
-    if input.settings.z < 0. {
+    if input.settings.z < 0. && !covered {
         let parity = abs(fract((floor(tile.x) + floor(tile.y)) * 0.5) * 2.0);
         let value = mix(parity, 0.5, smoothstep(0.35, 1.2, max(footprint.x, footprint.y)));
         let checker = mix(vec3f(0.26,0.31,0.39),vec3f(0.82,0.87,0.94),value);
@@ -145,53 +382,91 @@ fn solid_fs(input: Surface) -> @location(0) vec4f {
     }
     // MSAA can extrapolate slightly beyond a triangle at its boundary.
     // Only the -1 sentinel should fall back to material shading.
-    if input.weight > -0.5 {
+    if scene.image.z == 0. && input.weight > -0.5 {
         let light = (0.62 + 0.34 * diffuse + 0.16 * bounce) * input.ao;
         return vec4f(field_color(input.weight,input.preview) * light + vec3f(0.13 * rim), scene.eye.w);
     }
-    let reflected = reflect(-v,n);
-    let shine = pow(saturate(dot(reflected,l)), mix(110.,4.,sqrt(roughness)));
-    let softbox = pow(saturate(dot(reflected,fill)), 10.);
-    let sky = 0.32 + 0.12 * n.z;
-    let base = mix(input.color.rgb, input.preview.rgb, saturate(input.preview.a));
-    let tint = mix(vec3f(1), base, metal);
-    var color = base * (sky + 0.65 * diffuse + 0.30 * bounce) * (1 - 0.36 * metal);
-    color += tint * (0.50 * shine + 0.39 * softbox) * (1 - 0.85 * roughness + metal);
-    color += vec3f(0.60,0.72,1.0) * (0.25 * rim + 0.35 * pow(bounce, 5.0));
-    color += vec3f(0.11,0.065,0.16) * max(0.0, -n.z);
+    let paint = saturate(input.preview.a) * scene.workbench.studio.w;
+    var base = mix(input.color.rgb, input.preview.rgb, paint);
+    let ao = select(input.ao, 1., scene.image.z != 0.);
+    if covered {
+        let texel = textureSampleGrad(image_map, image_filter, image_uv, layer, dx, dy);
+        if scene.image.z == 2. && scene.workbench.studio.z == 0. {
+            // Reconstruct the baker's tangent and handed bitangent per triangle,
+            // including mirrored islands, nonuniform scaling and UV seams.
+            let det = dx.x * dy.y - dy.x * dx.y;
+            if abs(det) > 1e-16 {
+                let raw_t = (px * dy.y - py * dx.y) / det;
+                let raw_b = (py * dx.x - px * dy.x) / det;
+                let tangent = raw_t - n * dot(raw_t, n);
+                if dot(tangent, tangent) > 1e-18 {
+                    let t = normalize(tangent);
+                    let b = cross(n, t) * sign(dot(cross(n,t), raw_b));
+                    let sample_n = texel.rgb * 2. - 1.;
+                    let detail = t * sample_n.x + b * sample_n.y + n * sample_n.z;
+                    if dot(detail, detail) > 1e-10 {
+                        n = normalize(mix(n, normalize(detail), texel.a));
+                    }
+                }
+            }
+        } else if scene.image.z >= 3. {
+            // AO and height are scalar maps. The baker writes equal channels.
+            let occlusion = scene.image.z == 3. && scene.workbench.studio.z == 0.;
+            base = mix(base, select(vec3f(texel.r), base * texel.r, occlusion), texel.a);
+        } else {
+            base = mix(base, texel.rgb, texel.a);
+        }
+    }
+    // NODE_SURFACE
+    var color = base;
     // Sculpt stores protection below the unpainted weight sentinel.
-    let protection = saturate(-1.0 - input.weight);
-    if scene.shading.x > 0. {
+    let protection = select(saturate(-1.0 - input.weight), 0., scene.image.z != 0.);
+    if scene.workbench.engine.x>0. {
+        color=display_surface(eevee_surface(input,linear_rgb(base),n,v,roughness,metal,vec3f(0.04),ambient_visibility(input,n))*ao);
+    } else if scene.shading.x > 0. {
         let camera = transpose(scene.view_proj);
         let right = normalize(camera[0].xyz);
         let up = normalize(camera[1].xyz);
         let uv = vec2f(dot(n,right)*scene.shading.y,-dot(n,up))*0.497 + vec2f(0.5);
         let lighting = textureSampleLevel(captures,capture_filter,uv,i32(scene.shading.x),0.0).rgb;
-        color = mix(lighting,input.preview.rgb*(0.39+0.57*diffuse+0.15*bounce),saturate(input.preview.a));
+        let tint = mix(input.color.rgb, vec3f(1.), scene.workbench.detail.w);
+        color = mix(lighting * tint, input.preview.rgb * (0.39+0.57*diffuse+0.15*bounce), paint) * ao;
+        if covered && scene.image.z != 2. { color = lighting * base; }
+    } else if scene.workbench.studio.z == 0. {
+        color = studio_color(base, n, v, roughness, metal) * ao;
     }
     if scene.shading.z > 0. {
         let t = clamp(input.deviation/scene.shading.z,-1.0,1.0);
         let pole = select(vec3f(0.15,0.42,1.0),vec3f(1.,0.28,0.13),t>0.);
         color = mix(vec3f(0.32,0.90,0.63),pole,abs(t))*(0.64+0.32*diffuse+0.10*bounce);
     }
-    return vec4f(color * input.ao * (1.0 - protection * 0.76), scene.eye.w);
+    if scene.workbench.engine.x==0. {color*=shadow_factor(input.position,n);}
+    color = surface_detail(input, n, color);
+    if input.settings.z < 0. {
+        color = mix(color, vec3f(1., 0.61, 0.19), 0.72 * saturate(input.preview.r));
+    }
+    return vec4f(color * (1.0 - protection * 0.76), scene.eye.w);
 }
 
 struct Wire {
     @builtin(position) clip: vec4f,
     @location(0) @interpolate(flat) mode: f32,
+    @location(1) color: vec3f,
 }
 
 @vertex
-fn wire_vs(@location(0) position: vec3f, @location(3) index: u32) -> Wire {
+fn wire_vs(@location(0) position: vec3f, @location(3) index: u32, @location(5) weight: f32, @location(6) preview: vec4f) -> Wire {
     let mode = parts[index].settings.z;
-    if mode < 1.5 && scene.settings.y < 0.5 { return Wire(vec4f(0.,0.,-1.,1.), mode); }
-    return Wire(parts[index].clip_from_local * vec4f(position, 1), mode);
+    if mode < 1.5 && scene.settings.y < 0.5 { return Wire(vec4f(0.,0.,-1.,1.), mode, vec3f(0.)); }
+    let base = mix(parts[index].color.rgb, preview.rgb, preview.a * scene.workbench.studio.w);
+    let color = select(base, field_color(weight, preview), weight > -0.5 && scene.image.z == 0.);
+    return Wire(parts[index].clip_from_local * vec4f(position, 1), mode, color);
 }
 
 @fragment
 fn wire_fs(input: Wire) -> @location(0) vec4f {
-    if scene.eye.w < 1. && input.mode == 1. { return vec4f(1.,0.66,0.27,1.); }
+    if (scene.eye.w < 1. || scene.settings.y > 1.5) && input.mode == 1. { return vec4f(1.,0.66,0.27,1.); }
+    if scene.settings.y > 1.5 { return vec4f(input.color, 1.); }
     return vec4f(0.10, 0.09, 0.16, 1);
 }
 
@@ -258,7 +533,7 @@ fn selection_fs(input: Surface) -> @location(0) vec4f {
     let normal = select(face, normalize(input.normal), input.settings.y > 0.5);
     let light = 0.85 + 0.15 * abs(dot(normal, toward_eye(input.position)));
     var color = vec3f(1.,0.61,0.17);
-    if input.weight > -0.5 {
+    if scene.image.z == 0. && input.weight > -0.5 {
         color = mix(field_color(input.weight,input.preview), color, 0.64);
     }
     return vec4f(color * light, max(0.56, scene.eye.w));

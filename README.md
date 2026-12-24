@@ -4,6 +4,8 @@ uv3D is a native Rust prototype for procedural modeling. Arrange 3D viewports, n
 
 ## Run
 
+On Windows, the single-file build includes Workbench, EEVEE, Cycles and the supported GPU programs. Launch `uv3d.exe` directly. You need a compatible graphics driver. No separate SDK or renderer folder is required. See [building the single Windows executable](#building-the-single-windows-executable) for source builds.
+
 Use Rust 1.95 or newer, Cargo and a graphics driver with Vulkan support. The app uses egui through eframe and selects only the Vulkan backend of wgpu.
 
 ```sh
@@ -14,11 +16,140 @@ cargo run --release
 
 The starter graph is **Torus Knot → Transform → Material**. The eye on Material is on, so the viewport shows the shaded result. Drag **Tube radius** in Node Properties to reshape it. Select **Material** to change the color or roughness.
 
+## Viewport rendering
+
+Click the **Viewport shading** sphere beside the wire cube in a 3D viewport. In a narrow panel, open **Viewport display** instead. Each viewport keeps its own shading in the project. Split a view to compare different lighting on the same model. **Reset** restores the shading defaults in that view.
+
+Choose **Workbench** for studio, MatCap, flat and wireframe modes. Choose **EEVEE** for uv3D's real-time physically based preview. Adjust **Sun** and **Environment** to balance direct and ambient light, then **Exposure** to change the brightness in stops. **Azimuth** and **Elevation** aim the sun. **Shadows** and **Occlusion** add directional shadows and screen-space ambient occlusion.
+
+Both modes run on Vulkan without launching Blender. They are uv3D implementations of these viewport styles. EEVEE uses a GGX surface shader, an analytic sky, a directional light and a filmic display transform. Ray queries use uv3D mesh triangles. Blender's light probes, recursive light transport and exact color management are outside the preview.
+
+### Native Cycles
+
+Choose **Viewport shading → Cycles** for progressive path tracing. The same renderer is available in the material preview and the UV editor’s 3D panel. It runs [standalone Cycles](https://github.com/blender/cycles/tree/7c48cb71e997a022595910549ab6c5a8bb6c0e8d) inside uv3D. Neither Blender nor Python is required for rendering.
+
+- **Auto** is the default Cycles device in new projects and projects without a saved device. The viewport, material preview and surface baker try **OptiX → HIP RT → CUDA → HIP → CPU**. On a machine with both an RTX card and a compatible Radeon, OptiX goes first. Within each backend, Cycles tries compatible devices in enumeration order.
+- Auto checks drivers, hardware capabilities and packaged kernels on the render worker. If a render fails on a device, Auto discards its partial samples and retries the next candidate. The viewport shows the active backend and GPU name. If a render had to restart, hover over the fallback notice in Viewport shading for details.
+- You can select a specific backend to disable automatic switching. Explicit choices are preserved, including CPU or CUDA in older projects. To opt in on an existing project, select **Viewport shading → Cycles → Auto** and save the project. **View on mesh** transfers the selection from the material preview to the main viewport.
+- **OptiX** uses NVIDIA RTX hardware to trace rays. Cycles checks RT core support before rendering. **CUDA** uses NVIDIA GPU compute. First-time shader compilation can take a minute or more. The viewport shows elapsed time while preparing the scene.
+- **HIP RT** uses AMD hardware ray tracing on supported RDNA 2 or newer GPUs and requires both Radeon kernels. **HIP** performs software traversal on the GPU.
+- Start with **16 samples**, **6 max bounces** and **75% resolution**. Set resolution to 100% and raise the sample count for a cleaner image. Each viewport is limited to 4,194,304 pixels and 8,192 pixels per side. The shading panel shows the actual dimensions.
+- **Sun**, **Azimuth**, **Elevation** and **Environment** control lighting. **Custom background** changes the backdrop independently. **Save PNG…** writes the displayed samples without the UI, selection handles or overlays. The display and PNG use exposure in stops and an sRGB transfer curve.
+- Orbit or edit the graph to restart. The interactive mesh appears while the camera moves and until the first samples arrive. Render sessions run one at a time. Edit mode, sculpting, X-ray and attribute previews temporarily use the interactive renderer. **Restart** rebuilds the scene and reloads image files.
+- Connect **Material Output** with its target set to **Cycles** or **All**. An explicit Cycles target wins a tie. Use **Preview output** to override the selection. The viewport shows the combined pass. AOV, World, Light and Line Style outputs preview their contribution on the mesh. They do not create extra render passes or replace scene lighting.
+- All 140 editor entries have native roles. Rust resolves uniform text, groups, bundles, closures and repeat zones. All five devices use the same material compiler and native Cycles shaders. **Frame** arranges nodes. **Scene Time** follows the project timeline, including its frame rate and paused frame. **Script** compiles the expression language described below. Full OSL programs are unsupported.
+- Cycles uses triangulated geometry, transforms, material slots, custom mesh attributes, vertex colors, the active UV map and numbered PNG UDIMs. Without UVs, image sampling uses generated XY coordinates. Splines and points use tube and splat geometry for preview. **Raycast** evaluates its Value field at a triangle hit.
+- **EEVEE Specular** uses a Principled approximation. **Shader to RGB** and light queries approximate direct lighting using the viewport sun, environment and shadow rays. Results can differ from Blender. Invalid expressions, missing images or incomplete zones can show a warning and fall back to the affected material’s base shading.
+
+Open the example **Cycles-Auto.uv** to try automatic device selection. Enter **Material** in the node editor and toggle **Boolean** to compare the Color Ramp with the Script result.
+
+#### Building the single Windows executable
+
+The Rust host handles device selection, material graphs, object and material indexing, UV baking, display and runtime installation. The small SDK binding in `native/cycles` connects Rust to the real standalone Cycles C++ library. Mesh simplification uses the meshoptimizer library. Vulkan shaders use WGSL. No external renderer, Python interpreter or Blender installation is launched.
+
+Use Rust 1.95 or newer on Windows x64 with Visual Studio 2022 C++ tools, Git LFS, CMake 3.31 and Ninja. From the repository root, run the following in PowerShell. Omit the SDK variables for CPU-only Cycles, or set just the one for your GPU vendor.
+
+```powershell
+$env:UV3D_CUDA_ROOT = $env:CUDA_PATH
+$env:UV3D_HIP_ROOT = $env:HIP_PATH
+cargo build --locked --release --features cycles
+```
+
+Cargo fetches the pinned standalone Cycles revision, Windows dependencies and NVIDIA OptiX 9.0.0 headers as needed. The Rust build script compiles the SDK binding and device kernels and embeds them along with their license files. Distribute **`target/release/uv3d.exe`** on its own. The first Cycles render installs the bundled runtime in `%LOCALAPPDATA%\uv3D\runtime`. Windows needs real DLL files and Cycles loads device programs by path. The app verifies the cache against the embedded bytes before reuse. An upgrade uses a new directory when the bundled files change.
+
+- `UV3D_CUDA_ROOT` must contain `bin/nvcc.exe`. The tested build uses CUDA 12.9. To use an existing OptiX SDK, set `UV3D_OPTIX_ROOT` to the directory containing `include/optix.h`. Set `UV3D_OPTIX=0` to build CUDA alone. The default `UV3D_CUDA_ARCHS` is `sm_75;sm_80;sm_86;sm_89;sm_120;compute_75`.
+- `UV3D_HIP_ROOT` must contain `bin/hipcc.exe` and `include/hip`. Standard HIP and HIP RT build together. For a smaller build, set `UV3D_HIP_ARCHS` to a list such as `gfx1036;gfx1100;gfx1201`. The pinned Cycles version disables HIP RT on RDNA 1.
+- For a local, precompiled SDK, set `UV3D_CYCLES_RUNTIME` to a trusted directory containing the matching v6 DLL, dependencies, licenses and `lib` kernels. This skips fetching and compiling the SDK. Clear the variable to return to a source build.
+- A plain `cargo run --release` builds the lighter editor with Workbench and EEVEE. This development build can load a matching v6 Cycles runtime from a sibling `cycles` directory. The single-file build always uses its embedded runtime.
+
+Run `cargo test --locked --features cycles` for standard tests. For native renderer tests, choose a device with `UV3D_CYCLES_DEVICE` set to `AUTO`, `CPU`, `OPTIX`, `CUDA`, `HIP` or `HIP_RT`. The catalog test renders 757 graphs across 140 entries. Other tests check connected node pixel values, UDIM sampling and surface bakes of both current and saved materials.
+
+```powershell
+$env:UV3D_CYCLES_DEVICE = 'AUTO'
+cargo test --locked --features cycles -- --ignored --test-threads=1 --nocapture auto_scene render_cycles_catalog connected_cycles_nodes ortho_udim_and_sun native_surface_bake
+```
+
+### Workbench lighting
+
+| Shading | Controls |
+|---|---|
+| **Studio** | The default four-light setup follows the camera. Choose **Soft**, **Contrast** or **Rim**, rotate the lights, lock them in world space or disable specular highlights. Material roughness and metallic affect the highlights. |
+| **MatCap** | Choose one of six material captures and optionally flip its lighting horizontally. The capture supplies the surface color in Material mode. Single and Random tint the capture. |
+| **Flat** | Inspect colors without lighting. Disable shadows, cavity and outlines for an unmodified color preview. |
+| **Wireframe** | Show mesh edges without filled surfaces. **Alt+Z** reveals hidden edges. In solid modes **W** toggles a wire overlay on top of the surface. |
+
+**Material** shows the node's material and vertex paint. **Single** uses one chosen color. **Random** assigns a stable color to each graph object. **Vertex** shows paint over a white base. The background can use a custom color. These are display settings and do not change exported geometry, paint or baked textures.
+
+Enable **Cavity** to brighten ridges and darken recesses using screen-space normals and depth. **Shadows** casts a directional shadow between surfaces. Its azimuth and elevation are independent of Studio lighting. **Object outlines** draws a configurable border between objects. The orange selection outline remains separate. **Backface culling** hides the reverse side of filled faces. **X-ray** temporarily disables these surface effects and exposes an opacity slider.
+
+The [Workbench-style viewport controls](https://docs.blender.org/manual/en/5.2/editors/3dview/display/shading.html) use uv3D's own light rigs, MatCaps and a filtered shadow map.
+
+### Preview a baked texture
+
+1. Select the destination mesh with UVs. If it has none, add **UV Unwrap** or **UV** first.
+2. After **Scene → Bake texture**, click **Preview on mesh** in the completion window. The primary viewport selects and temporarily isolates the destination, loads the saved PNG and sets the tile and map type. Choose **Show full scene** or select another node to end isolation. The graph's visibility settings stay intact.
+3. For an existing PNG, open **Viewport shading → Workbench → Color → Texture → Open PNG…**. In the UV editor, click the **3D checker** or **3D texture** label to open the same controls. The 3D preview follows UV edits as you drag.
+4. To see the whole set, choose **Open UDIM…** and select any member, such as `color.1002.png`. Workbench finds the matching PNGs in that directory. The last standalone four-digit number in the filename identifies the tile. The surrounding text must match. The tile count shows how many files loaded. Hover over it for a list.
+
+The native baker suggests a numbered filename for each map type. Bake individual tiles to the same folder and keep the suggested numbering. **Preview on mesh** loads the matching set automatically when the number matches the chosen bake tile. In single-image mode **Tile** defaults to **1001** and can be changed manually.
+
+Each viewport can show a different map or set. **1001** begins at UV (0, 0), **1002** at (1, 0) and **1011** at (0, 1). Missing tiles keep their material color or UV checker. **Flat** displays the map directly. With **Studio**, **Color** shades the PNG, **Normal** applies the baker's tangent normals, and **AO** multiplies the surface color by ambient occlusion. **Height** previews displacement as grayscale without moving vertices.
+
+Workbench supports up to 256 occupied tiles numbered 1001–9999, with a maximum source size of 8192 × 8192 per PNG. Tiles share a display resolution. Mixed sizes are resampled, and large sets are reduced to fit 64 megapixels across their base images. The panel marks resized previews. Display uses 8 bits per channel and leaves the original files intact.
+
+The project stores a link, tile mode and map type. **Reload** rescans a set after adding or removing files. Use **Open UDIM…** to relink a moved set, **Clear** to remove it or **Material** to hide it. Sculpt and attribute displays temporarily take priority. Linked previews do not affect baking or mesh export.
+
+### Native material nodes
+
+Double-click a **Material** node or select it and click **Edit material nodes…** in Node Properties. Its shader graph opens inside the same Node Editor. A new graph starts with **Principled BSDF** above **Material Output**. The searchable catalog includes 140 Blender 5.3 shader nodes and shared utilities. Graphs, values, links and node positions are saved in the project. Images stay linked to disk.
+
+In **Layout**, the 3D viewport stays visible and updates as you edit. Opening a material enables node shading in the primary viewport and keeps its current Workbench, EEVEE or Cycles engine. Use the viewport shading menu to switch engines or toggle **Material nodes** for comparison with the base material. For a separate preview of the material's input mesh, click the eye in Node Properties. The **Nodes** workspace shows that preview automatically. Choose **View on mesh** there to use its shading in the main viewport.
+
+Inputs run along the top of each node and outputs along the bottom. Hover over a socket for its name and type. Click two sockets or drag between them to connect. Right-click a socket to unlink it or use **Ctrl + right drag** to cut wires. **Tools → Arrange vertically** stacks the connected branches again. Projects saved with the older horizontal editor are arranged vertically when loaded.
+
+Use the usual Node Editor controls for box selection, **Shift + click**, **Shift+D**, grid snapping, pan, zoom and **F** to frame the graph. **Ctrl+Space** maximizes the panel. When Node Properties is hidden, click **Inputs** to edit the selected shader. **Back** or **Esc** returns to the parent graph.
+
+All 140 catalog entries work in Workbench, EEVEE and Cycles within the preview limits for each engine. Select an output node and click **Preview output** to choose a different one. A bad expression, missing profile or incomplete zone reports a message in the preview. Other materials can continue rendering.
+
+The table below describes the **Workbench and EEVEE** raster previews. Both prefer a connected EEVEE Material Output over All. For path tracing, see [Native Cycles](#native-cycles).
+
+| Live preview | Scope |
+|---|---|
+| Surface | Principled, diffuse, metallic, glossy, hair, glass, emission, EEVEE Specular, Shader to RGB, Mix Shader and Add Shader. Glass samples the sky. Transparency uses alpha blending. Subsurface uses diffuse shading. |
+| Textures | PNG image and environment maps, sparse UDIMs, noise, Gabor, checker, brick, gradient, wave, Voronoi and normalized LM-63 Type C IES profiles with TILT=NONE. Up to eight distinct image sets per viewport. **Reload** refreshes a linked PNG set. |
+| Coordinates and color | UV and generated coordinates, Mapping, Normal Map, Bump, color ramps, curves, scalar and vector math, color mixing and conversions. Curves use linear segments. |
+| Volume | Connect Absorption, Scatter, Principled Volume or Volume Coefficients to **Volume**. The preview integrates a homogeneous medium over the distance to the next surface of the same object. A linked **Thickness** overrides that distance. **Displacement** perturbs shading normals. |
+| Outputs | Material combines surface and volume. AOV displays its color or value. Light and World preview their contribution on the mesh. Line Style displays an edge overlay. These output previews leave the scene lighting and exported images unchanged. |
+
+#### Using the native utilities
+
+- **Group** opens a nested graph with one input and one result. Connect nodes between Group Input and Group Output. **Parent graph** returns to the outer tree. For a visual group, add **Frame**, name it and use the frame selector on each child. Drag the frame to move its members.
+- **Repeat Input** creates a matching output. Connect **Value** through the loop body back to **Repeat Output → Value**. Each pass receives the previous result, starting with **Initial**. Zero passes return Initial. The preview accepts up to 64 iterations.
+- **Closure Input** creates a matching Closure Output. Connect Argument through the graph to Result. Connect Closure to **Evaluate Closure** and supply an argument there. **Combine Bundle**, **Join Bundle** and **Separate Bundle** carry four channels A–D. A connected field from the second bundle takes precedence.
+- **Text** tools evaluate uniform values and show their results in the inspector. Use **String Length**, **Match String** or **String to Value** to drive a shader. **Format String** accepts four positional fields such as `{0}` and `{1:.2f}`. Menu Switch selects between two inputs. Scene Time uses the project playhead and frame rate.
+- **Script** accepts a bounded expression, for example `mix(Input, color(u, v, 0.5), 0.5)`. Variables include `Input`, `P`, `N`, `I`, `u`, `v` and `time`. Arithmetic, vector constructors, trigonometry, noise and common math functions are available. Import copies text into the project. Arbitrary code, external libraries and full OSL programs are unsupported.
+- **Attribute** reads a graph attribute by name or a built-in value such as `position`, `normal`, `color`, `index`, `generated` or `UVMap`. Face values are constant per face. Edge samples are averaged at their endpoints. Volume Info can read density, temperature and flame from mesh attributes. Missing UVs use generated coordinates.
+- **Raycast** intersects the visible mesh set, including faces hidden behind other geometry. Its **Value** input evaluates a field at the hit. In Workbench and EEVEE, **Ray Portal** samples the hit material's base color or the sky. For raster scenes beyond the 128 MiB material buffer budget, ray queries can fall back to screen depth and volume thickness to bounds. Raster Bevel uses neighboring screen normals. Wireframe follows triangles.
+
+The previews approximate Blender's shading and procedural patterns. Hair Info and UV Along Stroke use sampled splines with a generated cross section. Point Info and Particle Info use mesh points with a display radius. Static points have zero velocity, an effectively unlimited lifetime and an age based on elapsed time. uv3D has no Blender particle simulation, fluid grids, multiple volume scattering or Freestyle renderer. The native group, script, bundle and zone interfaces are fixed.
+
+#### Material workflow
+
+1. Use **Add** to insert a node. To place one under the pointer, press **Tab** or right-click in the canvas, search, then click to place. Select the node to edit it in **Node Properties**. **Show all sockets** exposes additional inputs and outputs.
+2. Try **Noise Texture → Factor** into **Color Ramp → Factor**, then **Color Ramp → Color** into **Principled BSDF → Base Color**. Adjust the ramp stops in Node Properties. Click the plot in an RGB, Vector or Float Curve node to insert control points. For baked maps, use **Image Texture → Open image…** and enable **UDIM set** for numbered files. Use **Non-Color** for data maps.
+3. Connect **UV** or **UV Unwrap** upstream of **Material** if the mesh has no UVs. In the material graph's **Tools** menu, choose a tile resolution and **Bake surface…**, then pick a parent folder. Standalone Cycles writes a new folder of numbered surface PNGs. Click **Preview on mesh** to view the result. Bake again after editing the graph.
+4. **Tools → Save material…** saves the editable graph in a `.uvmat` file. **Load material…** opens a material or a `.uv` project with a single material graph. Image and UDIM files stay linked. Keep texture files next to the saved material or in its subdirectories to move them together.
+5. **Export mesh and material…** writes a separate `.uv` project with the evaluated mesh and editable graph. **Bake saved material…** applies a saved graph to the current mesh for baking and leaves the open graph intact.
+
+These native files replace the previous Blender exchange tools. uv3D does not open or write `.blend` files.
+
+The surface baker uses the Cycles combined pass with the selected Cycles device, samples and preview lighting. Scene Time uses the frame selected when the bake begins. PNGs contain sRGB color, transparency and four pixels of edge padding. View-dependent effects and volumes may look different from a camera render. The limit is 4096 pixels per side, 256 UDIM tiles and 128 megapixels per set. **Scene → Bake texture** remains the separate tool for geometric, paint and projection maps.
+
 ## Arrange panels
 
 Each workspace tab (**Layout**, **Viewport** and **Nodes**) keeps its own arrangement in the project. Click the icon at the left of a panel header or right-click its title to open the panel menu.
 
-- **Change editors** by choosing **3D Viewport**, **Node Editor** or **Node Properties**.
+- **Change editors** by choosing **3D Viewport**, **Node Editor**, **Node Properties** or **Timeline**.
 - **Split** by dragging a corner inward. Drag sideways for columns or up and down for rows. The menu also offers **Split Vertical** and **Split Horizontal** for equal halves. Enlarge the panel if a direction is unavailable.
 - **Resize** by dragging a divider. Double-click it to balance the two sides.
 - **Maximize** the panel under the pointer with **Ctrl+Space**. Press it again or click the layout icon in the top left to restore the previous arrangement. Maximizing is temporary and leaves the saved layout intact.
@@ -30,6 +161,32 @@ All panels share the graph and selection. Split a 3D viewport to compare two cam
 Scrolling stops at panel boundaries. In very narrow 3D views, open **Viewport display** to switch projection, and use the sliders icon beside the sculpt brush to adjust radius and strength. When a UV or point-pair node is active, the primary viewport hosts its specialized editor and extra viewports keep showing the scene.
 
 **View → Reset panel layout** restores the starting arrangement of all three tabs.
+
+## Timeline and keyframes
+
+Open **View → Timeline** or click the clock in the top toolbar. You can also add a **Timeline** node in the Node Editor. Its frame, range, FPS and playback options control the same clock in every workspace. Double-click the node to show the panel. You can hide the panel or delete the node and keep the animation.
+
+1. Select the starter **Transform** node. Hover over the **Rotation Z** field in Node Properties and press **I** to set a key at frame 1.
+2. Click the ruler at frame 61, set **Rotation Z** to **180°**, then press **I** over the field again. You can also click its diamond.
+3. Set **End** to 61. Press **Shift+Left**, then **Space** to preview. Press **Space** again to pause.
+
+The clock defaults to frames 1–250 at 24 fps. **Scene Time** outputs the current frame and seconds measured from frame 1. Workbench and Eevee preview the evaluated scene. Cycles uses the interactive preview while the scene changes and refines the image when you pause. Surface baking uses the current pose and shader time. Save a **.uv** file to keep the playhead, tracks and timeline settings. Existing geometry exports capture a single pose.
+
+| Control | Action |
+| --- | --- |
+| **I** / **Alt+I** | Insert or replace / remove keys. Hover a property for one channel. In the Node Editor or Timeline, key selected nodes. Over an object in the viewport, key its transform, creating a Transform node when needed. In mesh Edit Mode, **I** still insets. |
+| **Auto Key** (record circle) | Record changes to supported properties at the current frame. Key the starting pose before moving to another frame. |
+| **Space / Shift+Space** | Play forward or backward. Press again to pause. |
+| **Left / Right** | Step one frame. Hold **Shift** to jump to the playback limits. |
+| **Down / Up** | Jump to the previous or next key. |
+| **Click or drag** | Scrub on the ruler or empty track area. Select a diamond to jump to it. Drag a diamond to move it, or **Shift-drag** to copy. Dropping on an existing key replaces it. |
+| **Delete** or **X** over the timeline | Delete the selected diamond. A node-row diamond edits all its keys at that frame. **Ctrl+Z** and **Ctrl+Y** undo and redo edits. |
+| **Smooth / Linear / Constant** | Set the interpolation after the selected key and the default for new keys. Smooth eases in and out. Constant holds the value until the next key. |
+| **Wheel / middle drag / Home** | Zoom around the pointer, pan, or fit the playback range. Scroll over the channel names to browse rows. Click a disclosure arrow to collapse a node. |
+
+Property diamonds indicate an unkeyed channel (outline), an animated channel between keys (mint), a key at this frame (gold), or a changed value awaiting an update (orange). Clicking a gold diamond removes the key. Unrecorded edits to an animated field are replaced when you scrub.
+
+Supported channels include transforms and bones (translation, Euler rotation, scale and individual pivot fields), blend shape and bone deformation weights, cube size, tube and knot dimensions, material base color, roughness and metallic, and continuous settings on several modeling nodes. Whole-transform keying covers translation, rotation and scale. Use the individual diamonds to key pivots. For time-driven material graphs, connect **Scene Time** to a shader input.
 
 ## Edit parameters
 
@@ -50,7 +207,7 @@ The same gestures work on grid dimensions, snapping increments and 3D cursor coo
 
 ## Project files
 
-You can open a project directly with `uv3d "path to model.uv"`. Windows builds embed the cube icon in `uv3d.exe`. To show it on `.uv` files and open them from Explorer, run `.\scripts\Register-ProjectFiles.ps1` in PowerShell after `cargo build --release`. Registration applies to the current Windows user and respects existing default apps. If you move the executable, run the script again with `-Executable "C:\path to\uv3d.exe"`.
+You can open a project directly with `uv3d "path to model.uv"`. To register the running copy of uv3D as an option for opening `.uv` files in Windows Explorer, run `.\uv3d.exe --register-project-files` from its folder. Registration applies to the current user, includes the cube icon and respects existing default apps. Repeat after moving the executable.
 
 | File menu | Shortcut | Action |
 |---|---|---|
@@ -505,7 +662,7 @@ The viewport updates the affected patch at full resolution. A wide brush, zoomin
 
 ### MatCaps and reference overlays
 
-Click the shaded sphere in the viewport toolbar or open **Viewport shading** in Node Properties. Choose **Material** to use the scene materials, or choose **Porcelain**, **Clay**, **Graphite**, **Copper**, **Pearl** or **Chrome** for view-relative lighting. **Flip lighting** moves highlights to the opposite side. These controls affect the Sculpt viewport only.
+Click the Sculpt MatCap thumbnail in the viewport toolbar or open **Viewport shading** in Node Properties. Choose **Material** to follow the viewport's Workbench lighting, or choose **Porcelain**, **Clay**, **Graphite**, **Copper**, **Pearl** or **Chrome** to override it while sculpting. **Flip lighting** moves highlights to the opposite side. These controls affect the Sculpt viewport only.
 
 Connect a mesh to the second Sculpt input, **Reference**. Enable **Show reference** to draw it over your sculpt. Set the tint and opacity, then enable **X-ray** to see it through the working mesh. The overlay leaves the working surface available for picking and sculpting.
 
@@ -953,7 +1110,9 @@ Each mesh node remembers its mode when you switch nodes. Editing a hidden node t
 
 The [performance measurements](PERFORMANCE.md) cover OBJ files, attribute evaluation and interactive viewport redraws. Run the CPU and file benchmark with `cargo test --release benchmark_grid -- --ignored --nocapture`.
 
-The renderer provides an interactive solid preview, wire overlays, and a UV checker alongside the 2D UV layout.
+Viewport settings live in `src/renderer/workbench.rs`. The optional geometry and shadow passes in `src/renderer/passes.rs` share the live mesh buffers. The material compiler in `src/material/native` generates WGSL and a separate parameter buffer. `src/renderer/nodes.rs` caches pipelines and image bindings. Run the offscreen Vulkan pixel tests with `cargo test --locked workbench_gpu -- --ignored --nocapture`. Set `UV3D_WORKBENCH_CAPTURE` to a PNG path to save the shading comparison image. Tests cover engine switching, live graph edits, editor rendering, seam handling, sparse UDIM sets, tangent normals and replacing a PNG.
+
+The 140-entry socket catalog is built into uv3D from `src/material/catalog.json`. Run `cargo test --locked native_material_library_roundtrip` to check graph exchange and mesh export. Run `cargo test --locked native_surface_bake -- --ignored --nocapture` with the Cycles runtime to verify two-tile bakes and PNG colors.
 
 ```sh
 cargo fmt --all -- --check

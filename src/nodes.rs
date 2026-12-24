@@ -1,5 +1,7 @@
 mod cut;
 mod menu;
+pub(crate) use cut::WireCut;
+pub(crate) use menu::MenuItem;
 
 use crate::{
     geometry::{Primitive, splines::CurvePrimitive},
@@ -15,6 +17,7 @@ const NODE_SIZE: Vec2 = vec2(166., 36.);
 impl Kind {
     pub fn style(&self) -> (Icon, Color32, &'static str) {
         match self {
+            Self::Timeline => (Icon::Timeline, BLUE, "Animation"),
             Self::Mesh(_) => (Icon::GridFill, PURPLE, "Mesh data"),
             Self::Source(Primitive::Obj(_)) => (Icon::Load, MINT, "OBJ import"),
             Self::SaveObj(_) => (Icon::Save, MINT, "OBJ export"),
@@ -360,7 +363,7 @@ impl SnapGrid {
         vec2(self.width as f32, self.height as f32)
     }
 
-    fn snap(self, position: Vec2) -> [f32; 2] {
+    pub(crate) fn snap(self, position: Vec2) -> [f32; 2] {
         if !self.enabled {
             return position.into();
         }
@@ -464,11 +467,11 @@ pub struct NodeEditor {
     #[serde(skip)]
     cut: cut::WireCut,
     #[serde(skip)]
-    drag_origin: Vec2,
+    pub(crate) drag_origin: Vec2,
     #[serde(skip)]
     marquee: Option<SelectionBox>,
     #[serde(skip)]
-    menu: menu::NodeMenu,
+    pub(crate) menu: menu::NodeMenu,
     #[serde(skip)]
     placement: Option<Placement>,
     #[serde(skip)]
@@ -587,18 +590,24 @@ impl NodeEditor {
                 ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
                 if !started && ui.input(|i| i.pointer.primary_clicked()) {
                     self.placement = None;
+                    if selected
+                        .last()
+                        .and_then(|&id| graph.get(id))
+                        .is_some_and(|n| matches!(n.kind, Kind::Timeline))
+                    {
+                        crate::timeline::request_panel(ui.ctx());
+                    }
                     ui.ctx().request_repaint();
                 }
             }
         }
     }
 
-    fn select_box(
+    pub(crate) fn select_box(
         &mut self,
         canvas: &Response,
-        graph: &Graph,
         selected: &mut Vec<NodeId>,
-        node_rect: impl Fn(&Node) -> Rect,
+        nodes: impl Iterator<Item = (NodeId, Rect)>,
     ) -> Option<Rect> {
         let ctx = &canvas.ctx;
         let shift = ctx.input(|i| i.modifiers.shift);
@@ -628,9 +637,9 @@ impl NodeEditor {
             if marquee.additive {
                 selected.extend_from_slice(&marquee.previous);
             }
-            for node in &graph.nodes {
-                if rect.intersects(node_rect(node)) && !selected.contains(&node.id) {
-                    selected.push(node.id);
+            for (id, bounds) in nodes {
+                if rect.intersects(bounds) && !selected.contains(&id) {
+                    selected.push(id);
                 }
             }
         }
@@ -641,21 +650,124 @@ impl NodeEditor {
         rect
     }
 
-    fn fit(&mut self, graph: &Graph, size: Vec2) {
-        self.manual_view = false;
-        if graph.nodes.is_empty() {
-            self.pan = Vec2::ZERO;
-            self.zoom = 1.;
-            return;
+    pub(crate) fn begin_canvas(
+        &mut self,
+        ui: &Ui,
+        rect: Rect,
+        slot: u32,
+        title: &str,
+        bar_height: f32,
+    ) -> (Rect, Response, bool) {
+        let title = if rect.width() < 300. { "" } else { title };
+        let head = header(ui, rect, Icon::Graph, title);
+        let body = Rect::from_min_max(head.left_bottom() + vec2(0., bar_height), rect.max);
+        // Keep a manually chosen center and zoom through splits, docking and
+        // window resizes. F returns the editor to automatic framing.
+        let fit = self.last_size == Vec2::ZERO
+            || (!self.manual_view && !self.maximized && self.last_size != body.size());
+        if !self.maximized || self.last_size == Vec2::ZERO {
+            self.last_size = body.size();
         }
-        let bounds = graph
-            .nodes
-            .iter()
-            .map(node_bounds)
-            .fold(Rect::NOTHING, Rect::union);
-        let scale = (size - vec2(48., 32.)) / bounds.size();
-        self.zoom = scale.x.min(scale.y).clamp(0.15, 1.10);
-        self.pan = -bounds.center().to_vec2() * self.zoom;
+        let canvas = ui.interact(body, panel_id(slot, "canvas"), Sense::click_and_drag());
+
+        (head, canvas, fit)
+    }
+
+    pub(crate) fn navigate(
+        &mut self,
+        ui: &Ui,
+        head: Rect,
+        canvas: &Response,
+        mut fit: bool,
+        cutting: bool,
+        bounds: impl FnOnce() -> Rect,
+    ) -> (Painter, f32, Option<SelectionCommand>) {
+        let body = canvas.rect;
+        let menu_open = Popup::is_any_open(ui.ctx());
+        let mut selection = None;
+        self.grid.show(ui, head);
+        fit |= tool(
+            ui,
+            head.right_center() - vec2(22., 0.),
+            Icon::Fit,
+            "Frame all nodes  (F)",
+            false,
+        )
+        .clicked();
+        let p = ui.painter().with_clip_rect(body);
+        p.rect_filled(body, 0, CANVAS);
+        // A node or socket can own the drag response. Middle-button panning
+        // still belongs to the canvas where the gesture started.
+        if !cutting
+            && ui.is_enabled()
+            && !menu_open
+            && let Some(start) = ui.input(|i| i.pointer.press_origin())
+            && body.contains(start)
+            && ui.ctx().layer_id_at(start) == Some(ui.layer_id())
+            && ui.input(|i| {
+                i.pointer.button_down(PointerButton::Middle)
+                    && !i.pointer.button_pressed(PointerButton::Middle)
+                    && i.pointer.delta() != Vec2::ZERO
+            })
+        {
+            self.pan += ui.input(|i| i.pointer.delta());
+            self.manual_view = true;
+        } else if !cutting && canvas.dragged_by(PointerButton::Secondary) {
+            self.pan += canvas.drag_delta();
+            self.manual_view = true;
+        }
+        let pointer = ui.input(|i| i.pointer.interact_pos());
+        if ui.is_enabled()
+            && ui.rect_contains_pointer(body)
+            && !cutting
+            && !ui.ctx().egui_wants_keyboard_input()
+            && !menu_open
+            && !self.placing()
+            && !ui.input(|i| i.pointer.any_down())
+        {
+            fit |= ui.input(|i| i.key_pressed(Key::F));
+            selection = SelectionCommand::shortcut(ui.ctx());
+            if let Some(pos) = pointer
+                && self.zoom > 0.
+            {
+                let scroll = ui.input(|i| i.smooth_scroll_delta().y);
+                let zoom = (self.zoom * (scroll * 0.0025).exp()).clamp(0.15, 2.0);
+                self.manual_view |= zoom != self.zoom;
+                self.pan += (pos - body.center() - self.pan) * (1. - zoom / self.zoom);
+                self.zoom = zoom;
+            }
+        }
+        if fit {
+            self.manual_view = false;
+            let bounds = bounds();
+            if bounds.is_positive() {
+                let scale = (body.size() - vec2(48., 32.)) / bounds.size();
+                self.zoom = scale.x.min(scale.y).clamp(0.15, 1.10);
+                self.pan = -bounds.center().to_vec2() * self.zoom;
+            } else {
+                self.pan = Vec2::ZERO;
+                self.zoom = 1.;
+            }
+        }
+        let z = self.zoom;
+
+        if head.width() >= 410. {
+            right(
+                ui.painter(),
+                head.right_center() - vec2(112., 0.),
+                format!("{:.0}%", 100. * z),
+                13.,
+                MUTED,
+            );
+        }
+
+        (p, z, selection)
+    }
+
+    pub(crate) fn draw_grid(&self, p: &Painter, body: Rect) -> Pos2 {
+        let origin = body.center() + self.pan;
+        self.grid.dots(p, body, origin, self.zoom);
+        origin
     }
 
     /// Returns true when the user explicitly changes preview visibility.
@@ -668,23 +780,10 @@ impl NodeEditor {
         selected: &mut Vec<NodeId>,
         objects: &mut Objects,
     ) -> bool {
-        let title = if rect.width() < 300. {
-            ""
-        } else {
-            "Node Editor"
-        };
-        let head = header(ui, rect, Icon::Graph, title);
-        let body = Rect::from_min_max(head.left_bottom(), rect.max);
-        // Keep a manually chosen center and zoom through splits, docking and
-        // window resizes. F returns the editor to automatic framing.
-        let mut fit = self.last_size == Vec2::ZERO
-            || (!self.manual_view && !self.maximized && self.last_size != body.size());
-        if !self.maximized || self.last_size == Vec2::ZERO {
-            self.last_size = body.size();
-        }
+        let (head, canvas, mut fit) = self.begin_canvas(ui, rect, slot, "Node Editor", 0.);
+        let body = canvas.rect;
         let menu_open = Popup::is_any_open(ui.ctx());
         let already_placing = self.placing();
-        let canvas = ui.interact(body, panel_id(slot, "canvas"), Sense::click_and_drag());
         self.cut.update(
             ui,
             body,
@@ -709,7 +808,10 @@ impl NodeEditor {
                         .read_response(panel_id(slot, ("node", node.id)))
                         .is_some_and(|r| r.secondary_clicked())
                 }));
-        if let Some((mut kind, interactive)) = self.menu.show(ui, head, body, context_click) {
+        if let Some((mut kind, interactive)) = self
+            .menu
+            .show(ui, head, body, context_click, || menu::geometry().collect())
+        {
             if let Kind::Bone(t) = &mut kind
                 && selected
                     .iter()
@@ -767,53 +869,22 @@ impl NodeEditor {
                 fit = true;
                 let node = graph.get_mut(id).unwrap();
                 node.position = self.grid.snap(node.position.into());
+                if matches!(node.kind, Kind::Timeline) {
+                    crate::timeline::request_panel(ui.ctx());
+                }
             }
         }
-        self.grid.show(ui, head);
-        fit |= tool(
-            ui,
-            head.right_center() - vec2(22., 0.),
-            Icon::Fit,
-            "Frame all nodes  (F)",
-            false,
-        )
-        .clicked();
-        let p = ui.painter().with_clip_rect(body);
-        p.rect_filled(body, 0, CANVAS);
-        if !cutting
-            && (canvas.dragged_by(PointerButton::Middle)
-                || canvas.dragged_by(PointerButton::Secondary))
-        {
-            self.pan += canvas.drag_delta();
-            self.manual_view = true;
+        let (p, z, command) = self.navigate(ui, head, &canvas, fit, cutting, || {
+            graph
+                .nodes
+                .iter()
+                .map(node_bounds)
+                .fold(Rect::NOTHING, Rect::union)
+        });
+        if let Some(command) = command {
+            command.apply_to_nodes(selected, graph.nodes.iter().map(|n| n.id));
         }
         let pointer = ui.input(|i| i.pointer.interact_pos());
-        if ui.is_enabled()
-            && ui.rect_contains_pointer(body)
-            && !cutting
-            && !ui.ctx().egui_wants_keyboard_input()
-            && !menu_open
-            && !self.placing()
-            && !ui.input(|i| i.pointer.any_down())
-        {
-            fit |= ui.input(|i| i.key_pressed(Key::F));
-            if let Some(command) = SelectionCommand::shortcut(ui.ctx()) {
-                command.apply_to_nodes(selected, graph.nodes.iter().map(|n| n.id));
-            }
-            if let Some(pos) = pointer
-                && self.zoom > 0.
-            {
-                let scroll = ui.input(|i| i.smooth_scroll_delta().y);
-                let zoom = (self.zoom * (scroll * 0.0025).exp()).clamp(0.15, 2.0);
-                self.manual_view |= zoom != self.zoom;
-                self.pan += (pos - body.center() - self.pan) * (1. - zoom / self.zoom);
-                self.zoom = zoom;
-            }
-        }
-        if fit {
-            self.fit(graph, body.size());
-        }
-        let z = self.zoom;
         if let Some(id) = self.reveal.take()
             && let Some(node) = graph.get(id)
         {
@@ -826,17 +897,7 @@ impl NodeEditor {
             }
         }
         self.place(ui, body, graph, selected);
-        if head.width() >= 410. {
-            right(
-                ui.painter(),
-                head.right_center() - vec2(112., 0.),
-                format!("{:.0}%", 100. * z),
-                13.,
-                MUTED,
-            );
-        }
-        let origin = body.center() + self.pan;
-        self.grid.dots(&p, body, origin, z);
+        let origin = self.draw_grid(&p, body);
         if graph.nodes.is_empty() {
             p.text(
                 body.center(),
@@ -852,7 +913,11 @@ impl NodeEditor {
         let selection_rect = if menu_open || already_placing || cutting {
             None
         } else {
-            self.select_box(&canvas, graph, selected, node_rect)
+            self.select_box(
+                &canvas,
+                selected,
+                graph.nodes.iter().map(|n| (n.id, node_rect(n))),
+            )
         };
         for node in &graph.nodes {
             for link in node.links() {
@@ -912,6 +977,12 @@ impl NodeEditor {
                     Sense::click_and_drag(),
                 )
                 .on_hover_cursor(CursorIcon::Grab);
+            if drag.double_clicked() && !menu_open && matches!(node.kind, Kind::Material(_)) {
+                crate::material::request(ui.ctx(), node.id);
+            }
+            if drag.double_clicked() && !menu_open && matches!(node.kind, Kind::Timeline) {
+                crate::timeline::request_panel(ui.ctx());
+            }
             if drag.clicked() && !menu_open {
                 objects.preview_output = None;
                 if shift {
@@ -953,7 +1024,18 @@ impl NodeEditor {
                 selected.last() == Some(&node.id),
                 drag.hovered(),
             );
-            if node.name != node.kind.name() {
+            if matches!(node.kind, Kind::Timeline) {
+                right(
+                    &p,
+                    area.right_center() - vec2(10. * z, 0.),
+                    graph.timeline.frame,
+                    12. * z,
+                    BLUE,
+                );
+                drag.on_hover_text("Double-click to open the timeline");
+            } else if matches!(node.kind, Kind::Material(_)) {
+                drag.on_hover_text("Double-click to edit material nodes");
+            } else if node.name != node.kind.name() {
                 drag.on_hover_text(format!("{}  ·  {}", node.name, node.kind.name()));
             }
             if node.displayable() {
@@ -1364,12 +1446,13 @@ impl NodeEditor {
                 self.drag = None;
             }
         }
-        self.cut.finish_frame(&p, graph);
+        self.cut
+            .finish_frame(&p, |hits| graph.disconnect_links(hits));
         visibility.is_some()
     }
 }
 
-fn wire(from: Pos2, to: Pos2, z: f32, color: Color32) -> CubicBezierShape {
+pub(crate) fn wire(from: Pos2, to: Pos2, z: f32, color: Color32) -> CubicBezierShape {
     let delta = vec2(0., ((to.y - from.y).abs() * 0.55).max(20. * z));
     CubicBezierShape::from_points_stroke(
         [from, from + delta, to - delta, to],
@@ -1389,6 +1472,33 @@ fn draw_node(
     hover: bool,
 ) {
     let (icon, accent, _) = node.kind.style();
+    node_body(p, rect, z, (icon, accent), selected, active, hover);
+    let width = rect.width()
+        - if matches!(node.kind, Kind::Timeline) {
+            94.
+        } else if node.displayable() {
+            78.
+        } else {
+            54.
+        } * z;
+    node_label(
+        p,
+        rect.left_center() + vec2(46. * z, 0.),
+        &node.name,
+        14.5 * z,
+        width,
+    );
+}
+
+pub(crate) fn node_body(
+    p: &Painter,
+    rect: Rect,
+    z: f32,
+    (icon, accent): (Icon, Color32),
+    selected: bool,
+    active: bool,
+    hover: bool,
+) {
     let at = |x, y| rect.left_center() + vec2(x, y) * z;
     let r = (7. * z).round() as u8;
     p.rect_filled(
@@ -1407,7 +1517,7 @@ fn draw_node(
     );
     let tint = accent.gamma_multiply(0.18);
     p.rect_filled(
-        Rect::from_min_max(rect.min, at(36., NODE_SIZE.y * 0.5)),
+        Rect::from_min_max(rect.min, at(36., 0.) + vec2(0., rect.height() * 0.5)),
         CornerRadius {
             nw: r,
             ne: 0,
@@ -1439,6 +1549,4 @@ fn draw_node(
         StrokeKind::Middle,
     );
     icon.draw(p, at(18., 0.), 18. * z, accent);
-    let width = rect.width() - if node.displayable() { 78. } else { 54. } * z;
-    node_label(p, at(46., 0.), &node.name, 14.5 * z, width);
 }

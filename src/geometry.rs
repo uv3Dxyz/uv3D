@@ -202,11 +202,19 @@ pub struct Vertex {
 }
 
 impl Vertex {
+    pub(crate) fn texture_uv(&self) -> [f32; 2] {
+        [self.ao, self.weight]
+    }
+
+    pub(crate) fn set_uv(&mut self, [u, v]: [f32; 2]) {
+        self.ao = u;
+        self.weight = v;
+    }
+
     // UV preview meshes are expanded per corner. Reuse the two scalar
     // channels so ordinary viewport buffers need no additional storage.
     pub(crate) fn uv_corner(mut self, [u, v]: [f32; 2], selected: bool) -> Self {
-        self.ao = u;
-        self.weight = v;
+        self.set_uv([u, v]);
         self.preview = [if selected { 255 } else { 0 }, 0, 0, 0];
         self
     }

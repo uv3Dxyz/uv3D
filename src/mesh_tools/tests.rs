@@ -30,6 +30,79 @@ pub(super) fn textured() -> Scene {
 }
 
 #[test]
+fn completed_bake_opens_on_destination_without_modifying_graph() {
+    let mut studio = Studio::default();
+    let target = studio
+        .graph
+        .add(Kind::Source(textured().parts[0].shape.clone()), None);
+    studio.graph.get_mut(target).unwrap().visible = false;
+    studio.selected = vec![3, target];
+    let original = studio.graph.clone();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("baked color.png");
+    studio.mesh_tools.bake.map = renderer::texture::Map::Color;
+    studio.mesh_tools.bake.size = 64;
+    let settings = studio.mesh_tools.bake;
+    let message = settings
+        .write(
+            &path,
+            &studio.graph.evaluate_node(target),
+            None,
+            &bake::Progress::default(),
+        )
+        .unwrap();
+    studio.finish_mesh(Output::Baked(message, path.clone(), target, settings));
+    let ctx = Context::default();
+    let mut frame = |events| {
+        let mut output = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 800.))),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                studio.mesh_tools_ui(ui);
+            },
+        );
+        output.textures_delta.clear();
+        output.shapes.into_iter().find_map(|s| match s.shape {
+            Shape::Text(t) if t.galley.text() == "Preview on mesh" => {
+                Some(t.pos + t.galley.size() * 0.5)
+            }
+            _ => None,
+        })
+    };
+    frame(vec![]);
+    frame(vec![]);
+    let pos = frame(vec![]).unwrap();
+    frame(vec![Event::PointerMoved(pos)]);
+    for pressed in [true, false] {
+        frame(vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+    }
+    assert!(
+        studio.mesh_tools.notice.is_none(),
+        "completion window still open at {pos:?}"
+    );
+    assert_eq!(studio.selected, vec![target]);
+    assert!(studio.graph == original);
+    let json = serde_json::to_value(&studio.camera).unwrap();
+    assert_eq!(json["workbench"]["colors"], "Texture");
+    assert_eq!(json["workbench"]["lighting"], "Flat");
+    assert_eq!(json["texture"]["path"], path.to_str().unwrap());
+    assert_eq!(json["texture"]["tile"], 1001);
+    assert_eq!(json["texture"]["map"], "Color");
+    assert!(studio.mesh_tools.baked.is_none());
+}
+
+#[test]
 fn processing_nodes_round_trip_keep_input_and_use_matching_cache() {
     for mut process in Process::ALL {
         let (mut g, id) = cube();

@@ -256,7 +256,24 @@ impl ModelCache {
             self.processing.borrow_mut().insert(id, cache);
         }
         if let Ok((out, _)) = &self.processing.borrow()[&id].result {
+            // The geometry cache does not depend on surface wiring. Rebind
+            // the current graphs in exactly the slot order used by run().
+            let mut shaders = Vec::new();
+            if matches!(s, Process::Cache { .. } | Process::Unwrap { .. }) {
+                for src in parts.iter().filter(|p| p.shape.counts().0 > 0) {
+                    shaders.push(src.shader.clone());
+                    for i in 0..src.material_ranges.len() {
+                        shaders.push(src.range_shaders.get(i).cloned().unwrap_or_default());
+                    }
+                }
+            }
             parts.clone_from(out);
+            if let [part] = parts.as_mut_slice()
+                && shaders.len() == part.material_ranges.len() + 1
+            {
+                part.shader = shaders.remove(0);
+                part.range_shaders = shaders.into();
+            }
             for p in parts {
                 p.owner = root;
             }

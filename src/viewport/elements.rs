@@ -567,6 +567,8 @@ impl Edit {
 
 #[derive(Default)]
 pub struct MeshCache {
+    pub(crate) nodes: crate::material::native::Cache,
+    textured: Option<(std::sync::Weak<Mesh>, Arc<Mesh>)>,
     pub(super) surface: Option<Arc<super::pick::SurfaceLinks>>,
     shapes: Vec<Primitive>,
     material_ranges: Vec<Arc<[crate::graph::MaterialRange]>>,
@@ -600,6 +602,92 @@ struct Preview {
 }
 
 impl MeshCache {
+    // Keep the original geometric vertex numbers for selection, handles,
+    // wires and picking. Only the triangle draw needs duplicates at seams.
+    pub(crate) fn textured(
+        &mut self,
+        scene: &Scene,
+        source: &Arc<Mesh>,
+    ) -> Result<Arc<Mesh>, &'static str> {
+        if let Some((previous, mesh)) = &self.textured
+            && previous.as_ptr() == Arc::as_ptr(source)
+        {
+            return Ok(mesh.clone());
+        }
+        self.textured = None;
+        if !scene
+            .parts
+            .iter()
+            .any(|part| matches!(&part.shape, Primitive::Obj(Some(o)) if !o.uv_faces.is_empty()))
+        {
+            return Err("Texture needs UVs · Add UV or UV Unwrap");
+        }
+        let mut mesh = (**source).clone();
+        let missing = [-1., -1.];
+        for vertex in &mut mesh.vertices {
+            vertex.set_uv(missing);
+        }
+        let indices = Arc::make_mut(&mut mesh.indices);
+        let mut first = vec![None; mesh.vertices.len()];
+        let mut seams = ahash::HashMap::default();
+        let mut mapped = false;
+        for part in ranges(scene) {
+            let Primitive::Obj(Some(obj)) = &part.part.shape else {
+                continue;
+            };
+            for (i, face) in obj.uv_faces.iter().enumerate() {
+                let f = part.face + i;
+                let polygon = mesh.faces.get(f);
+                if source.hidden.get(Element::Face, f) {
+                    continue;
+                }
+                let complete = face.iter().all(Option::is_some);
+                mapped |= complete;
+                for v in &mut indices[mesh.faces.indices(f)] {
+                    let index = *v as usize;
+                    let t = if complete {
+                        let j = polygon
+                            .iter()
+                            .position(|u| u == v)
+                            .ok_or("Texture topology changed")?;
+                        face[j]
+                    } else {
+                        None
+                    };
+                    let coord = t.map_or(missing, |i| obj.uv[i as usize]);
+                    match first[index] {
+                        None => {
+                            first[index] = Some(t);
+                            mesh.vertices[index].set_uv(coord);
+                        }
+                        Some(previous) if previous != t => {
+                            let key = (*v, t);
+                            if let Some(&duplicate) = seams.get(&key) {
+                                *v = duplicate;
+                            } else {
+                                if mesh.vertices.len() >= crate::renderer::corner_capacity() {
+                                    return Err("Texture seams exceed the GPU vertex limit");
+                                }
+                                let mut vertex = mesh.vertices[index];
+                                vertex.set_uv(coord);
+                                *v = mesh.vertices.len() as u32;
+                                seams.insert(key, *v);
+                                mesh.vertices.push(vertex);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if !mapped {
+            return Err("Texture needs complete UV faces");
+        }
+        let textured = Arc::new(mesh);
+        self.textured = Some((Arc::downgrade(source), textured.clone()));
+        Ok(textured)
+    }
+
     pub(super) fn base(&self) -> &Mesh {
         &self.base
     }
@@ -813,6 +901,7 @@ impl MeshCache {
         });
         if rebuild {
             self.surface = None;
+            self.textured = None;
             self.preview = None;
             self.visible = None;
             let shapes: Vec<_> = scene.parts.iter().map(|p| p.shape.clone()).collect();

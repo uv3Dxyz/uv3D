@@ -9,7 +9,7 @@ use crate::{
 use eframe::egui::*;
 
 #[derive(Default)]
-pub(super) struct NodeMenu {
+pub(crate) struct NodeMenu {
     query: String,
     index: usize,
     at: Option<Pos2>,
@@ -25,14 +25,123 @@ fn add_width(head: Rect) -> f32 {
     }
 }
 
+pub(crate) trait MenuItem: Clone {
+    fn name(&self) -> &'static str;
+    fn style(&self) -> (Icon, Color32, &'static str);
+    fn alias(&self, query: &str) -> bool;
+    fn tooltip(&self) -> Option<String> {
+        None
+    }
+}
+
+impl MenuItem for Kind {
+    fn name(&self) -> &'static str {
+        self.name()
+    }
+    fn style(&self) -> (Icon, Color32, &'static str) {
+        self.style()
+    }
+    fn alias(&self, query: &str) -> bool {
+        (matches!(self, Kind::Mesh(None)) && "emptymesh".contains(query))
+            || (matches!(self, Kind::SoftAlignment(_))
+                && ("fastwrapping".contains(query) || "nonrigidalignment".starts_with(query)))
+            || (matches!(self, Kind::BlendShape(_))
+                && [
+                    "blendshapedeformer",
+                    "blendshapes",
+                    "shapekeys",
+                    "morphtargets",
+                ]
+                .iter()
+                .any(|name| name.starts_with(query)))
+    }
+}
+
+pub(super) fn geometry() -> impl Iterator<Item = Kind> {
+    [
+        Kind::Source(Primitive::CUBE),
+        Kind::Mesh(None),
+        Kind::Source(Primitive::Tube(Tube::KNOT)),
+        Kind::Source(Primitive::Tube(Tube::TORUS)),
+        Kind::Transform(Default::default()),
+        Kind::Bone(Default::default()),
+        Kind::BoneDeform(Default::default()),
+        Kind::BlendShape(Default::default()),
+        Kind::AutomaticWeights,
+        Kind::JoinMesh,
+        Kind::JoinCurve,
+        Kind::CurveToMesh { fill_caps: false },
+        Kind::MeshToCurve,
+        Kind::Subset,
+        Kind::ApplySubset(Default::default()),
+        Kind::SurfaceDeform(Default::default()),
+        Kind::MeshDeform(Default::default()),
+        Kind::Shrinkwrap(Default::default()),
+        Kind::SelectPointPairs(Default::default()),
+        Kind::SplinesToPointPairs(Default::default()),
+        Kind::RigidAlignment(Default::default()),
+        Kind::SoftAlignment(Default::default()),
+        Kind::FixSymmetry(Default::default()),
+        Kind::TransferMorphs(Default::default()),
+        Kind::TransferAttributes(Default::default()),
+        Kind::Uv(Default::default()),
+        Kind::Sculpt(Default::default()),
+        Kind::SmoothMesh(Default::default()),
+        Kind::LaplacianSmooth(Default::default()),
+        Kind::CorrectiveSmooth(Default::default()),
+        Kind::Subdivision(Default::default()),
+        Kind::LoopCut(Default::default()),
+        Kind::Extrude(Default::default()),
+        Kind::EXTRUDE_CURVE,
+        Kind::Inset(Default::default()),
+        Kind::Bevel(Default::default()),
+        Kind::Delete(Default::default()),
+        Kind::Dissolve(Default::default()),
+        Kind::Merge(Default::default()),
+        Kind::Fill(Default::default()),
+        Kind::GridFill(Default::default()),
+        Kind::TriangulateFaces(Default::default()),
+        Kind::TrisToQuads(Default::default()),
+        Kind::PokeFaces(Default::default()),
+        Kind::Solidify(Default::default()),
+        Kind::BridgeEdgeLoops(Default::default()),
+        Kind::Material(Default::default()),
+        Kind::Timeline,
+    ]
+    .into_iter()
+    .chain([
+        Kind::Curve(Default::default()),
+        Kind::CurvePrimitive(CurvePrimitive::CIRCLE),
+        Kind::CurvePrimitive(CurvePrimitive::LINE),
+    ])
+    .chain(SplineType::ALL.map(Kind::spline))
+    .chain(Element::ALL.map(Kind::attribute))
+    .chain([
+        Kind::curve_attribute(CurveDomain::Point),
+        Kind::curve_attribute(CurveDomain::Spline),
+    ])
+    .chain([
+        Kind::ConvertAttribute(Element::Vertex),
+        Kind::AttributeMath(Default::default()),
+        Kind::InvertAttribute,
+        Kind::RemapAttribute(Default::default()),
+        Kind::SmoothAttribute(Default::default()),
+    ])
+    .chain(Element::ALL.map(Kind::save))
+    .chain(Element::ALL.map(Kind::load))
+    .chain([Kind::Source(Primitive::Obj(None)), Kind::SaveObj(None)])
+    .chain(crate::modeling::Process::ALL.map(Kind::Process))
+}
+
 impl NodeMenu {
-    pub(super) fn show(
+    pub(crate) fn show<T: MenuItem>(
         &mut self,
         ui: &Ui,
         head: Rect,
         body: Rect,
         context_click: bool,
-    ) -> Option<(Kind, bool)> {
+        catalog: impl FnOnce() -> Vec<T>,
+    ) -> Option<(T, bool)> {
         let (start, width) = if head.width() < 300. {
             (46., if head.width() >= 250. { 88. } else { 46. })
         } else {
@@ -103,12 +212,17 @@ impl NodeMenu {
             popup = popup.at_position(position);
         }
         popup
-            .show(|ui| self.search(ui, opening))?
+            .show(|ui| self.search(ui, opening, catalog))?
             .inner
             .map(|kind| (kind, self.at.is_some()))
     }
 
-    fn search(&mut self, ui: &mut Ui, opening: bool) -> Option<Kind> {
+    fn search<T: MenuItem>(
+        &mut self,
+        ui: &mut Ui,
+        opening: bool,
+        catalog: impl FnOnce() -> Vec<T>,
+    ) -> Option<T> {
         let wide = ui.ctx().content_rect().width() >= 920.;
         ui.set_width(if wide { 596. } else { 292. });
         let field = ui.make_persistent_id("node search");
@@ -144,107 +258,26 @@ impl NodeMenu {
             .replace('-', "")
             .split_whitespace()
             .collect::<String>();
-        let mut results = [
-            Kind::Source(Primitive::CUBE),
-            Kind::Mesh(None),
-            Kind::Source(Primitive::Tube(Tube::KNOT)),
-            Kind::Source(Primitive::Tube(Tube::TORUS)),
-            Kind::Transform(Default::default()),
-            Kind::Bone(Default::default()),
-            Kind::BoneDeform(Default::default()),
-            Kind::BlendShape(Default::default()),
-            Kind::AutomaticWeights,
-            Kind::JoinMesh,
-            Kind::JoinCurve,
-            Kind::CurveToMesh { fill_caps: false },
-            Kind::MeshToCurve,
-            Kind::Subset,
-            Kind::ApplySubset(Default::default()),
-            Kind::SurfaceDeform(Default::default()),
-            Kind::MeshDeform(Default::default()),
-            Kind::Shrinkwrap(Default::default()),
-            Kind::SelectPointPairs(Default::default()),
-            Kind::SplinesToPointPairs(Default::default()),
-            Kind::RigidAlignment(Default::default()),
-            Kind::SoftAlignment(Default::default()),
-            Kind::FixSymmetry(Default::default()),
-            Kind::TransferMorphs(Default::default()),
-            Kind::TransferAttributes(Default::default()),
-            Kind::Uv(Default::default()),
-            Kind::Sculpt(Default::default()),
-            Kind::SmoothMesh(Default::default()),
-            Kind::LaplacianSmooth(Default::default()),
-            Kind::CorrectiveSmooth(Default::default()),
-            Kind::Subdivision(Default::default()),
-            Kind::LoopCut(Default::default()),
-            Kind::Extrude(Default::default()),
-            Kind::EXTRUDE_CURVE,
-            Kind::Inset(Default::default()),
-            Kind::Bevel(Default::default()),
-            Kind::Delete(Default::default()),
-            Kind::Dissolve(Default::default()),
-            Kind::Merge(Default::default()),
-            Kind::Fill(Default::default()),
-            Kind::GridFill(Default::default()),
-            Kind::TriangulateFaces(Default::default()),
-            Kind::TrisToQuads(Default::default()),
-            Kind::PokeFaces(Default::default()),
-            Kind::Solidify(Default::default()),
-            Kind::BridgeEdgeLoops(Default::default()),
-            Kind::Material(Default::default()),
-        ]
-        .into_iter()
-        .chain([
-            Kind::Curve(Default::default()),
-            Kind::CurvePrimitive(CurvePrimitive::CIRCLE),
-            Kind::CurvePrimitive(CurvePrimitive::LINE),
-        ])
-        .chain(SplineType::ALL.map(Kind::spline))
-        .chain(Element::ALL.map(Kind::attribute))
-        .chain([
-            Kind::curve_attribute(CurveDomain::Point),
-            Kind::curve_attribute(CurveDomain::Spline),
-        ])
-        .chain([
-            Kind::ConvertAttribute(Element::Vertex),
-            Kind::AttributeMath(Default::default()),
-            Kind::InvertAttribute,
-            Kind::RemapAttribute(Default::default()),
-            Kind::SmoothAttribute(Default::default()),
-        ])
-        .chain(Element::ALL.map(Kind::save))
-        .chain(Element::ALL.map(Kind::load))
-        .chain([Kind::Source(Primitive::Obj(None)), Kind::SaveObj(None)])
-        .chain(crate::modeling::Process::ALL.map(Kind::Process))
-        .filter(|item| {
-            let name = item
-                .name()
-                .to_lowercase()
-                .replace('é', "e")
-                .replace('-', "");
-            (matches!(item, Kind::Mesh(None)) && "emptymesh".contains(&query))
-                || (matches!(item, Kind::SoftAlignment(_))
-                    && ("fastwrapping".contains(&query) || "nonrigidalignment".starts_with(&query)))
-                || (matches!(item, Kind::BlendShape(_))
-                    && [
-                        "blendshapedeformer",
-                        "blendshapes",
-                        "shapekeys",
-                        "morphtargets",
-                    ]
-                    .iter()
-                    .any(|name| name.starts_with(&query)))
-                || name.replace(' ', "").contains(&query)
-                || self
-                    .query
-                    .split_whitespace()
-                    .all(|word| name.contains(&word.to_ascii_lowercase()))
-                || name
-                    .split_whitespace()
-                    .filter_map(|word| word.chars().next())
-                    .eq(query.chars())
-        })
-        .collect::<Vec<_>>();
+        let mut results = catalog()
+            .into_iter()
+            .filter(|item| {
+                let name = item
+                    .name()
+                    .to_lowercase()
+                    .replace('é', "e")
+                    .replace('-', "");
+                item.alias(&query)
+                    || name.replace(' ', "").contains(&query)
+                    || self
+                        .query
+                        .split_whitespace()
+                        .all(|word| name.contains(&word.to_ascii_lowercase()))
+                    || name
+                        .split_whitespace()
+                        .filter_map(|word| word.chars().next())
+                        .eq(query.chars())
+            })
+            .collect::<Vec<_>>();
         results.sort_by_key(|kind| !kind.name().replace(' ', "").eq_ignore_ascii_case(&query));
         let count = results.len();
         self.index = self.index.min(count.saturating_sub(1));
@@ -289,10 +322,16 @@ impl NodeMenu {
                     let (icon, accent, category) = item.style();
                     highlight(p, &row, self.index == index);
                     icon.draw(p, r.left_center() + vec2(17., 0.), 17., accent);
-                    label(p, r.left_center() + vec2(34., 0.), item.name(), 14., TEXT);
-                    right(p, r.right_center() - vec2(9., 0.), category, 12., MUTED);
+                    let tag = right(p, r.right_center() - vec2(9., 0.), category, 12., MUTED);
+                    let at = r.left_center() + vec2(34., 0.);
+                    node_label(p, at, item.name(), 14., tag.left() - at.x - 6.);
                     if self.index == index && (up || down || opening || search.changed()) {
                         row.scroll_to_me(None);
+                    }
+                    if row.hovered()
+                        && let Some(tip) = item.tooltip()
+                    {
+                        row.clone().on_hover_text(tip);
                     }
                     if row.clicked() {
                         choice = Some(item);

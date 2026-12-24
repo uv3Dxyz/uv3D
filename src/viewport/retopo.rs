@@ -267,8 +267,9 @@ impl Retopo {
             &self.scene,
             self.surface.mesh.clone(),
             renderer::Display {
+                workbench: self.camera.workbench,
                 view_proj: view.vp,
-                eye: self.camera.target + self.camera.axes().2 * self.camera.distance,
+                eye: self.camera.eye(),
                 grid: false,
                 xray: false,
                 wire: false,

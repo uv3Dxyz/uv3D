@@ -1,6 +1,7 @@
 mod bezier;
 mod controls;
 mod cut;
+mod cycles;
 mod edit_menu;
 mod elements;
 pub(crate) use elements::{FieldChanges, MeshCache, ranges};
@@ -22,14 +23,18 @@ pub(crate) mod retopo;
 mod sculpt;
 pub(crate) use sculpt::StrokeMethod;
 pub(crate) use sculpt::masking;
+mod material_preview;
 mod selection;
 mod smooth;
 mod snap;
+mod texture;
 mod topology;
 mod uv;
 mod visibility;
+mod workbench;
 use eframe::egui::*;
 use glam::{Mat4, Vec3};
+pub(crate) use material_preview::MaterialPreview;
 pub use objects::{Mode, Objects, SavedTools};
 pub(crate) use paint::{Brush, BrushKind};
 use pick::View;
@@ -58,6 +63,12 @@ pub struct Viewport {
     ortho: bool,
     grid: bool,
     wire: bool,
+    #[serde(default)]
+    workbench: renderer::Workbench,
+    #[serde(default)]
+    texture: texture::Preview,
+    #[serde(skip)]
+    cycles: cycles::Preview,
 }
 
 impl Default for Viewport {
@@ -70,12 +81,18 @@ impl Default for Viewport {
             ortho: false,
             grid: true,
             wire: false,
+            workbench: Default::default(),
+            texture: Default::default(),
+            cycles: Default::default(),
         }
     }
 }
 
 impl Viewport {
     pub fn validate(&self) -> Result<(), &'static str> {
+        if !self.workbench.valid() || !self.texture.valid() {
+            return Err("Invalid Workbench viewport settings.");
+        }
         if !self.target.is_finite()
             || !self.pitch.is_finite()
             || !self.yaw.is_finite()
@@ -87,6 +104,15 @@ impl Viewport {
     }
 
     const FOV: f32 = 0.63;
+
+    fn eye(&self) -> Vec3 {
+        let back = self.axes().2;
+        if self.ortho {
+            back
+        } else {
+            self.target + back * self.distance
+        }
+    }
 
     fn axes(&self) -> (Vec3, Vec3, Vec3) {
         let (sy, cy) = self.yaw.sin_cos();
@@ -145,6 +171,13 @@ impl Viewport {
         selected: &mut Vec<NodeId>,
         objects: &mut Objects,
     ) {
+        if self.workbench.colors == renderer::workbench::Colors::Texture {
+            self.texture.poll(ui.ctx());
+        }
+        if !self.texture_enabled() || self.texture.solo != selected.last().copied() {
+            self.texture.solo = None;
+            self.texture.frame = false;
+        }
         // The primary view hosts node-specific editors. Extra cameras keep
         // showing the scene alongside the UV or correspondence editor.
         if slot == 0
@@ -155,7 +188,8 @@ impl Viewport {
         {
             objects.pairs = None;
             objects.preview_output = None;
-            uv::show(ui, rect, graph, id, objects);
+            self.cycles = Default::default();
+            uv::show(ui, rect, graph, id, objects, self);
             return;
         }
         if slot == 0 {
@@ -176,6 +210,7 @@ impl Viewport {
                 .filter(|&id| graph.get(id).is_some_and(|n| n.kind.point_pairs()))
         {
             objects.preview_output = None;
+            self.cycles = Default::default();
             pairs::show(ui, head, body, graph, id, objects);
             return;
         }
@@ -442,6 +477,8 @@ impl Viewport {
                 graph.evaluate_node(id)
             } else if let Some(pin) = objects.preview_output {
                 graph.attribute_preview(pin)
+            } else if let Some(id) = self.texture.solo {
+                graph.evaluate_node(id)
             } else {
                 graph.interaction_scene(edit.or(filter_id), selected.iter().copied(), &[])
             };
@@ -466,19 +503,31 @@ impl Viewport {
         }
         let pos = |dx| head.right_center() - vec2(dx, 0.);
         let small = head.width() < 350.;
+        let sculpt_cap =
+            sculpt.is_some() && objects.sculpt_display.matcap != renderer::MatCap::Material;
         if small {
             let display = tool(ui, pos(48.), Icon::Sliders, "Viewport display", false);
-            Popup::menu(&display).show(|ui| {
-                if tiny {
-                    self.projection_options(ui);
+            Popup::from_toggle_button_response(&display)
+                .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+                .show(|ui| {
+                    if tiny {
+                        self.projection_options(ui);
+                        ui.separator();
+                    }
+                    ui.checkbox(&mut self.grid, "Grid");
+                    ui.checkbox(&mut self.wire, "Wire overlay");
+                    if !painting {
+                        ui.checkbox(&mut objects.selection.xray, "X-Ray");
+                    }
                     ui.separator();
-                }
-                ui.checkbox(&mut self.grid, "Grid");
-                ui.checkbox(&mut self.wire, "Wire overlay");
-                if !painting {
-                    ui.checkbox(&mut objects.selection.xray, "X-Ray");
-                }
-            });
+                    self.workbench.panel(
+                        ui,
+                        objects.selection.xray && !painting,
+                        sculpt_cap,
+                        &mut self.texture,
+                        &mut self.cycles,
+                    );
+                });
         } else if tool(
             ui,
             pos(141.),
@@ -509,11 +558,23 @@ impl Viewport {
             }
         }
         let xray = objects.selection.xray && !painting;
-        if !small && tool(ui, pos(79.), Icon::Solid, "Solid shading", !self.wire).clicked() {
-            self.wire = false;
+        if !small {
+            let solid = tool(
+                ui,
+                pos(79.),
+                Icon::Solid,
+                "Viewport shading · Workbench, EEVEE or Cycles",
+                true,
+            );
+            Popup::from_toggle_button_response(&solid)
+                .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+                .show(|ui| {
+                    self.workbench
+                        .panel(ui, xray, sculpt_cap, &mut self.texture, &mut self.cycles)
+                });
         }
         if !small && tool(ui, pos(48.), Icon::Cube, "Wire overlay  (W)", self.wire).clicked() {
-            self.wire = true;
+            self.wire = !self.wire;
         }
         let fit_hint = if edit.is_some() || sculpt.is_some() {
             "Frame visible geometry"
@@ -554,6 +615,10 @@ impl Viewport {
                     }
                 }
             });
+        }
+        if self.texture.frame && !pending {
+            self.texture.frame = false;
+            frame_requested = true;
         }
         if frame_requested {
             let mesh = objects.mesh(&scene, edit.filter(|_| !painting));
@@ -662,12 +727,7 @@ impl Viewport {
 
         let p = p.with_clip_rect(body);
         let view = self.view(body);
-        let back = self.axes().2;
-        let eye = if self.ortho {
-            back
-        } else {
-            self.target + back * self.distance
-        };
+        let eye = self.eye();
         let overlays = objects.overlays.enabled;
         // Make sparse brush targets visible, especially on unsubdivided meshes.
         let show_points = painting
@@ -681,8 +741,52 @@ impl Viewport {
             .and_then(|id| graph.attribute(id))
             .or(filtered.as_deref())
             .filter(|a| a.visualization() != crate::graph::Visualization::Off);
+        let mut texture = None;
+        let mut texture_status = None;
+        let mut nodes = None;
+        let mut material_status = None;
+        let trace = self.workbench.engine == renderer::workbench::Engine::Cycles;
+        let mut cycles_data = None;
         let (mesh, live) = if let Some(cache) = &objects.sculpt_cache {
             (cache.original.clone(), Some(cache.live.clone()))
+        } else if trace
+            && !painting
+            && preview.is_none()
+            && sculpt.is_none()
+            && edit.is_none()
+            && !xray
+        {
+            let source = objects.mesh(&scene, None);
+            let (display, data) = objects.cache.cycles_mesh(&scene, source, graph);
+            cycles_data = Some(data);
+            (display, None)
+        } else if self.texture_enabled() && !painting && preview.is_none() {
+            let source = objects.mesh(&scene, edit);
+            let mut display = source.clone();
+            if let Some(map) = self.texture.current() {
+                match objects.cache.textured(&scene, &source) {
+                    Ok(mesh) => {
+                        display = mesh;
+                        texture = Some(map);
+                    }
+                    Err(msg) => texture_status = Some(msg),
+                }
+            }
+            (objects.cache.visible(display), None)
+        } else if !painting
+            && preview.is_none()
+            && sculpt.is_none()
+            && self.workbench.nodes
+            && !trace
+        {
+            let source = objects.mesh(&scene, edit);
+            let (display, frame, status) =
+                objects
+                    .cache
+                    .material(ui.ctx(), &scene, source, self.workbench, Some(graph));
+            nodes = frame;
+            material_status = status;
+            (objects.cache.visible(display), None)
         } else {
             (
                 objects.display_mesh(&scene, edit.filter(|_| !painting), preview),
@@ -693,48 +797,103 @@ impl Viewport {
         let edge_count = mesh.edges.len() / 2;
         let face_count = mesh.faces.len();
         let triangle_count = mesh.indices.len() / 3;
-        renderer::paint_live(
-            &p,
-            body,
-            &scene,
-            mesh,
-            renderer::Display {
-                view_proj: view.vp,
-                eye,
-                grid: overlays && self.grid,
-                xray,
-                wire: overlays
-                    && (self.wire
-                        || loop_cut
-                        || (xray && edit.is_none())
-                        || preview.is_some_and(|a| a.domain == Element::Edge)),
-                selected: if overlays && !painting && filter_id.is_none() {
-                    selected
-                } else {
-                    &[]
+        let (rendered, status) = if let Some(data) = cycles_data {
+            self.draw_cycles(&p, body, &scene, mesh.clone(), data)
+        } else {
+            self.cycles = Default::default();
+            (
+                false,
+                String::from(
+                    "Cycles paused · Return to Object Mode and turn off X-ray and attribute previews",
+                ),
+            )
+        };
+        if !rendered {
+            renderer::paint_live(
+                &p,
+                body,
+                &scene,
+                mesh,
+                renderer::Display {
+                    workbench: self.workbench,
+                    view_proj: view.vp,
+                    eye,
+                    grid: overlays && self.grid,
+                    xray,
+                    wire: overlays
+                        && (self.wire
+                            || loop_cut
+                            || (xray && edit.is_none())
+                            || preview.is_some_and(|a| a.domain == Element::Edge)),
+                    selected: if overlays && !painting && filter_id.is_none() {
+                        selected
+                    } else {
+                        &[]
+                    },
+                    edit: visible_edit,
+                    domain: visible_edit
+                        .map(|id| {
+                            if sculpt.is_some() {
+                                Element::Vertex
+                            } else {
+                                objects.domain(id)
+                            }
+                        })
+                        .or_else(|| {
+                            preview
+                                .filter(|a| a.domain == Element::Edge)
+                                .map(|a| a.domain)
+                        }),
                 },
-                edit: visible_edit,
-                domain: visible_edit
-                    .map(|id| {
-                        if sculpt.is_some() {
-                            Element::Vertex
-                        } else {
-                            objects.domain(id)
-                        }
-                    })
-                    .or_else(|| {
-                        preview
-                            .filter(|a| a.domain == Element::Edge)
-                            .map(|a| a.domain)
-                    }),
-            },
-            live,
-            if sculpt.is_some() {
-                lighting.shading(measured)
+                live,
+                if sculpt.is_some() {
+                    lighting.shading(measured)
+                } else {
+                    renderer::Shading {
+                        texture,
+                        nodes,
+                        ..Default::default()
+                    }
+                },
+            );
+        }
+        let show_stats = overlays && objects.overlays.statistics && !scene.parts.is_empty();
+        if trace {
+            let mut status_area = body;
+            if show_stats {
+                // Reserve the bottom row for mesh statistics on narrow panes.
+                status_area.max.y -= 26.;
+            }
+            cycles::status(&p, status_area, status);
+        }
+        if let Some(text) = material_status {
+            p.text(
+                body.center_bottom() - vec2(0., 34.),
+                Align2::CENTER_BOTTOM,
+                text,
+                FontId::proportional(13.),
+                MINT,
+            );
+        }
+        if self.texture_enabled() {
+            let status = if painting || preview.is_some() {
+                Some("Texture preview paused during sculpt or attribute display")
             } else {
-                Default::default()
-            },
-        );
+                texture_status.or(self.texture.status()).or(self
+                    .texture
+                    .solo
+                    .map(|_| "Texture preview · Target isolated"))
+            };
+            if let Some(text) = status {
+                p.text(
+                    body.center_bottom() - vec2(0., 34.),
+                    Align2::CENTER_BOTTOM,
+                    text,
+                    FontId::proportional(13.),
+                    MINT,
+                );
+            }
+        }
         if let Some(surface) = &reference {
             if lighting.show && lighting.opacity > 0. {
                 let (ref_scene, ref_mesh) = surface.display();
@@ -744,6 +903,7 @@ impl Viewport {
                     &ref_scene,
                     ref_mesh,
                     renderer::Display {
+                        workbench: self.workbench,
                         view_proj: view.vp,
                         eye,
                         grid: false,
@@ -1148,7 +1308,7 @@ impl Viewport {
         }
 
         objects.overlays.performance(&p, body);
-        if overlays && objects.overlays.statistics && !scene.parts.is_empty() {
+        if show_stats {
             let (v, t) = (
                 scene.counts().0 as usize - objects.hidden_vertices(),
                 triangle_count,

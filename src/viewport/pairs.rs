@@ -193,8 +193,9 @@ pub(super) fn show(
             scene,
             mesh.clone(),
             renderer::Display {
+                workbench: camera.workbench,
                 view_proj: view.vp,
-                eye: camera.axes().2,
+                eye: camera.eye(),
                 grid: false,
                 xray: false,
                 wire: false,

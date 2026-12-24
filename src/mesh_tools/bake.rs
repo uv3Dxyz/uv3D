@@ -1,6 +1,6 @@
 //! UV-space, tiled CPU baking. Each worker owns a strip of output scanlines.
 use super::*;
-use crate::{files, geometry::Mesh, modeling::surface_map::Surface};
+use crate::{files, geometry::Mesh, modeling::surface_map::Surface, renderer::texture::Map};
 use glam::{Vec2 as V2, Vec3};
 use image::ImageEncoder;
 use rayon::prelude::*;
@@ -44,6 +44,8 @@ fn bakes_png_in_all_modes_and_detects_empty_tiles() {
             .unwrap();
         let image = image::open(&path).unwrap();
         assert_eq!(image.width(), 64);
+        let preview = crate::renderer::texture::Image::load(&path).unwrap();
+        assert_eq!(preview.dimensions(), (64, 64));
         if mode == Map::Displacement {
             assert_eq!(image.color(), image::ColorType::L16);
             assert!(image.to_luma16().pixels().all(|v| v[0].abs_diff(32768) < 4));
@@ -61,19 +63,12 @@ fn bakes_png_in_all_modes_and_detects_empty_tiles() {
     assert_eq!(std::fs::read(&path).unwrap(), before);
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Map {
-    Normal,
-    Displacement,
-    Color,
-    Occlusion,
-}
 #[derive(Clone, Copy)]
 pub(super) struct Settings {
-    map: Map,
+    pub(super) map: Map,
     pub(super) size: usize,
     padding: u32,
-    tile: u32,
+    pub(super) tile: u32,
     distance: f32,
     range: f32,
     rays: u32,
@@ -193,7 +188,16 @@ impl Settings {
         if ui.button("Bake PNG…").clicked() {
             return rfd::FileDialog::new()
                 .add_filter("PNG", &["png"])
-                .set_file_name("bake.png")
+                .set_file_name(format!(
+                    "{}.{}.png",
+                    match self.map {
+                        Map::Color => "color",
+                        Map::Normal => "normal",
+                        Map::Occlusion => "ao",
+                        Map::Displacement => "height",
+                    },
+                    self.tile
+                ))
                 .save_file()
                 .map(|p| p.with_extension("png"));
         }

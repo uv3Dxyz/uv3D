@@ -334,6 +334,10 @@ pub struct Part {
     // Accumulated object rotation stays orthonormal even after a zero scale.
     pub orientation: Quat,
     pub material: Material,
+    pub(crate) shader: Option<Arc<crate::material::Tree>>,
+    // Live counterparts of material_ranges, rebuilt from upstream nodes
+    // when an operation combines parts into one mesh.
+    pub(crate) range_shaders: Arc<[Option<Arc<crate::material::Tree>>]>,
     pub material_ranges: Arc<[MaterialRange]>,
 }
 
@@ -403,6 +407,8 @@ impl Part {
             model: Mat4::IDENTITY,
             orientation: Quat::IDENTITY,
             material,
+            shader: None,
+            range_shaders: Arc::default(),
             material_ranges: Arc::default(),
         }
     }
@@ -663,6 +669,7 @@ pub enum FilterOutput<'a> {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Kind {
+    Timeline,
     Source(Primitive),
     Mesh(Option<MeshData>),
     Spline(Arc<Spline>),
@@ -861,7 +868,10 @@ impl Kind {
     }
 
     pub fn sink(&self) -> bool {
-        matches!(self, Self::SaveAttribute(_) | Self::SaveObj(_))
+        matches!(
+            self,
+            Self::SaveAttribute(_) | Self::SaveObj(_) | Self::Timeline
+        )
     }
 
     pub fn attribute_filter(&self) -> bool {
@@ -938,6 +948,7 @@ impl Kind {
 
     pub fn name(&self) -> &'static str {
         match self {
+            Self::Timeline => "Timeline",
             Self::Source(Primitive::Obj(_)) => "Load OBJ",
             Self::Mesh(_) => "Mesh",
             Self::SaveObj(_) => "Save OBJ",
@@ -1016,6 +1027,7 @@ impl Kind {
 
     pub fn reset(&self) -> Self {
         match self {
+            Self::Timeline => Self::Timeline,
             Self::Source(Primitive::Tube(tube)) => Self::Source(Primitive::Tube(tube.defaults())),
             Self::Source(Primitive::Cube { .. }) => Self::Source(Primitive::CUBE),
             Self::Transform(_) => Self::Transform(Transform::default()),
@@ -1131,9 +1143,13 @@ pub struct Connection {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Node {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) tracks: Vec<crate::timeline::Track>,
     pub id: NodeId,
     pub name: String,
     pub kind: Kind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) shader: Option<Arc<crate::material::Tree>>,
     pub position: [f32; 2],
     pub inputs: Vec<Option<NodeId>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1166,9 +1182,11 @@ impl Node {
         visible: bool,
     ) -> Self {
         let mut node = Self {
+            tracks: Vec::new(),
             id,
             name: kind.name().to_owned(),
             kind,
+            shader: None,
             position,
             inputs,
             branches: Vec::new(),
@@ -1323,6 +1341,7 @@ impl Node {
             {
                 settings.pairs.insert(id, pair);
             }
+            self.remap_weight_keys(|id| if id == previous { source } else { Some(id) });
         }
     }
 
@@ -1335,6 +1354,10 @@ impl Node {
             self.prune_pairs();
             if let Some(mix) = self.kind.target_mix_mut() {
                 mix.retain_targets(&self.inputs[1..]);
+                if !self.tracks.is_empty() {
+                    let inputs = self.inputs[1..].to_vec();
+                    self.remap_weight_keys(|id| inputs.contains(&Some(id)).then_some(id));
+                }
             }
         }
         if self.kind.deform() {
@@ -1437,6 +1460,8 @@ impl Node {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Graph {
+    #[serde(default)]
+    pub(crate) timeline: crate::timeline::Timeline,
     pub nodes: Vec<Node>,
     next_id: NodeId,
     #[serde(skip)]
@@ -1450,6 +1475,7 @@ pub struct Graph {
 impl Default for Graph {
     fn default() -> Self {
         Self {
+            timeline: Default::default(),
             nodes: vec![
                 Node::new(
                     1,
@@ -1484,6 +1510,7 @@ impl Default for Graph {
 impl Graph {
     pub fn empty() -> Self {
         Self {
+            timeline: Default::default(),
             nodes: Vec::new(),
             next_id: 1,
             filters: Default::default(),
@@ -1550,6 +1577,7 @@ impl Graph {
     }
 
     pub fn validate(&self) -> Result<(), &'static str> {
+        self.validate_timeline()?;
         let mut by_id: HashMap<_, _> = self
             .nodes
             .iter()
@@ -1560,6 +1588,12 @@ impl Graph {
             return Err("Duplicate node ID.");
         }
         for (index, node) in self.nodes.iter().enumerate() {
+            if let Some(shader) = &node.shader {
+                if !matches!(node.kind, Kind::Material(_)) {
+                    return Err("Only Material nodes may own shader trees.");
+                }
+                shader.validate()?;
+            }
             if node.attribute_name.contains(['\n', '\r'])
                 || (!node.attribute_name.is_empty() && !node.attribute())
             {
@@ -1612,6 +1646,7 @@ impl Graph {
         for (i, node) in self.nodes.iter().enumerate() {
             let slots = node.inputs.len();
             let valid = match node.kind {
+                Kind::Timeline => slots == 0 && !node.visible,
                 Kind::SaveObj(_) => slots == 1 && !node.visible,
                 Kind::Spline(ref s) => slots == 0 && s.valid(),
                 Kind::CurvePrimitive(p) => slots == 0 && p.valid(),
@@ -2304,6 +2339,7 @@ impl Graph {
                 | Kind::LoadAttribute(_)
                 | Kind::SaveAttribute(_)
                 | Kind::SaveObj(_)
+                | Kind::Timeline
                 | Kind::SmoothAttribute(_)
                 | Kind::ConvertAttribute(_)
                 | Kind::InvertAttribute
@@ -2461,7 +2497,7 @@ impl Graph {
         let start = scene.parts.len();
         let mut stack = vec![(
             root,
-            None,
+            None::<(Material, Option<&Arc<crate::material::Tree>>)>,
             Vec::new(),
             Vec::<(Layer, usize)>::new(),
             None::<Collect>,
@@ -2495,8 +2531,9 @@ impl Graph {
                     id,
                     path,
                     controls,
-                    material.or(fallback).unwrap_or_default(),
+                    material.map(|m| m.0).or(fallback).unwrap_or_default(),
                 );
+                part.shader = material.and_then(|m| m.1).cloned();
                 part.spline = Some(spline);
                 self.apply_layers(scene, part, &layers);
             };
@@ -2535,8 +2572,9 @@ impl Graph {
                         id,
                         slots,
                         Primitive::Obj(Some(data.geometry.clone())),
-                        material.unwrap_or(data.material),
+                        material.map_or(data.material, |m| m.0),
                     );
+                    part.shader = material.and_then(|m| m.1).cloned();
                     if material.is_none() {
                         part.material_ranges = data.ranges.clone();
                     }
@@ -2545,8 +2583,14 @@ impl Graph {
                 }
                 Kind::Mesh(None) | Kind::Source(Primitive::Obj(None)) => continue,
                 Kind::Source(shape) => {
-                    let part =
-                        Part::new(root, id, slots, shape.clone(), material.unwrap_or_default());
+                    let mut part = Part::new(
+                        root,
+                        id,
+                        slots,
+                        shape.clone(),
+                        material.map(|m| m.0).unwrap_or_default(),
+                    );
+                    part.shader = material.and_then(|m| m.1).cloned();
                     self.apply_layers(scene, part, &layers);
                     continue;
                 }
@@ -2616,6 +2660,7 @@ impl Graph {
                     combining -= 1;
                     let first = starts[0];
                     let mut parts = scene.parts.split_off(first);
+                    let upstream_shader = parts.first().and_then(|p| p.shader.clone());
                     match node.kind {
                         Kind::BlendShape(_) => {
                             starts.push(first + parts.len());
@@ -2735,6 +2780,15 @@ impl Graph {
                             }
                         }
                     }
+                    // A topology operation can replace the input Part. Its
+                    // surface still belongs to the upstream material.
+                    if parts.len() == 1
+                        && parts[0].shader.is_none()
+                        && !matches!(&node.kind,Kind::Process(s) if s.pinned())
+                        && inputs == 1
+                    {
+                        parts[0].shader = upstream_shader;
+                    }
                     if inputs > 1 && !node.kind.converts_geometry() {
                         applied.insert(id, parts.clone());
                     }
@@ -2759,7 +2813,7 @@ impl Graph {
                     }
                 }
                 Kind::Material(m) => {
-                    material.get_or_insert(*m);
+                    material.get_or_insert((*m, node.shader.as_ref()));
                 }
                 Kind::JoinMesh | Kind::JoinCurve | Kind::TransferAttributes(_) => {}
                 Kind::Subdivision(s) => {
@@ -2802,6 +2856,7 @@ impl Graph {
                 | Kind::LoadAttribute(_)
                 | Kind::SaveAttribute(_)
                 | Kind::SaveObj(_)
+                | Kind::Timeline
                 | Kind::SmoothAttribute(_)
                 | Kind::ConvertAttribute(_)
                 | Kind::InvertAttribute
@@ -2830,13 +2885,15 @@ impl Graph {
         scene: &mut Scene,
         parts: impl IntoIterator<Item = Part>,
         slots: &[usize],
-        material: Option<Material>,
+        material: Option<(Material, Option<&Arc<crate::material::Tree>>)>,
         layers: &[(Layer<'_>, usize)],
     ) {
         for mut part in parts {
             part.key.slots.splice(..0, slots.iter().copied());
-            if let Some(m) = material {
+            if let Some((m, shader)) = material {
                 part.material = m;
+                part.shader = shader.cloned();
+                part.range_shaders = Arc::default();
                 part.material_ranges = Arc::default();
             }
             self.apply_layers(scene, part, layers);
@@ -3103,6 +3160,7 @@ impl Graph {
             }
             if let Some(mix) = node.kind.target_mix_mut() {
                 mix.remap_targets(&remap);
+                node.remap_weight_keys(|id| Some(remap.get(&id).copied().unwrap_or(id)));
             }
             for input in node.inputs.iter_mut().flatten().chain(&mut node.attributes) {
                 if let Some(&copy) = remap.get(input) {
@@ -3624,11 +3682,15 @@ impl Graph {
                     position[0] += COLUMN_STEP;
                 }
             }
-            Kind::Source(_)
+            Kind::Timeline
+            | Kind::Source(_)
             | Kind::Mesh(_)
             | Kind::Spline(_)
             | Kind::CurvePrimitive(_)
             | Kind::Curve(_) => {
+                if matches!(kind, Kind::Timeline) {
+                    visible = false;
+                }
                 if !self.nodes.is_empty() {
                     let right = self
                         .nodes

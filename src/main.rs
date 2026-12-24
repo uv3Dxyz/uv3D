@@ -5,16 +5,20 @@ mod curve;
 mod files;
 mod geometry;
 mod graph;
+mod material;
 mod mesh_tools;
 mod modeling;
 mod nodes;
 mod obj;
 mod panels;
 mod project;
+#[cfg(windows)]
+mod project_files;
 mod properties;
 mod renderer;
 #[cfg(test)]
 mod tests;
+mod timeline;
 mod ui;
 mod viewport;
 
@@ -30,6 +34,12 @@ use ui::*;
 use viewport::{Objects, Viewport};
 
 fn main() -> eframe::Result {
+    #[cfg(windows)]
+    if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("--register-project-files"))
+    {
+        return project_files::register().map_err(|e| eframe::Error::AppCreation(Box::new(e)));
+    }
     let mut setup = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
     setup.instance_descriptor.backends = wgpu::Backends::VULKAN;
     setup.power_preference = wgpu::PowerPreference::HighPerformance;
@@ -84,6 +94,10 @@ enum Workspace {
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct Studio {
+    #[serde(skip)]
+    playback: timeline::Playback,
+    #[serde(skip)]
+    material_editor: Option<material::Editor>,
     #[serde(skip)]
     mesh_tools: mesh_tools::Tools,
     #[serde(skip)]
@@ -178,7 +192,12 @@ impl Studio {
             {
                 self.objects.select_model_result(graph, id);
             }
+            let frame = self.graph.timeline.frame;
             self.graph.clone_from(graph);
+            self.playback = timeline::Playback::default();
+            if self.graph.timeline.frame != frame {
+                self.graph.seek(frame);
+            }
             if changed_count {
                 self.reset_node_views();
             }
@@ -187,6 +206,10 @@ impl Studio {
     }
 
     fn delete(&mut self) {
+        if let Some(editor) = &mut self.material_editor {
+            editor.delete = true;
+            return;
+        }
         self.graph.remove(&self.selected);
         self.selected.clear();
     }
@@ -295,7 +318,7 @@ impl Studio {
             ui.separator();
             if ui
                 .add_enabled(
-                    self.has_panel(Editor::Nodes) && !self.selected.is_empty(),
+                    self.has_panel(Editor::Nodes) && self.has_selected_nodes(),
                     Button::new("Duplicate selection     Shift+D"),
                 )
                 .clicked()
@@ -304,7 +327,7 @@ impl Studio {
             }
             if ui
                 .add_enabled(
-                    !self.selected.is_empty(),
+                    self.has_selected_nodes(),
                     Button::new("Delete selection     Del"),
                 )
                 .clicked()
@@ -313,6 +336,10 @@ impl Studio {
             }
         });
         menu(292., 50., "View").show(|ui| {
+            if ui.selectable_label(self.has_panel(Editor::Timeline), "Timeline").clicked() {
+                self.toggle_timeline();
+                ui.close();
+            }
             if ui.button("Reset camera").clicked() {
                 self.camera = Viewport::default();
                 self.reset_extra_cameras();
@@ -363,7 +390,21 @@ impl Studio {
             if res.clicked() {
                 self.maximized = None;
                 self.workspace = space;
+                if !self.has_panel(Editor::Nodes) {
+                    self.material_editor = None;
+                }
             }
+        }
+        if tool(
+            ui,
+            rect.right_center() - vec2(139., 0.),
+            Icon::Timeline,
+            "Toggle timeline",
+            self.has_panel(Editor::Timeline),
+        )
+        .clicked()
+        {
+            self.toggle_timeline();
         }
         for (redo, icon, dx, title, enabled) in [
             (
@@ -523,6 +564,8 @@ impl eframe::App for Studio {
             }
             return;
         }
+        self.advance_timeline(&ctx);
+        let mut allow_key = false;
         if self.project.pending.is_none()
             && !self.objects.busy()
             && !self.placing_nodes()
@@ -541,7 +584,26 @@ impl eframe::App for Studio {
                 .last()
                 .is_some_and(|&id| self.objects.editing(id))
                 && self.over_viewport(ui);
-            if self.has_panel(Editor::Nodes) && !self.selected.is_empty() && !editing_mesh {
+            let over_time = self.over_timeline(ui);
+            allow_key = !editing_mesh && (self.material_editor.is_none() || over_time);
+            if !editing_mesh {
+                self.time_shortcuts(&ctx, over_time);
+            }
+            if allow_key
+                && self.over_viewport(ui)
+                && self
+                    .selected
+                    .last()
+                    .is_some_and(|&id| self.objects.mode(id) == viewport::Mode::Object)
+            {
+                self.key_viewport(&ctx);
+            }
+            if self.material_editor.is_none()
+                && !over_time
+                && self.has_panel(Editor::Nodes)
+                && !self.selected.is_empty()
+                && !editing_mesh
+            {
                 if ui.input(|i| i.key_pressed(Key::Delete))
                     && !self
                         .selected
@@ -605,7 +667,13 @@ impl eframe::App for Studio {
         );
         self.objects.retain(&self.graph);
         self.objects.consume_tool_scroll(&ctx);
+        let before = self.before_keys();
         let panel_hint = self.panels(ui, panels);
+        self.finish_keys(&ctx, before, allow_key);
+        if let Some(target) = material::take_request(&ctx) {
+            self.open_material(target);
+            ctx.request_repaint();
+        }
         self.rename.finish(&ctx, &mut self.graph, &self.selected);
         if close_requested && (self.dirty() || self.project.pending.is_some()) {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
@@ -640,8 +708,13 @@ impl eframe::App for Studio {
                 ui.label("Drag a header to an edge to dock or to the center to swap. Esc cancels the drag.");
                 ui.label("Drag dividers to resize. View → Reset panel layout restores all three workspaces.");
                 ui.label("Ctrl+Space maximizes the panel under the pointer. Press it again to restore the layout.");
+                ui.strong("Timeline");
+                ui.label("View → Timeline opens the editor. Space plays or pauses. Left / Right step frames. Up / Down jump between keys.");
+                ui.label("I keys the selected nodes or hovered property. Alt+I removes keys. Click a diamond beside a property to toggle a key.");
+                ui.label("Drag a key to move it. Shift-drag copies it. Delete removes the selected key over the timeline.");
                 ui.strong("Node Editor");
                 ui.label("Use Tab or right-click to add a node. Ctrl + right drag cuts connections.");
+                ui.label("Double-click Material to edit its shader graph here. Connect bottom outputs to top inputs. Esc returns to the parent graph.");
                 ui.strong("Node Properties");
                 ui.label("Hover over a parameter to copy with Ctrl+C, paste with Ctrl+V or reset with Backspace.");
                 ui.label("Click a numeric field and enter an expression such as (2 + 3) / 4 or sin(pi / 2).");

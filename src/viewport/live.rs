@@ -126,6 +126,7 @@ impl Orbit {
             &scene,
             mesh,
             Display {
+                workbench: Default::default(),
                 view_proj: view.vp,
                 eye: -Vec3::Y,
                 grid: false,
@@ -155,6 +156,7 @@ impl Orbit {
                 &Scene { parts: vec![cube] },
                 Arc::new(Mesh::join(&[Primitive::CUBE])),
                 Display {
+                    workbench: Default::default(),
                     view_proj: camera.view(area).vp,
                     eye: -Vec3::Y,
                     grid: false,
@@ -346,6 +348,7 @@ impl eframe::App for Orbit {
             &self.scene,
             self.mesh.clone(),
             Display {
+                workbench: Default::default(),
                 view_proj,
                 eye,
                 grid: true,

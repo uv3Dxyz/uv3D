@@ -4,6 +4,10 @@ version = "0.3.0"
 edition = "2024"
 rust-version = "1.95"
 
+[features]
+# Include the real Cycles SDK and precompiled device kernels in the executable.
+cycles = []
+
 [dependencies]
 ahash = "0.8"
 bytemuck = { version = "1.25", features = ["derive"] }
@@ -14,6 +18,7 @@ meshopt = "0.7"
 rayon = "1.11"
 uvunwrap = "0.3"
 itoa = "1"
+libloading = "0.8"
 image = { version = "0.25", default-features = false, features = ["png"] }
 rfd = "0.16"
 serde = { version = "1", features = ["derive", "rc"] }
@@ -22,6 +27,12 @@ smallvec = { version = "1", features = ["serde"] }
 tempfile = "3"
 wgpu = { version = "30", default-features = false, features = ["vulkan", "wgsl"] }
 zmij = "1"
+
+[dev-dependencies]
+pollster = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Registry", "Win32_UI_Shell"] }
 
 [target.'cfg(windows)'.dev-dependencies]
 winit = { version = "0.30", default-features = false }

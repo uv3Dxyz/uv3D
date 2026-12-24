@@ -3687,7 +3687,9 @@ dependencies = [
  "gltf",
  "image",
  "itoa",
+ "libloading",
  "meshopt",
+ "pollster 1.0.3",
  "rayon",
  "rfd",
  "serde",
@@ -3696,6 +3698,7 @@ dependencies = [
  "tempfile",
  "uvunwrap",
  "wgpu",
+ "windows-sys 0.61.2",
  "winit",
  "zmij",
 ]

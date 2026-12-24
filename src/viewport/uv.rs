@@ -86,6 +86,14 @@ fn wires(atlas: &Atlas) -> Vec<Wire> {
 }
 
 impl Objects {
+    pub(crate) fn prepare_texture_preview(&mut self) {
+        self.preview_output = None;
+        if let Some(editor) = &mut self.uv {
+            editor.solo = false;
+            editor.frame = true;
+        }
+    }
+
     fn uv_editor(&mut self, id: NodeId, atlas: &Arc<Atlas>) -> &mut Editor {
         let state = self.uv.get_or_insert_with(Default::default);
         let fresh = state.node != Some(id);
@@ -400,7 +408,14 @@ impl Editor {
         row.toggle_value(&mut self.solo, "UV only");
     }
 
-    fn preview(&mut self, ui: &mut Ui, rect: Rect, scene: &Scene) {
+    fn preview(
+        &mut self,
+        ui: &mut Ui,
+        rect: Rect,
+        scene: &Scene,
+        viewport: &mut Viewport,
+        time: crate::timeline::ShaderTime,
+    ) {
         let r = ui.interact(rect, Id::unique("uv-3d"), Sense::click_and_drag());
         let mesh = self.cache.update(scene, None);
         if self.frame
@@ -500,31 +515,104 @@ impl Editor {
             self.checker = Some(Arc::new(self.checker_mesh(&mesh)));
         }
         let painter = ui.painter().with_clip_rect(rect);
-        renderer::paint(
-            &painter,
-            rect,
-            scene,
-            self.checker.clone().unwrap(),
-            renderer::Display {
-                view_proj: view.vp,
-                eye: self.camera.axes().2,
-                grid: false,
-                xray: false,
-                wire: false,
-                selected: &[],
-                edit: None,
-                domain: None,
+        let texture = viewport
+            .texture_enabled()
+            .then(|| viewport.texture.current())
+            .flatten();
+        let textured = texture.is_some();
+        let trace = viewport.workbench.engine == renderer::workbench::Engine::Cycles;
+        let (rendered, status) = if trace {
+            self.camera.workbench = viewport.workbench;
+            self.camera.draw_cycles(
+                &painter,
+                rect,
+                scene,
+                self.checker.clone().unwrap(),
+                crate::material::native::CyclesChannels {
+                    time,
+                    uv: true,
+                    ..Default::default()
+                },
+            )
+        } else {
+            self.camera.cycles = Default::default();
+            (false, String::new())
+        };
+        if !rendered {
+            renderer::paint_live(
+                &painter,
+                rect,
+                scene,
+                self.checker.clone().unwrap(),
+                renderer::Display {
+                    workbench: viewport.workbench,
+                    view_proj: view.vp,
+                    eye: self.camera.eye(),
+                    grid: false,
+                    xray: false,
+                    wire: false,
+                    selected: &[],
+                    edit: None,
+                    domain: None,
+                },
+                None,
+                renderer::Shading {
+                    texture,
+                    ..Default::default()
+                },
+            );
+        }
+        if trace {
+            super::cycles::status(&painter, rect, status);
+        }
+        let tag = Rect::from_min_size(rect.min + vec2(12., 12.), vec2(115., 25.));
+        let button =
+            hit(ui, tag, "UV Workbench").on_hover_text("Viewport shading and image texture");
+        painter.rect_filled(
+            tag,
+            5.,
+            if button.hovered() {
+                HOVER
+            } else {
+                Color32::from_black_alpha(160)
             },
         );
-        let tag = Rect::from_min_size(rect.min + vec2(12., 12.), vec2(92., 23.));
-        painter.rect_filled(tag, 5., Color32::from_black_alpha(140));
         painter.text(
-            tag.center(),
+            tag.center() - vec2(7., 0.),
             Align2::CENTER_CENTER,
-            "3D checker",
+            if trace {
+                "3D Cycles"
+            } else if textured {
+                "3D texture"
+            } else {
+                "3D checker"
+            },
             FontId::proportional(13.),
             TEXT,
         );
+        Icon::Down.draw(&painter, tag.right_center() - vec2(13., 0.), 14., LABEL);
+        Popup::from_toggle_button_response(&button)
+            .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                viewport.workbench.panel(
+                    ui,
+                    false,
+                    false,
+                    &mut viewport.texture,
+                    &mut self.camera.cycles,
+                )
+            });
+        if viewport.texture_enabled()
+            && let Some(message) = viewport.texture.status()
+        {
+            painter.text(
+                rect.center_bottom() - vec2(0., 10.),
+                Align2::CENTER_BOTTOM,
+                message,
+                FontId::proportional(13.),
+                MINT,
+            );
+        }
     }
 
     fn checker_mesh(&self, source: &Mesh) -> Mesh {
@@ -557,7 +645,14 @@ impl Editor {
     }
 }
 
-pub(super) fn show(ui: &mut Ui, area: Rect, graph: &mut Graph, id: NodeId, objects: &mut Objects) {
+pub(super) fn show(
+    ui: &mut Ui,
+    area: Rect,
+    graph: &mut Graph,
+    id: NodeId,
+    objects: &mut Objects,
+    viewport: &mut Viewport,
+) {
     let scene = graph.models.preview(|| graph.evaluate_node(id));
     let Some(atlas) = graph.models.atlas(id).filter(|a| !a.faces.is_empty()) else {
         header(ui, area, Icon::Grid, "UV Editor");
@@ -574,6 +669,7 @@ pub(super) fn show(ui: &mut Ui, area: Rect, graph: &mut Graph, id: NodeId, objec
         return;
     };
     let state = objects.uv_editor(id, &atlas);
+    viewport.texture.frame = false;
     state.header(ui, area);
     let body = Rect::from_min_max(area.min + vec2(0., HEADER_H), area.max);
     if state.solo {
@@ -598,5 +694,11 @@ pub(super) fn show(ui: &mut Ui, area: Rect, graph: &mut Graph, id: NodeId, objec
         },
     );
     state.canvas(ui, Rect::from_min_max(grip.right_top(), body.max), s);
-    state.preview(ui, Rect::from_min_max(body.min, grip.left_bottom()), &scene);
+    state.preview(
+        ui,
+        Rect::from_min_max(body.min, grip.left_bottom()),
+        &scene,
+        viewport,
+        graph.timeline.into(),
+    );
 }

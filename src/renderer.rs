@@ -19,11 +19,22 @@ use crate::{
 
 pub const SAMPLES: u16 = 4;
 pub const DEPTH_BITS: u8 = 32;
+pub(crate) mod cycles;
 mod matcap;
 pub use matcap::MatCap;
+mod nodes;
+mod passes;
+pub(crate) mod texture;
+pub(crate) mod workbench;
+#[cfg(test)]
+mod workbench_gpu;
+pub use workbench::Workbench;
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Shading {
+    pub nodes: Option<crate::material::native::Frame>,
+    pub texture: Option<texture::TextureMap>,
+    pub sculpt: bool,
     pub matcap: MatCap,
     pub flip: bool,
     pub deviation: f32,
@@ -57,6 +68,8 @@ struct Uniforms {
     settings: [f32; 4],
     shading: [f32; 4],
     tint: [f32; 4],
+    workbench: workbench::Parameters,
+    image: [f32; 4],
 }
 
 #[repr(C)]
@@ -74,6 +87,9 @@ mod live_mesh;
 pub(crate) use live_mesh::{Live, LiveMesh};
 
 struct Draw {
+    nodes: Option<crate::material::native::Frame>,
+    image: Option<texture::TextureMap>,
+    size: egui::Vec2,
     live: Option<Live>,
     slot: AtomicUsize,
     splines: Splines,
@@ -82,11 +98,13 @@ struct Draw {
     parts: Vec<PartUniforms>,
     xray: bool,
     wire: bool,
+    wireframe: bool,
     outline: bool,
     domain: Option<Element>,
 }
 
 pub struct Display<'a> {
+    pub workbench: Workbench,
     pub view_proj: Mat4,
     // Perspective eye position or the orthographic direction toward the viewer.
     pub eye: Vec3,
@@ -126,6 +144,7 @@ pub fn paint_live(
     shading: Shading,
 ) {
     let Display {
+        mut workbench,
         view_proj,
         eye,
         grid,
@@ -135,39 +154,94 @@ pub fn paint_live(
         edit,
         domain,
     } = display;
+    if workbench.engine == workbench::Engine::Eevee {
+        workbench.lighting = workbench::Lighting::Studio;
+    }
+    // Sculpt has an optional local MatCap. Its Material entry follows
+    // this panel's lighting, just like ordinary object and edit modes.
+    if shading.matcap != MatCap::Material {
+        workbench.lighting = workbench::Lighting::MatCap;
+        workbench.matcap = shading.matcap;
+        workbench.flip = shading.flip;
+    }
+    let wireframe = workbench.lighting == workbench::Lighting::Wireframe
+        && !mesh.uv_preview
+        && shading.reference.is_none()
+        && shading.deviation == 0.;
+    let effects = !wireframe
+        && !xray
+        && !mesh.uv_preview
+        && shading.reference.is_none()
+        && shading.deviation == 0.
+        && !mesh.indices.is_empty();
     let uniforms = Uniforms {
+        image: shading.texture.as_ref().map_or_else(
+            || {
+                if shading.nodes.as_ref().is_some_and(|f| f.has_uv) {
+                    [0., 0., -1., 0.]
+                } else {
+                    [0.; 4]
+                }
+            },
+            texture::TextureMap::parameters,
+        ),
+        workbench: workbench.uniforms(view_proj, effects, shading.sculpt),
         shading: [
-            shading.matcap as u8 as f32,
-            if shading.flip { -1. } else { 1. },
+            if workbench.lighting == workbench::Lighting::MatCap {
+                workbench.matcap as u8 as f32
+            } else {
+                0.
+            },
+            if workbench.flip { -1. } else { 1. },
             shading.deviation,
             f32::from(shading.reference.is_some()),
         ],
-        tint: shading.reference.map_or([0.; 4], |(rgb, a)| {
-            let [r, g, b] = rgb.map(|c| c as f32 / 255.);
-            [r, g, b, a]
-        }),
+        tint: shading.reference.map_or(
+            shading
+                .nodes
+                .as_ref()
+                .map_or([0.; 4], |f| [0., 0., f.time.frame as f32, f.time.seconds]),
+            |(rgb, a)| {
+                let [r, g, b] = rgb.map(|c| c as f32 / 255.);
+                [r, g, b, a]
+            },
+        ),
         view_proj: view_proj.to_cols_array_2d(),
         inverse: view_proj.inverse().to_cols_array_2d(),
-        eye: eye.extend(if xray { 0.42 } else { 1. }).to_array(),
+        eye: eye
+            .extend(if xray { workbench.xray_opacity } else { 1. })
+            .to_array(),
         settings: [
             grid as u8 as f32,
-            wire as u8 as f32,
+            if wireframe { 2. } else { f32::from(wire) },
             2. / rect.width(),
             2. / rect.height(),
         ],
     };
     let mut outline = false;
+    let mut objects = ahash::HashMap::default();
     let mut splines = Vec::new();
     let mut parts: Vec<_> = scene
         .parts
         .iter()
         .enumerate()
         .map(|(index, part)| {
-            if let Some(s) = &part.spline {
+            if let Some(s) = &part.spline
+                && !(part.shader.is_some()
+                    && shading.nodes.as_ref().is_some_and(|f| f.program.proxies))
+            {
                 splines.push((index as u32, s.clone()));
             }
             let mat = part.material;
-            let [r, g, b] = mat.color.map(|c| c as f32 / 255.);
+            // Store a compact nonzero object ID in the magnitude of the
+            // winding sign. Joined parts and all their material slots agree.
+            let object = if shading.nodes.is_some()
+                || (effects && (workbench.cavity || workbench.outline))
+            {
+                *objects.entry(part.owner).or_insert(index + 1) as f32
+            } else {
+                1.
+            };
             let smooth = mat.smooth && !matches!(part.shape, Primitive::Cube { .. });
             let points =
                 matches!(&part.shape, Primitive::Obj(Some(data)) if data.topology.edges.is_empty());
@@ -185,7 +259,7 @@ pub fn paint_live(
                 model: part.model.to_cols_array_2d(),
                 clip_from_local: (view_proj * part.model).to_cols_array_2d(),
                 normal: part.model.inverse().transpose().to_cols_array_2d(),
-                color: [r, g, b, mat.metallic],
+                color: workbench.color(part.owner, mat),
                 settings: [
                     mat.roughness,
                     if points {
@@ -196,7 +270,7 @@ pub fn paint_live(
                         smooth as u8 as f32
                     },
                     mode,
-                    part.model.determinant().signum(),
+                    object * part.model.determinant().signum(),
                 ],
             }
         })
@@ -205,8 +279,7 @@ pub fn paint_live(
         for span in part.material_ranges.iter() {
             let mut uniform = parts[index];
             let mat = span.material;
-            let [r, g, b] = mat.color.map(|c| c as f32 / 255.);
-            uniform.color = [r, g, b, mat.metallic];
+            uniform.color = workbench.color(part.owner, mat);
             uniform.settings[0] = mat.roughness;
             if uniform.settings[1] <= 1. {
                 uniform.settings[1] = mat.smooth as u8 as f32;
@@ -217,6 +290,9 @@ pub fn paint_live(
     painter.add(egui_wgpu::Callback::new_paint_callback(
         rect,
         Draw {
+            nodes: shading.nodes,
+            image: shading.texture,
+            size: rect.size(),
             live,
             slot: AtomicUsize::new(0),
             splines,
@@ -224,8 +300,9 @@ pub fn paint_live(
             mesh,
             parts,
             xray,
-            wire: wire || edit.is_some(),
-            outline,
+            wire: wireframe || wire || edit.is_some(),
+            wireframe,
+            outline: outline && !wireframe,
             domain,
         },
     ));
@@ -339,6 +416,7 @@ fn line_segments(mesh: &Mesh, splines: &Splines) -> Vec<Segment> {
 }
 
 struct MeshBuffers {
+    bounds: Option<passes::Bounds>,
     upload: live_mesh::Upload,
     splines: Splines,
     curves: Option<(Buffer, u32)>,
@@ -427,6 +505,7 @@ impl MeshBuffers {
             )
         };
         Self {
+            bounds: None,
             upload: Default::default(),
             splines: splines.clone(),
             curves: if splines.is_empty() && mesh.loose.is_empty() {
@@ -555,6 +634,9 @@ struct OverlayPipelines {
 }
 
 struct Renderer {
+    nodes: nodes::Pipelines,
+    images: texture::Images,
+    passes: passes::Passes,
     maps: matcap::Maps,
     reset_depth: RenderPipeline,
     background: RenderPipeline,
@@ -570,6 +652,9 @@ struct Renderer {
 // egui prepares every callback before drawing any of them. Split views
 // share pipelines but must retain distinct uniforms and mesh uploads.
 struct ViewBuffers {
+    nodes: Option<nodes::Bindings>,
+    image: Option<(Arc<texture::Image>, BindGroup)>,
+    targets: Option<passes::Targets>,
     uniforms: Buffer,
     parts: Buffer,
     group: BindGroup,
@@ -623,10 +708,22 @@ fn view_buffers(device: &Device, layout: &BindGroupLayout, maps: &matcap::Maps) 
     });
     let (parts, group) = part_bindings(device, layout, &uniforms, 1, maps);
     ViewBuffers {
+        nodes: None,
+        image: None,
+        targets: None,
         uniforms,
         parts,
         group,
         mesh: None,
+    }
+}
+
+fn vertex_layout(step_mode: VertexStepMode) -> VertexBufferLayout<'static> {
+    const ATTRIBUTES: [VertexAttribute; 7] = vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32, 3 => Uint32, 4 => Uint32, 5 => Float32, 6 => Unorm8x4];
+    VertexBufferLayout {
+        array_stride: size_of::<Vertex>() as u64,
+        step_mode,
+        attributes: &ATTRIBUTES,
     }
 }
 
@@ -665,7 +762,7 @@ pub fn install(state: &RenderState) {
             },
             BindGroupLayoutEntry {
                 binding: 1,
-                visibility: ShaderStages::VERTEX,
+                visibility: ShaderStages::VERTEX_FRAGMENT,
                 ty: BindingType::Buffer {
                     ty: BufferBindingType::Storage { read_only: true },
                     has_dynamic_offset: false,
@@ -678,6 +775,13 @@ pub fn install(state: &RenderState) {
     let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
         label: Some("Viewport layout"),
         bind_group_layouts: &[Some(&bindings)],
+        immediate_size: 0,
+    });
+    let passes = passes::Passes::new(device, &shader, &layout);
+    let images = texture::Images::new(device, &state.queue);
+    let solid_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+        label: Some("Workbench solid layout"),
+        bind_group_layouts: &[Some(&bindings), Some(&passes.layout), Some(&images.layout)],
         immediate_size: 0,
     });
     #[derive(PartialEq)]
@@ -718,20 +822,20 @@ pub fn install(state: &RenderState) {
                 attributes: &vertex_attr_array![0=>Float32x3,1=>Float32x3,3=>Uint32,5=>Float32x2,6=>Unorm8x4,7=>Unorm8x4],
             }
         } else {
-            VertexBufferLayout {
-                array_stride: size_of::<Vertex>() as u64,
-                step_mode: if pass == Pass::Handles {
-                    VertexStepMode::Instance
-                } else {
-                    VertexStepMode::Vertex
-                },
-                attributes: &vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32, 3 => Uint32, 4 => Uint32, 5 => Float32, 6 => Unorm8x4],
-            }
+            vertex_layout(if pass == Pass::Handles {
+                VertexStepMode::Instance
+            } else {
+                VertexStepMode::Vertex
+            })
         })];
 
         device.create_render_pipeline(&RenderPipelineDescriptor {
             label: Some(fragment),
-            layout: Some(&layout),
+            layout: Some(if pass == Pass::Solid {
+                &solid_layout
+            } else {
+                &layout
+            }),
             vertex: VertexState {
                 module: &shader,
                 entry_point: Some(vertex),
@@ -789,6 +893,15 @@ pub fn install(state: &RenderState) {
         selected_edges: pipeline("edge_vs", "edge_fs", Pass::SelectedEdges, hidden),
     };
     let renderer = Renderer {
+        nodes: nodes::Pipelines::new(
+            device,
+            state.target_format,
+            &bindings,
+            &passes.layout,
+            &images.layout,
+        ),
+        images,
+        passes,
         maps: matcap::Maps::new(state),
         reset_depth: pipeline("screen_vs", "background_fs", Pass::ResetDepth, false),
         background: pipeline("screen_vs", "background_fs", Pass::Background, false),
@@ -808,8 +921,8 @@ impl egui_wgpu::CallbackTrait for Draw {
         &self,
         device: &Device,
         queue: &Queue,
-        _: &egui_wgpu::ScreenDescriptor,
-        _: &mut CommandEncoder,
+        screen: &egui_wgpu::ScreenDescriptor,
+        encoder: &mut CommandEncoder,
         resources: &mut CallbackResources,
     ) -> Vec<CommandBuffer> {
         let shared = resources.get_mut::<Renderer>().unwrap();
@@ -824,7 +937,13 @@ impl egui_wgpu::CallbackTrait for Draw {
             ));
         }
         let renderer = &mut shared.views[slot];
-        queue.write_buffer(&renderer.uniforms, 0, bytemuck::bytes_of(&self.uniforms));
+        shared
+            .nodes
+            .prepare(device, queue, &mut renderer.nodes, self.nodes.as_ref());
+        shared
+            .images
+            .prepare(device, queue, &mut renderer.image, self.image.as_ref());
+        let mut uniforms = self.uniforms;
         if !self.parts.is_empty() && !self.mesh.vertices.is_empty() {
             let bytes = bytemuck::cast_slice(&self.parts);
             if renderer.parts.size() < bytes.len() as u64 {
@@ -865,9 +984,19 @@ impl egui_wgpu::CallbackTrait for Draw {
             if let Some(live) = &self.live {
                 renderer.mesh.as_mut().unwrap().refresh(queue, live);
             }
+            renderer.prepare_effects(
+                device,
+                encoder,
+                &shared.passes,
+                self,
+                screen.pixels_per_point,
+                &mut uniforms,
+            );
         } else {
             renderer.mesh = None;
+            renderer.targets = None;
         }
+        queue.write_buffer(&renderer.uniforms, 0, bytemuck::bytes_of(&uniforms));
         Vec::new()
     }
 
@@ -911,20 +1040,40 @@ impl egui_wgpu::CallbackTrait for Draw {
         let mesh = view.mesh.as_ref().unwrap();
         pass.set_vertex_buffer(0, mesh.vertices.slice(..));
         pass.set_index_buffer(mesh.triangles.slice(..), IndexFormat::Uint32);
-        if self.xray || overlay {
+        if self.xray || overlay || self.wireframe {
             // Resolve the nearest surface before blending it over the grid.
             // This keeps opacity independent of triangle submission order.
             pass.set_pipeline(&renderer.depth);
             pass.draw_indexed(0..mesh.triangle_indices, 0, 0..1);
+            let opacity = if self.wireframe {
+                f64::from(self.uniforms.eye[3])
+            } else {
+                0.44
+            };
             pass.set_blend_constant(Color {
-                r: 0.44,
-                g: 0.44,
-                b: 0.44,
+                r: opacity,
+                g: opacity,
+                b: opacity,
                 a: 1.,
             });
         }
-        pass.set_pipeline(&renderer.solid);
-        pass.draw_indexed(0..mesh.triangle_indices, 0, 0..1);
+        if !self.wireframe {
+            if let Some(nodes) = &view.nodes {
+                pass.set_pipeline(&nodes.pipeline);
+                pass.set_bind_group(3, &nodes.group, &[]);
+            } else {
+                pass.set_pipeline(&renderer.solid);
+            }
+            pass.set_bind_group(1, &view.targets.as_ref().unwrap().group, &[]);
+            pass.set_bind_group(
+                2,
+                view.image
+                    .as_ref()
+                    .map_or(&renderer.images.fallback, |(_, group)| group),
+                &[],
+            );
+            pass.draw_indexed(0..mesh.triangle_indices, 0, 0..1);
+        }
         if overlay {
             return;
         }
@@ -1012,6 +1161,7 @@ mod tests {
         for (name, bytes) in [
             ("Uniforms", size_of::<Uniforms>()),
             ("Part", size_of::<PartUniforms>()),
+            ("Workbench", size_of::<workbench::Parameters>()),
         ] {
             let ty = module
                 .types

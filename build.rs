@@ -6,10 +6,15 @@ use std::{env, fs, path::PathBuf, process::Command};
 
 #[path = "src/ui/brand.rs"]
 mod brand;
+#[cfg(feature = "cycles")]
+#[path = "build/cycles.rs"]
+mod cycles;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/ui/brand.rs");
+    #[cfg(feature = "cycles")]
+    cycles::bundle()?;
     if env::var("CARGO_CFG_TARGET_OS")? != "windows" {
         return Ok(());
     }

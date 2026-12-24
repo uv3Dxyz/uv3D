@@ -19,6 +19,7 @@ pub(crate) struct Tools {
     retopo: Option<Box<Retopo>>,
     notice: Option<(String, bool)>,
     bake: bake::Settings,
+    baked: Option<(PathBuf, NodeId, bake::Settings)>,
     progress: Option<Arc<bake::Progress>>,
     distance: f32,
 }
@@ -28,6 +29,7 @@ enum Output {
     Projected(NodeId, NodeId, Sculpt, usize),
     View(Box<Retopo>),
     Message(String),
+    Baked(String, PathBuf, NodeId, bake::Settings),
 }
 
 impl Tools {
@@ -36,6 +38,7 @@ impl Tools {
         label: &'static str,
         f: impl FnOnce() -> Result<Output, String> + Send + 'static,
     ) {
+        self.baked = None;
         match std::thread::Builder::new().name(label.into()).spawn(f) {
             Ok(job) => self.job = Some((label, job)),
             Err(e) => self.notice = Some((e.to_string(), true)),
@@ -124,6 +127,50 @@ fn subdivide(graph: &mut Graph, id: NodeId) -> Result<NodeId, &'static str> {
 }
 
 impl Studio {
+    pub(crate) fn run_material(
+        &mut self,
+        id: NodeId,
+        job: material::Job,
+        settings: renderer::Workbench,
+    ) {
+        let graph = self.mesh_snapshot();
+        self.mesh_tools.start(job.label(), move || {
+            let tree = graph
+                .get(id)
+                .and_then(|n| n.shader.as_ref())
+                .ok_or("Missing material tree")?;
+            let scene = match job {
+                material::Job::Export(_) => Scene::default(),
+                material::Job::ExportMesh(_) | material::Job::Bake { .. } => mesh(&graph, id)?,
+            };
+            Ok(match job.run(tree, scene, &graph, settings)? {
+                material::ResultFile::Material(path) => {
+                    Output::Message(format!("Saved uv3D material\n{}", path.display()))
+                }
+                material::ResultFile::Tiles {
+                    first,
+                    count,
+                    size,
+                    tile,
+                } => {
+                    let mut settings = bake::Settings::default();
+                    settings.tile = tile;
+                    settings.size = size;
+                    settings.map = renderer::texture::Map::Color;
+                    Output::Baked(
+                        format!(
+                            "Baked {count} surface tiles at {size} × {size}\n{}",
+                            first.display()
+                        ),
+                        first,
+                        id,
+                        settings,
+                    )
+                }
+            })
+        });
+    }
+
     fn mesh_snapshot(&self) -> Graph {
         let mut graph = self.graph.clone();
         self.graph.models.share_processed_with(&mut graph.models);
@@ -323,7 +370,7 @@ impl Studio {
                     };
                     settings
                         .write(&path, &low, high.as_ref(), &progress)
-                        .map(Output::Message)
+                        .map(|message| Output::Baked(message, path, target, settings))
                 });
                 ui.close();
             }
@@ -356,6 +403,10 @@ impl Studio {
                 self.mesh_tools.notice = Some((format!("Projected {hits} vertices"), false));
             }
             Output::View(view) => self.mesh_tools.retopo = Some(view),
+            Output::Baked(message, path, target, settings) => {
+                self.mesh_tools.baked = Some((path, target, settings));
+                self.mesh_tools.notice = Some((message, false));
+            }
             Output::Message(msg) => self.mesh_tools.notice = Some((msg, false)),
         }
     }
@@ -408,6 +459,7 @@ impl Studio {
         }
         if let Some((msg, error)) = &self.mesh_tools.notice {
             let mut open = true;
+            let mut preview = false;
             Window::new(if *error {
                 "Mesh operation failed"
             } else {
@@ -419,6 +471,18 @@ impl Studio {
             .show(ctx, |ui| {
                 ui.set_max_width(360.);
                 ui.label(msg.as_str());
+                if !*error
+                    && self.mesh_tools.baked.is_some()
+                    && ui
+                        .button("Preview on mesh")
+                        .on_hover_text(
+                            "Show the baked tiles on the destination in the primary viewport",
+                        )
+                        .clicked()
+                {
+                    preview = true;
+                    ui.close();
+                }
                 if ui.button("OK").clicked() {
                     ui.close();
                 }
@@ -428,8 +492,22 @@ impl Studio {
                     open = false;
                 }
             });
-            if !open {
+            if !open || preview {
                 self.mesh_tools.notice = None;
+                if let Some((path, target, settings)) = self.mesh_tools.baked.take()
+                    && preview
+                    && self.graph.get(target).is_some()
+                {
+                    self.material_editor = None;
+                    self.show_primary_viewport();
+                    self.selected = vec![target];
+                    self.objects
+                        .set_mode(&self.graph, target, viewport::Mode::Object);
+                    self.objects.prepare_texture_preview();
+                    self.camera
+                        .preview_bake(path, target, settings.tile, settings.map);
+                    ctx.request_repaint();
+                }
             }
         }
         false

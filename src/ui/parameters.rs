@@ -206,6 +206,7 @@ impl Drag {
 }
 
 pub struct Parameters {
+    pub(crate) keys: crate::timeline::Buttons,
     id: Id,
     drag: Option<Drag>,
 }
@@ -217,7 +218,11 @@ impl Parameters {
         if !ui.is_enabled() || drag.as_mut().is_some_and(|d| !d.update(ui)) {
             drag = None;
         }
-        Self { id, drag }
+        Self {
+            id,
+            drag,
+            keys: Default::default(),
+        }
     }
 
     pub fn finish(self, ui: &Ui) {

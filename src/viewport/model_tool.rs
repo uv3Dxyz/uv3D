@@ -136,8 +136,9 @@ impl Preview {
             &self.scene,
             mesh,
             renderer::Display {
+                workbench: view.workbench,
                 view_proj: view.view(body).vp,
-                eye: view.target + view.axes().2 * if view.ortho { 10000. } else { view.distance },
+                eye: view.eye(),
                 grid: overlays && view.grid,
                 xray: objects.selection.xray,
                 wire: overlays,

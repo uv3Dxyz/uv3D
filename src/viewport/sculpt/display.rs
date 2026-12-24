@@ -40,6 +40,7 @@ impl SculptDisplay {
     }
     pub fn shading(self, ready: bool) -> Shading {
         Shading {
+            sculpt: true,
             matcap: self.matcap,
             flip: self.flip,
             deviation: if self.deviation && ready {

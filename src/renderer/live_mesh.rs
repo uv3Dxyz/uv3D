@@ -80,6 +80,16 @@ impl MeshBuffers {
         if state.revision == since {
             return;
         }
+        // Grow the shadow volume only over changed sculpt pages.
+        if let Some(bounds) = &mut self.bounds {
+            bounds.invalidate();
+            spans(&state.vertices, since, |first, end| {
+                bounds.include(
+                    &state.mesh.vertices
+                        [first * VERTICES..(end * VERTICES).min(state.mesh.vertices.len())],
+                );
+            });
+        }
         let write = |stamps: &[u64], bytes: &[u8], block: usize, buffer: &Buffer| {
             spans(stamps, since, |first, end| {
                 let start = first * block;

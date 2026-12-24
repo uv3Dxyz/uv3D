@@ -236,6 +236,7 @@ pub fn header(ui: &Ui, rect: Rect, icon: Icon, title: &str) -> Rect {
 
 #[derive(Clone, Copy)]
 pub enum Icon {
+    Timeline,
     Tweak,
     Brush,
     SelectBox,
@@ -325,6 +326,10 @@ impl Icon {
             );
         };
         match self {
+            Self::Timeline => {
+                circle(0., 0., 8.);
+                path(&[(0., -5.), (0., 0.), (4., 2.)]);
+            }
             Self::Proportional => {
                 circle(0., 0., 9.);
                 circle(0., 0., 5.5);

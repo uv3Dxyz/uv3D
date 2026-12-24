@@ -170,7 +170,7 @@ impl Columns {
         let attribute = weight + (available * 0.27).max(58.) + gap;
         let rect = |x, end| Rect::from_min_max(pos2(x, row.top()), pos2(end, row.bottom()));
         Self {
-            name: rect(left, weight - gap),
+            name: rect(left, weight - 23.),
             weight: rect(weight, attribute - gap),
             attribute: rect(attribute, mute - gap),
             mute: rect(mute, mute + button),
@@ -231,6 +231,7 @@ fn controls(
     let old = s.weight(target, default);
     let mut value = old;
     fields.number(ui, c.weight, &mut value, default, 0.0..=1., (0.005, 3, ""));
+    fields.keys.field(ui, &format!("Weight {target}"), c.weight);
     if value != old {
         if value == default {
             s.weights.remove(&target);

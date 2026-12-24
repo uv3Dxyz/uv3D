@@ -109,6 +109,11 @@ pub fn show(
         .clicked()
     {
         let reset = node.kind.reset();
+        if matches!(node.kind, Kind::Material(_))
+            && let Some(tree) = &mut node.shader
+        {
+            std::sync::Arc::make_mut(tree).sync_surface(Material::default());
+        }
         let refresh = node.kind.tracks_face_selection() && reset != node.kind;
         node.kind = reset;
         if refresh && objects.editing(current) && objects.domain(current) == Element::Face {
@@ -122,15 +127,7 @@ pub fn show(
             .max_rect(body),
     );
     child.set_clip_rect(body);
-    // Compact the property inspector without shrinking viewport or menu controls.
-    let spacing = child.spacing_mut();
-    spacing.item_spacing.y = 2.;
-    spacing.interact_size.y = 21.;
-    spacing.button_padding.y = 2.;
-    let style = child.style_mut();
-    style
-        .text_styles
-        .insert(TextStyle::Button, FontId::proportional(13.));
+    compact(&mut child);
     ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(&mut child, |ui| {
@@ -195,6 +192,7 @@ pub fn show(
                 None
             };
             let mut fields = Parameters::begin(ui);
+            fields.keys=crate::timeline::Buttons::new(current_node,graph.timeline.frame);
             if current_node.attribute() {
                 let field = property(ui, "Attribute name");
                 let node = graph.get_mut(current).unwrap();
@@ -212,6 +210,7 @@ pub fn show(
             }
             let node=graph.get_mut(current).unwrap();
             match &mut node.kind {
+                Kind::Timeline => crate::timeline::node_controls(ui,graph),
                 Kind::Mesh(data) => section(ui,"Mesh data",|ui| {
                     let Some(data)=data else {
                         ui.label("Empty mesh");
@@ -324,6 +323,7 @@ pub fn show(
                     });
                     fields.location(ui, "Translation", &mut t.translation);
                     fields.rotation(ui, "Rotation", &mut t.rotation);
+                    fields.keys.group="Scale".into();
                     section(ui, "Scale", |ui| {
                         for (axis, value) in ["X", "Y", "Z"].into_iter().zip(&mut t.scale) {
                             fields.property_number(
@@ -336,6 +336,7 @@ pub fn show(
                             );
                         }
                     });
+                    fields.keys.group.clear();
                     if !edit {
                         pivot_fields(ui, &mut fields);
                     }
@@ -447,9 +448,11 @@ pub fn show(
                     }
                 }
                 Kind::Material(m) => {
+                    let before = *m;
                     section(ui, "Surface", |ui| {
                         let defaults = Material::default();
                         let field = property(ui, "Base color");
+                        fields.keys.field(ui,"Base color",field);
                         if reset_field(ui, field) {
                             m.color = defaults.color;
                         }
@@ -483,6 +486,7 @@ pub fn show(
                         }
                         property_toggle(ui, "Smooth shading", &mut m.smooth, defaults.smooth);
                     });
+                    crate::material::controls(ui, current, &mut node.shader, *m, before);
                 }
                 Kind::Uv(_) => uv_properties(ui,graph,objects,current),
                 Kind::Process(_) => crate::modeling::process::properties(ui,graph,current),
@@ -555,6 +559,9 @@ pub fn show(
                         splines::branches(ui, &mut fields, graph, objects, current, &scene);
                     }
                 }
+            }
+            if let Some((path,remove))=fields.keys.action.take() && graph.key_node(current,Some(&path),remove) {
+                crate::timeline::request_panel(ui.ctx());
             }
             fields.finish(ui);
             embedded_properties(ui,graph,objects,current);
@@ -741,7 +748,19 @@ fn conversion_properties(ui: &mut Ui, graph: &mut Graph, id: NodeId, fields: &mu
     });
 }
 
-fn property_toggle(ui: &mut Ui, label: &str, value: &mut bool, default: bool) {
+pub(crate) fn compact(child: &mut Ui) {
+    // Compact the property inspector without shrinking viewport or menu controls.
+    let spacing = child.spacing_mut();
+    spacing.item_spacing.y = 2.;
+    spacing.interact_size.y = 21.;
+    spacing.button_padding.y = 2.;
+    let style = child.style_mut();
+    style
+        .text_styles
+        .insert(TextStyle::Button, FontId::proportional(13.));
+}
+
+pub(crate) fn property_toggle(ui: &mut Ui, label: &str, value: &mut bool, default: bool) {
     let field = property(ui, label);
     toggle_shortcuts(ui, row_rect(ui, field), value, default);
     if hit(ui, field, label).clicked() {
@@ -1602,7 +1621,7 @@ pub(crate) fn section(ui: &mut Ui, name: &str, body: impl FnOnce(&mut Ui)) {
     }
 }
 
-fn property(ui: &mut Ui, title: &str) -> Rect {
+pub(crate) fn property(ui: &mut Ui, title: &str) -> Rect {
     let row = line(ui, 21.);
     label(
         ui.painter(),
@@ -1627,7 +1646,7 @@ fn reset_field(ui: &Ui, field: Rect) -> bool {
 }
 
 impl Parameters {
-    fn property_number<T: emath::Numeric + std::fmt::Display>(
+    pub(crate) fn property_number<T: emath::Numeric + std::fmt::Display>(
         &mut self,
         ui: &mut Ui,
         title: &str,
@@ -1638,6 +1657,8 @@ impl Parameters {
     ) {
         let rect = property(ui, title);
         let res = self.number(ui, rect, value, default, range.clone(), format);
+        // Register the diamond after the full-width numeric label drag.
+        self.keys.field(ui, title, rect);
         if !res.has_focus() {
             for sign in [-1., 1.] {
                 let pos = rect.center() + vec2(sign * (rect.width() / 2. - 11.), 0.);
@@ -1684,19 +1705,23 @@ impl Parameters {
         values: &mut [f32; 3],
         defaults: [f32; 3],
     ) {
+        self.keys.group = title.to_owned();
         section(ui, title, |ui| {
             for ((axis, value), default) in ["X", "Y", "Z"].into_iter().zip(values).zip(defaults) {
                 self.distance(ui, axis, value, default, -10000.0..=10000.);
             }
         });
+        self.keys.group.clear();
     }
 
     fn rotation(&mut self, ui: &mut Ui, title: &str, values: &mut [f32; 3]) {
+        self.keys.group = title.to_owned();
         section(ui, title, |ui| {
             for (axis, value) in ["X", "Y", "Z"].into_iter().zip(values) {
                 self.property_number(ui, axis, value, 0., -360000.0..=360000.0, (0.5, 2, "°"));
             }
         });
+        self.keys.group.clear();
     }
 
     fn integer(

@@ -3,11 +3,10 @@ use std::collections::HashSet;
 
 /// Keep the graph untouched during the gesture. Each frame only tests new
 /// segments, including intermediate pointer samples on fast strokes.
-#[derive(Default)]
-pub(super) struct WireCut {
+pub(crate) struct WireCut<T = Connection> {
     path: Vec<Pos2>,
     checked: usize,
-    hits: HashSet<Connection>,
+    hits: HashSet<T>,
     cancelled: bool,
 }
 
@@ -24,7 +23,18 @@ impl NodeEditor {
     }
 }
 
-impl WireCut {
+impl<T> Default for WireCut<T> {
+    fn default() -> Self {
+        Self {
+            path: vec![],
+            checked: 0,
+            hits: HashSet::new(),
+            cancelled: false,
+        }
+    }
+}
+
+impl<T: Eq + std::hash::Hash + Copy> WireCut<T> {
     pub fn active(&self) -> bool {
         !self.path.is_empty()
     }
@@ -80,7 +90,7 @@ impl WireCut {
 
     pub fn preview(
         &mut self,
-        link: Connection,
+        link: T,
         curve: &mut CubicBezierShape,
         visible: impl Fn(Pos2) -> bool,
     ) {
@@ -115,7 +125,7 @@ impl WireCut {
         }
     }
 
-    pub fn finish_frame(&mut self, p: &Painter, graph: &mut Graph) {
+    pub fn finish_frame(&mut self, p: &Painter, disconnect: impl FnOnce(&mut Vec<T>)) {
         if !self.active() {
             return;
         }
@@ -125,7 +135,7 @@ impl WireCut {
                 && !self.hits.is_empty()
                 && ctx.input(|i| i.pointer.button_released(PointerButton::Secondary))
             {
-                graph.disconnect_links(&mut self.hits.drain().collect::<Vec<_>>());
+                disconnect(&mut self.hits.drain().collect());
             }
             *self = Self::default();
             ctx.request_repaint();

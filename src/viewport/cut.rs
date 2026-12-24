@@ -70,8 +70,9 @@ impl Viewport {
             &scene,
             mesh.clone(),
             renderer::Display {
+                workbench: self.workbench,
                 view_proj: view.vp,
-                eye: self.target + self.axes().2 * if self.ortho { 10000. } else { self.distance },
+                eye: self.eye(),
                 grid: objects.overlays.enabled && self.grid,
                 xray: false,
                 wire: true,

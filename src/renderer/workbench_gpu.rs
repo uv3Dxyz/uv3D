@@ -1,0 +1,843 @@
+//! Exercise the real egui callback, prepasses and MSAA resolve without a window.
+use super::*;
+use crate::{geometry::Tube, graph::Part};
+use workbench::{Colors, Lighting};
+
+const SIDE: u32 = 384;
+pub(super) const WIDTH: u32 = 4 * SIDE;
+pub(super) const HEIGHT: u32 = 2 * SIDE;
+
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn raycast_fields_see_hidden_back_faces() {
+    let state = setup();
+    let ctx = egui::Context::default();
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(WIDTH as f32, HEIGHT as f32));
+    let mut part = Part::new(1, 1, vec![], Primitive::CUBE, Default::default());
+    part.shader = Some(crate::material::tests::traced_surface());
+    let scene = Scene { parts: vec![part] };
+    let mut cache = crate::viewport::MeshCache::default();
+    let source = cache.update(&scene, None);
+    for engine in [workbench::Engine::Workbench, workbench::Engine::Eevee] {
+        let wb = Workbench {
+            engine,
+            ..Default::default()
+        };
+        let (mesh, nodes, status) = cache.material(&ctx, &scene, source.clone(), wb, None);
+        assert!(nodes.is_some() && status.is_none(), "{status:?}");
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(rect),
+                ..Default::default()
+            },
+            |ui| {
+                paint_live(
+                    ui.painter(),
+                    rect,
+                    &scene,
+                    mesh.clone(),
+                    Display {
+                        workbench: wb,
+                        view_proj: Mat4::orthographic_rh(-3., 3., -1.5, 1.5, 0.01, 10.)
+                            * Mat4::from_translation(-4. * Vec3::Z),
+                        eye: Vec3::Z,
+                        grid: false,
+                        xray: false,
+                        wire: false,
+                        selected: &[],
+                        edit: None,
+                        domain: None,
+                    },
+                    None,
+                    Shading {
+                        nodes: nodes.clone(),
+                        ..Default::default()
+                    },
+                );
+            },
+        );
+        let img = readback(&state, &ctx, output);
+        let p = img.get_pixel(730, 400);
+        assert!(p[0] > 220 && p[1] < 5 && p[2] < 5, "{engine:?} · {p:?}");
+    }
+}
+
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn extended_nodes_both_engines() {
+    let state = setup();
+    let ctx = egui::Context::default();
+    let output = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(WIDTH as f32, HEIGHT as f32),
+            )),
+            ..Default::default()
+        },
+        |ui| {
+            for i in 0..8 {
+                let shape = if i % 4 < 2 {
+                    Primitive::CUBE
+                } else {
+                    Primitive::Tube(Tube::KNOT)
+                };
+                let mut part = Part::new(1, 1, vec![], shape, Default::default());
+                part.shader = Some(crate::material::tests::extended_preview(i % 4));
+                let scene = Scene { parts: vec![part] };
+                let mut cache = crate::viewport::MeshCache::default();
+                let original = cache.update(&scene, None);
+                let wb = Workbench {
+                    engine: if i < 4 {
+                        workbench::Engine::Workbench
+                    } else {
+                        workbench::Engine::Eevee
+                    },
+                    ..Default::default()
+                };
+                let (mesh, nodes, status) = cache.material(&ctx, &scene, original, wb, None);
+                assert!(nodes.is_some() && status.is_none(), "{i} · {status:?}");
+                let at = egui::pos2((i % 4) as f32, (i / 4) as f32) * SIDE as f32;
+                let rect = egui::Rect::from_min_size(at, egui::Vec2::splat(SIDE as f32));
+                let eye = Vec3::new(1.3, -7.3, 2.4);
+                let vp = Mat4::perspective_rh(0.72, 1., 0.01, 100.)
+                    * Mat4::look_at_rh(eye, Vec3::ZERO, Vec3::Z);
+                paint_live(
+                    &ui.painter().with_clip_rect(rect),
+                    rect,
+                    &scene,
+                    mesh,
+                    Display {
+                        workbench: wb,
+                        view_proj: vp,
+                        eye,
+                        grid: false,
+                        xray: false,
+                        wire: false,
+                        selected: &[],
+                        edit: None,
+                        domain: None,
+                    },
+                    None,
+                    Shading {
+                        nodes,
+                        ..Default::default()
+                    },
+                );
+            }
+        },
+    );
+    let img = readback(&state, &ctx, output);
+    if let Ok(path) = std::env::var("UV3D_EXTENDED_CAPTURE") {
+        img.save(path).unwrap();
+    }
+    for row in 0..2 {
+        let pixel = |col| {
+            img.get_pixel(SIDE * col + SIDE / 2, SIDE * row + SIDE / 2)
+                .0
+        };
+        let expected = if row == 0 { 207 } else { 217 };
+        assert!(pixel(0)[0].abs_diff(expected) < 5, "{row} {:?}", pixel(0));
+        assert!(
+            pixel(1)[0] > 220 && pixel(1)[1] < 5 && pixel(1)[2] < 5,
+            "{row} {:?}",
+            pixel(1)
+        );
+        let mut warm = 0;
+        let mut cool = 0;
+        let mut scattering = 0;
+        for y in row * SIDE..(row + 1) * SIDE {
+            for x in 2 * SIDE..3 * SIDE {
+                let [r, _, b, _] = img.get_pixel(x, y).0;
+                warm += usize::from(r > b.saturating_add(30));
+                cool += usize::from(b > r.saturating_add(30));
+                let [r, g, b, _] = img.get_pixel(x + SIDE, y).0;
+                scattering += usize::from(g > r.saturating_add(30) && g > b.saturating_add(30));
+            }
+        }
+        assert!(
+            warm > 500 && cool > 500 && scattering > 500,
+            "{row} · {warm} {cool} {scattering}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn native_material_vulkan() {
+    use crate::material::tests::preview_tree;
+    use eframe::App;
+    use workbench::Engine;
+    let state = setup();
+    let ctx = egui::Context::default();
+    crate::ui::style(&ctx);
+    let mut app = crate::Studio {
+        gpu: state.adapter.get_info().name,
+        ..Default::default()
+    };
+    let frame = |app: &mut crate::Studio| {
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(WIDTH as f32, HEIGHT as f32),
+                )),
+                ..Default::default()
+            },
+            |ui| app.ui(ui, &mut eframe::Frame::_new_kittest()),
+        );
+        readback(&state, &ctx, output)
+    };
+    app.graph.get_mut(3).unwrap().shader = Some(preview_tree([1., 0.01, 0.01, 1.], None));
+    app.camera.select_engine(Engine::Workbench);
+    frame(&mut app);
+    let red = frame(&mut app);
+    app.graph.get_mut(3).unwrap().shader = Some(preview_tree([0.01, 1., 0.01, 1.], None));
+    let green = frame(&mut app);
+    app.camera.select_engine(Engine::Eevee);
+    let eevee = frame(&mut app);
+    let recolored = red
+        .pixels()
+        .zip(green.pixels())
+        .filter(|(a, b)| a[0] > a[1].saturating_add(40) && b[1] > b[0].saturating_add(40))
+        .count();
+    let relit = green
+        .pixels()
+        .zip(eevee.pixels())
+        .filter(|(a, b)| a[1].abs_diff(b[1]) > 10)
+        .count();
+    println!("{recolored} recolored and {relit} relit pixels");
+    assert!(recolored > 8000 && relit > 8000);
+    app.open_material(3);
+    let editor = frame(&mut app);
+    assert!(
+        editor
+            .enumerate_pixels()
+            .filter(|(x, _, p)| *x < WIDTH / 2 && p[1] > p[0].saturating_add(60))
+            .count()
+            > 1000
+    );
+    if let Ok(path) = std::env::var("UV3D_NATIVE_EXAMPLE") {
+        let project = std::path::Path::new(&path);
+        app.load_project(project).unwrap();
+        let stem = project.file_stem().unwrap().to_string_lossy();
+        app.camera.select_engine(Engine::Eevee);
+        for _ in 0..5 {
+            frame(&mut app);
+        }
+        frame(&mut app)
+            .save(format!("target/{stem}-eevee.png"))
+            .unwrap();
+        let target = app
+            .graph
+            .nodes
+            .iter()
+            .find(|node| node.shader.is_some())
+            .unwrap()
+            .id;
+        app.open_material(target);
+        frame(&mut app);
+        frame(&mut app)
+            .save(format!("target/{stem}-editor.png"))
+            .unwrap();
+    }
+}
+
+pub(super) fn setup() -> RenderState {
+    let mut desc = InstanceDescriptor::new_without_display_handle();
+    desc.backends = Backends::VULKAN;
+    let instance = Instance::new(desc);
+    let adapter =
+        pollster::block_on(instance.request_adapter(&RequestAdapterOptions::default())).unwrap();
+    println!("Workbench Vulkan adapter: {}", adapter.get_info().name);
+    let (device, queue) =
+        pollster::block_on(adapter.request_device(&DeviceDescriptor::default())).unwrap();
+    let target_format = TextureFormat::Rgba8Unorm;
+    let renderer = egui_wgpu::Renderer::new(
+        &device,
+        target_format,
+        egui_wgpu::RendererOptions {
+            msaa_samples: SAMPLES as u32,
+            depth_stencil_format: Some(TextureFormat::Depth32Float),
+            ..Default::default()
+        },
+    );
+    let state = RenderState {
+        adapter,
+        available_adapters: vec![],
+        instance,
+        device,
+        queue,
+        target_format,
+        renderer: Arc::new(egui::epaint::mutex::RwLock::new(renderer)),
+    };
+    install(&state);
+    state
+}
+
+fn render(state: &RenderState, settings: [Workbench; 8]) -> image::RgbaImage {
+    let knot = Primitive::Tube(Tube::KNOT);
+    let mut floor = Part::new(1, 1, vec![], Primitive::CUBE, Default::default());
+    floor.material.color = [135, 147, 161];
+    floor.model = Mat4::from_translation(Vec3::new(0., 0., -1.35))
+        * Mat4::from_scale(Vec3::new(-2.2, 2.2, 0.1));
+    let scene = Scene {
+        parts: vec![
+            floor,
+            Part::new(2, 2, vec![], knot.clone(), Default::default()),
+        ],
+    };
+    let mesh = Arc::new(Mesh::join(&[Primitive::CUBE, knot]));
+    let eye = Vec3::new(2., -9., 4.);
+    let view_proj =
+        Mat4::perspective_rh(0.65, 1., 0.01, 100.) * Mat4::look_at_rh(eye, Vec3::ZERO, Vec3::Z);
+    let ctx = egui::Context::default();
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(WIDTH as f32, HEIGHT as f32),
+        )),
+        ..Default::default()
+    };
+    let output = ctx.run_ui(input, |ui| {
+        for (i, workbench) in settings.iter().copied().enumerate() {
+            let at = egui::pos2((i % 4) as f32, (i / 4) as f32) * SIDE as f32;
+            let rect = egui::Rect::from_min_size(at, egui::Vec2::splat(SIDE as f32));
+            paint(
+                &ui.painter().with_clip_rect(rect),
+                rect,
+                &scene,
+                mesh.clone(),
+                Display {
+                    workbench,
+                    view_proj,
+                    eye,
+                    grid: false,
+                    xray: false,
+                    wire: false,
+                    selected: &[],
+                    edit: None,
+                    domain: None,
+                },
+            );
+        }
+    });
+    readback(state, &ctx, output)
+}
+
+pub(super) fn readback(
+    state: &RenderState,
+    ctx: &egui::Context,
+    mut output: egui::FullOutput,
+) -> image::RgbaImage {
+    let screen = egui_wgpu::ScreenDescriptor {
+        size_in_pixels: [WIDTH, HEIGHT],
+        pixels_per_point: 1.,
+    };
+    let jobs = ctx.tessellate(output.shapes, 1.);
+    let device = &state.device;
+    let mut renderer = state.renderer.write();
+    for (id, updates) in &output.textures_delta.set {
+        for delta in updates {
+            renderer.update_texture(device, &state.queue, *id, delta);
+        }
+    }
+    output.textures_delta.clear();
+    let size = Extent3d {
+        width: WIDTH,
+        height: HEIGHT,
+        depth_or_array_layers: 1,
+    };
+    let texture = |format, samples| {
+        device.create_texture(&TextureDescriptor {
+            label: Some("Workbench test attachment"),
+            size,
+            mip_level_count: 1,
+            sample_count: samples,
+            dimension: TextureDimension::D2,
+            format,
+            usage: if samples == 1 {
+                TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC
+            } else {
+                TextureUsages::RENDER_ATTACHMENT
+            },
+            view_formats: &[],
+        })
+    };
+    let color = texture(state.target_format, SAMPLES as u32);
+    let depth = texture(TextureFormat::Depth32Float, SAMPLES as u32);
+    let resolved = texture(state.target_format, 1);
+    let mut encoder = device.create_command_encoder(&Default::default());
+    let commands = renderer.update_buffers(device, &state.queue, &mut encoder, &jobs, &screen);
+    {
+        let mut pass = encoder
+            .begin_render_pass(&RenderPassDescriptor {
+                color_attachments: &[Some(RenderPassColorAttachment {
+                    view: &color.create_view(&Default::default()),
+                    resolve_target: Some(&resolved.create_view(&Default::default())),
+                    depth_slice: None,
+                    ops: Operations {
+                        load: LoadOp::Clear(Color::BLACK),
+                        store: StoreOp::Discard,
+                    },
+                })],
+                depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
+                    view: &depth.create_view(&Default::default()),
+                    depth_ops: Some(Operations {
+                        load: LoadOp::Clear(1.),
+                        store: StoreOp::Discard,
+                    }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            })
+            .forget_lifetime();
+        renderer.render(&mut pass, &jobs, &screen);
+    }
+    let buffer = device.create_buffer(&BufferDescriptor {
+        label: Some("Workbench readback"),
+        size: u64::from(WIDTH * HEIGHT * 4),
+        usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    encoder.copy_texture_to_buffer(
+        resolved.as_image_copy(),
+        TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(WIDTH * 4),
+                rows_per_image: None,
+            },
+        },
+        size,
+    );
+    state
+        .queue
+        .submit(commands.into_iter().chain([encoder.finish()]));
+    buffer.slice(..).map_async(MapMode::Read, |r| r.unwrap());
+    device.poll(PollType::wait_indefinitely()).unwrap();
+    image::RgbaImage::from_raw(
+        WIDTH,
+        HEIGHT,
+        buffer.slice(..).get_mapped_range().unwrap().to_vec(),
+    )
+    .unwrap()
+}
+
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn workbench_vulkan() {
+    let state = setup();
+    let base = Workbench::default();
+    let flat = Workbench {
+        lighting: Lighting::Flat,
+        ..base
+    };
+    let settings = [
+        base,
+        Workbench {
+            lighting: Lighting::MatCap,
+            matcap: MatCap::Clay,
+            ..base
+        },
+        flat,
+        Workbench {
+            colors: Colors::Random,
+            ..base
+        },
+        Workbench {
+            shadows: true,
+            ..base
+        },
+        Workbench {
+            cavity: true,
+            ..base
+        },
+        Workbench {
+            outline: true,
+            ..base
+        },
+        Workbench {
+            cavity: true,
+            outline: true,
+            shadows: true,
+            cull: true,
+            ..base
+        },
+    ];
+    let img = render(&state, settings);
+    if let Some(path) = std::env::var_os("UV3D_WORKBENCH_CAPTURE") {
+        img.save(path).unwrap();
+    }
+    let pixel = |i: u32, x, y| img.get_pixel(x + i % 4 * SIDE, y + i / 4 * SIDE).0;
+    let count = |predicate: &dyn Fn(u32, u32) -> bool| {
+        (0..SIDE)
+            .map(|y| (0..SIDE).filter(|&x| predicate(x, y)).count())
+            .sum::<usize>()
+    };
+    assert!(count(&|x, y| pixel(2, x, y) == [182, 170, 239, 255]) > 5000);
+    for i in 1..8 {
+        let changed = count(&|x, y| pixel(0, x, y)[0].abs_diff(pixel(i, x, y)[0]) > 3);
+        assert!(changed > 150, "view {i} only changed {changed} pixels");
+        assert_eq!(
+            pixel(0, 5, 5),
+            pixel(i, 5, 5),
+            "effects leaked outside geometry"
+        );
+    }
+    let cast = count(&|x, y| {
+        pixel(2, x, y) == [135, 147, 161, 255]
+            && pixel(0, x, y)[0].saturating_sub(pixel(4, x, y)[0]) > 15
+    });
+    assert!(
+        cast > 100,
+        "missing cast shadow on mirrored floor ({cast} pixels)"
+    );
+    // Reuse the same callback slots, releasing full-sized targets.
+    let mut second = [flat; 8];
+    second[1] = Workbench {
+        lighting: Lighting::Wireframe,
+        custom_background: true,
+        background: [16, 24, 32],
+        ..base
+    };
+    second[2] = Workbench {
+        colors: Colors::Single,
+        single: [17, 155, 94],
+        ..flat
+    };
+    second[3] = Workbench {
+        flip: true,
+        ..settings[1]
+    };
+    second[4] = Workbench { cull: true, ..base };
+    second[5] = Workbench {
+        highlights: false,
+        ..base
+    };
+    second[6] = Workbench {
+        rotation: 90.,
+        ..base
+    };
+    second[7] = Workbench {
+        colors: Colors::Vertex,
+        ..flat
+    };
+    let reset = render(&state, second);
+    assert_eq!(
+        img.get_pixel(2 * SIDE + 148, 183),
+        reset.get_pixel(148, 183)
+    );
+    let sample = |i: u32, x, y| reset.get_pixel(x + i % 4 * SIDE, y + i / 4 * SIDE).0;
+    let wires = count(&|x, y| sample(1, x, y) != [16, 24, 32, 255]);
+    assert!(wires > 1000 && wires < count(&|x, y| pixel(2, x, y) == [182, 170, 239, 255]));
+    assert!(count(&|x, y| sample(2, x, y) == [17, 155, 94, 255]) > 5000);
+    assert!(count(&|x, y| sample(7, x, y) == [255; 4]) > 5000);
+    assert!(count(&|x, y| sample(3, x, y)[0].abs_diff(pixel(1, x, y)[0]) > 10) > 500);
+    // Mirroring the floor changes winding, but should keep its front face.
+    assert!(
+        count(&|x, y| pixel(2, x, y) == [135, 147, 161, 255] && sample(4, x, y) == pixel(0, x, y))
+            > 1000
+    );
+    for i in [5, 6] {
+        assert!(count(&|x, y| sample(i, x, y)[0].abs_diff(pixel(0, x, y)[0]) > 3) > 200);
+    }
+}
+
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn workbench_texture_vulkan() {
+    use super::texture::{Image, Map, TextureMap};
+    use crate::{obj::ObjMesh, viewport::MeshCache};
+    use smallvec::smallvec;
+    let state = setup();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("quadrants.png");
+    let palette = [
+        [224, 36, 23, 255],
+        [43, 203, 70, 255],
+        [36, 94, 225, 255],
+        [241, 181, 31, 255],
+    ];
+    image::RgbaImage::from_fn(32, 32, |x, y| {
+        image::Rgba(palette[(x / 16 + 2 * (y / 16)) as usize])
+    })
+    .save(&path)
+    .unwrap();
+    let image = Image::load(&path).unwrap();
+    // Two quads share the center edge in space. Each independently covers
+    // all of tile 1002, so the two sides of that edge must disagree.
+    let uv = smallvec![Some(0), Some(1), Some(2), Some(3)];
+    let obj = ObjMesh::generated(
+        vec![
+            [-2., -1., 0.],
+            [0., -1., 0.],
+            [2., -1., 0.],
+            [-2., 1., 0.],
+            [0., 1., 0.],
+            [2., 1., 0.],
+        ],
+        vec![smallvec![0, 1, 4, 3], smallvec![1, 2, 5, 4]],
+        vec![],
+        vec![[1., 0.], [2., 0.], [2., 1.], [1., 1.]],
+        vec![uv.clone(), uv],
+    )
+    .unwrap();
+    let scene = Scene {
+        parts: vec![Part::new(
+            1,
+            1,
+            vec![],
+            Primitive::Obj(Some(Arc::new(obj))),
+            Default::default(),
+        )],
+    };
+    let mut cache = MeshCache::default();
+    let original = cache.update(&scene, None);
+    let mesh = cache.textured(&scene, &original).unwrap();
+    assert_eq!(original.vertices.len(), 6);
+    assert_eq!(mesh.vertices.len(), 8);
+    assert!(Arc::ptr_eq(
+        &mesh,
+        &cache.textured(&scene, &original).unwrap()
+    ));
+    let ctx = egui::Context::default();
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(WIDTH as f32, HEIGHT as f32));
+    let render_map = |mesh: &Arc<crate::geometry::Mesh>, tile, map, lighting, image: Arc<Image>| {
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(rect),
+                ..Default::default()
+            },
+            |ui| {
+                paint_live(
+                    ui.painter(),
+                    rect,
+                    &scene,
+                    mesh.clone(),
+                    Display {
+                        workbench: Workbench {
+                            colors: Colors::Texture,
+                            lighting,
+                            ..Default::default()
+                        },
+                        view_proj: Mat4::orthographic_rh(-2., 2., -1., 1., 0.01, 10.)
+                            * Mat4::from_translation(-4. * Vec3::Z),
+                        eye: Vec3::Z,
+                        grid: false,
+                        xray: false,
+                        wire: false,
+                        selected: &[],
+                        edit: None,
+                        domain: None,
+                    },
+                    None,
+                    Shading {
+                        texture: Some(TextureMap {
+                            image: image.clone(),
+                            tile,
+                            map,
+                        }),
+                        ..Default::default()
+                    },
+                );
+            },
+        );
+        readback(&state, &ctx, output)
+    };
+    // Two rows of sparse tiles across the interior of each quad. Check
+    // both sides of the wrap and the hole at 1011 in a single frame.
+    let mut across = (*mesh).clone();
+    for vertex in &mut across.vertices {
+        vertex.set_uv([vertex.position[0] * 0.5 + 1., vertex.position[1] + 1.]);
+    }
+    let seed = dir.path().join("skin.1001.png");
+    for (number, color) in [(1001, palette[0]), (1002, palette[1]), (1012, palette[2])] {
+        image::RgbaImage::from_pixel(32, 32, image::Rgba(color))
+            .save(dir.path().join(format!("skin.{number}.png")))
+            .unwrap();
+    }
+    let across = Arc::new(across);
+    let set = render_map(
+        &across,
+        1001,
+        Map::Color,
+        Lighting::Flat,
+        Image::udim(&seed).unwrap(),
+    );
+    assert_eq!(set.get_pixel(120, 600).0, palette[0]);
+    assert_eq!(set.get_pixel(1100, 600).0, palette[1]);
+    assert_eq!(set.get_pixel(1100, 120).0, palette[2]);
+    assert_eq!(set.get_pixel(120, 120).0, [182, 170, 239, 255]);
+    // Sample the same sparse array via a live Image Texture → Principled
+    // graph. This path has independent image and tile table bindings.
+    let mut linked = Scene {
+        parts: scene.parts.clone(),
+    };
+    linked.parts[0].shader = Some(crate::material::tests::preview_tree(
+        [1.; 4],
+        Some(seed.clone()),
+    ));
+    let wb = Workbench {
+        lighting: Lighting::Flat,
+        ..Default::default()
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let nodes = loop {
+        let (_, nodes, status) = cache.material(&ctx, &linked, original.clone(), wb, None);
+        if status.is_none() {
+            break nodes.unwrap();
+        }
+        assert!(std::time::Instant::now() < deadline, "{status:?}");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    assert!(nodes.has_uv);
+    let output = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(rect),
+            ..Default::default()
+        },
+        |ui| {
+            paint_live(
+                ui.painter(),
+                rect,
+                &linked,
+                across.clone(),
+                Display {
+                    workbench: wb,
+                    view_proj: Mat4::orthographic_rh(-2., 2., -1., 1., 0.01, 10.)
+                        * Mat4::from_translation(-4. * Vec3::Z),
+                    eye: Vec3::Z,
+                    grid: false,
+                    xray: false,
+                    wire: false,
+                    selected: &[],
+                    edit: None,
+                    domain: None,
+                },
+                None,
+                Shading {
+                    nodes: Some(nodes.clone()),
+                    ..Default::default()
+                },
+            );
+        },
+    );
+    let node_set = readback(&state, &ctx, output);
+    for (x, y, i) in [(120, 600, 0), (1100, 600, 1), (1100, 120, 2)] {
+        assert_eq!(node_set.get_pixel(x, y).0, palette[i]);
+    }
+    let render_map = |tile, map, lighting, image| render_map(&mesh, tile, map, lighting, image);
+    let flat = render_map(1002, Map::Color, Lighting::Flat, image.clone());
+    for (x, y, i) in [
+        (180, 180, 0),
+        (710, 180, 1),
+        (820, 180, 0),
+        (1370, 180, 1),
+        (180, 590, 2),
+        (1350, 590, 3),
+    ] {
+        assert_eq!(flat.get_pixel(x, y).0, palette[i]);
+    }
+    let missing = render_map(1001, Map::Color, Lighting::Flat, image.clone());
+    assert_eq!(missing.get_pixel(180, 180).0, [182, 170, 239, 255]);
+    let shaded = render_map(1002, Map::Color, Lighting::Studio, image.clone());
+    let red = shaded.get_pixel(180, 180);
+    assert!(red[0] > red[1] + 50 && red.0 != palette[0]);
+    let normals = render_map(1002, Map::Normal, Lighting::Studio, image.clone());
+    assert_ne!(normals.get_pixel(180, 180), normals.get_pixel(710, 180));
+    let height = render_map(1002, Map::Displacement, Lighting::Flat, image.clone());
+    assert_eq!(height.get_pixel(180, 180).0, [224, 224, 224, 255]);
+    let ao = render_map(1002, Map::Occlusion, Lighting::Studio, image.clone());
+    assert!(ao.get_pixel(180, 180)[0] > ao.get_pixel(710, 180)[0] + 50);
+    let raw = render_map(1002, Map::Normal, Lighting::Flat, image);
+    assert_eq!(raw, flat);
+    // A replacement PNG of the same dimensions must invalidate the GPU upload.
+    image::RgbaImage::from_pixel(32, 32, image::Rgba([91, 81, 4, 255]))
+        .save(&path)
+        .unwrap();
+    let replaced = render_map(
+        1002,
+        Map::Color,
+        Lighting::Flat,
+        Image::load(&path).unwrap(),
+    );
+    assert_eq!(replaced.get_pixel(180, 180).0, [91, 81, 4, 255]);
+}
+
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn timeline_capture() {
+    use crate::{Studio, graph::Kind};
+    use eframe::App;
+    let state = setup();
+    let ctx = egui::Context::default();
+    crate::ui::style(&ctx);
+    let mut app = Studio {
+        selected: vec![2],
+        gpu: state.adapter.get_info().name,
+        ..Default::default()
+    };
+    app.camera.select_engine(workbench::Engine::Eevee);
+    app.show_timeline();
+    let g = &mut app.graph;
+    let id = g.add(Kind::Timeline, None);
+    g.get_mut(id).unwrap().position = [221., 80.];
+    for (frame, angle, thickness, color) in [
+        (1, 0., 0.22, [124, 104, 235]),
+        (50, 72., 0.32, [88, 190, 242]),
+        (100, 144., 0.24, [84, 213, 181]),
+        (150, 216., 0.37, [255, 162, 100]),
+        (200, 288., 0.29, [243, 112, 166]),
+        (250, 360., 0.22, [124, 104, 235]),
+    ] {
+        g.seek(frame);
+        let Kind::Transform(t) = &mut g.get_mut(2).unwrap().kind else {
+            unreachable!()
+        };
+        t.rotation[2] = angle;
+        let Kind::Material(m) = &mut g.get_mut(3).unwrap().kind else {
+            unreachable!()
+        };
+        m.color = color;
+        let Kind::Source(Primitive::Tube(t)) = &mut g.get_mut(1).unwrap().kind else {
+            unreachable!()
+        };
+        t.thickness = thickness;
+        for (node, path) in [(1, "Tube radius"), (2, "Rotation Z"), (3, "Base color")] {
+            assert!(g.key_node(node, Some(path), false));
+        }
+    }
+    let mut images = vec![];
+    for frame in [1, 68] {
+        app.graph.seek(frame);
+        for pass in 0..3 {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(WIDTH as f32, HEIGHT as f32),
+                    )),
+                    ..Default::default()
+                },
+                |ui| app.ui(ui, &mut eframe::Frame::_new_kittest()),
+            );
+            let img = readback(&state, &ctx, output);
+            if pass == 2 {
+                images.push(img);
+            }
+        }
+    }
+    let changed = (100..500)
+        .flat_map(|y| (200..800).map(move |x| (x, y)))
+        .filter(|&(x, y)| images[0].get_pixel(x, y) != images[1].get_pixel(x, y))
+        .count();
+    assert!(changed > 5000, "animated viewport did not update");
+    images[1].save("target/Timeline.png").unwrap();
+    let path = std::path::Path::new("target/Timeline.uv");
+    app.write_project_copy(path).unwrap();
+    let saved = Studio::read_project(path).unwrap();
+    assert_eq!(saved.graph, app.graph);
+    assert_eq!(saved.graph.timeline.frame, 68);
+}

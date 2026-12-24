@@ -49,6 +49,15 @@ fn edit_shortcuts_capture_masks_select_the_result_and_undo_both_nodes() {
         let cube = h.studio.selected[0];
         let before = h.studio.graph.clone();
         h.key(key, mods);
+        if key == Key::I {
+            // In Object Mode I now keys the cube. Return to the original
+            // layout before picking mesh elements at fixed screen positions.
+            let transform = h.studio.graph.transform_output(cube);
+            assert_eq!(h.studio.graph.get(transform).unwrap().tracks.len(), 9);
+            h.key(Key::Z, Modifiers::COMMAND);
+            h.studio.toggle_timeline();
+            h.frame(vec![]);
+        }
         h.key(Key::Tab, Modifiers::NONE);
         h.key(key, mods);
         assert_eq!(before, h.studio.graph);

@@ -24,6 +24,62 @@ fn choose(h: &mut Harness, picker: Pos2, item: &str) {
 }
 
 #[test]
+fn workbench_shading_is_per_view_and_saved_with_the_project() {
+    let mut h = studio();
+    let picker = h.rect("orbit").left_top() + vec2(22., -20.);
+    choose(&mut h, picker, "Split Vertical");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lighting.uv");
+    h.studio.save_project(&path).unwrap();
+    let original = h.studio.camera.clone();
+    let copy = copy_rect(&h, "orbit", 1);
+    let button = copy.right_top() - vec2(if copy.width() < 350. { 48. } else { 79. }, 20.);
+    h.click(button);
+    h.label("Workbench");
+    for label in ["Flat", "Random", "Cavity", "Shadows", "Object outlines"] {
+        h.click(h.label(label));
+    }
+    let changed = h.studio.layouts.cameras[&1].clone();
+    assert!(h.studio.camera == original);
+    assert!(changed != original && h.studio.dirty());
+    let saved = serde_json::to_value(&changed).unwrap();
+    let wb = &saved["workbench"];
+    assert_eq!(wb["lighting"], "Flat");
+    assert_eq!(wb["colors"], "Random");
+    for option in ["cavity", "shadows", "outline"] {
+        assert_eq!(wb[option], true, "{option}");
+    }
+    h.studio.save_project(&path).unwrap();
+    h.click(h.label("Reset"));
+    assert!(h.studio.layouts.cameras[&1] == original);
+    h.studio.load_project(&path).unwrap();
+    assert!(h.studio.layouts.cameras[&1] == changed);
+    assert!(h.studio.camera == original);
+}
+
+#[test]
+fn workbench_defaults_for_legacy_cameras_and_rejects_invalid_settings() {
+    let camera = Viewport::default();
+    let mut json = serde_json::to_value(&camera).unwrap();
+    json.as_object_mut().unwrap().remove("workbench");
+    assert!(serde_json::from_value::<Viewport>(json.clone()).unwrap() == camera);
+    for bad in [
+        serde_json::json!({"rotation":181}),
+        serde_json::json!({"elevation":90}),
+        serde_json::json!({"xray_opacity":-1}),
+        serde_json::json!({"matcap":"Material"}),
+    ] {
+        json["workbench"] = bad;
+        assert!(
+            serde_json::from_value::<Viewport>(json.clone())
+                .unwrap()
+                .validate()
+                .is_err()
+        );
+    }
+}
+
+#[test]
 fn maximize_under_pointer_and_restore_the_exact_split() {
     let mut h = studio();
     let picker = h.rect("orbit").left_top() + vec2(22., -20.);
