@@ -1,8 +1,13 @@
 mod cut;
+mod inspect;
+mod tools;
+pub(crate) use inspect::viewer;
+pub(crate) use tools::{copy_nodes, paste_nodes, properties as container_properties};
 mod menu;
 pub(crate) use cut::WireCut;
 pub(crate) use menu::MenuItem;
 
+use crate::keymap::Action as Shortcut;
 use crate::{
     geometry::{Primitive, splines::CurvePrimitive},
     graph::{Connection, Graph, Kind, Node, NodeId},
@@ -18,6 +23,10 @@ impl Kind {
     pub fn style(&self) -> (Icon, Color32, &'static str) {
         match self {
             Self::Timeline => (Icon::Timeline, BLUE, "Animation"),
+            Self::Viewer => (Icon::Eye, MINT, "Geometry inspection"),
+            Self::Reroute => (Icon::Graph, MINT, "Wire routing"),
+            Self::Addon(a) if a.generator() => (Icon::GridFill, PURPLE, "Add-on generator"),
+            Self::Addon(_) => (Icon::Graph, MINT, "Add-on modifier"),
             Self::Mesh(_) => (Icon::GridFill, PURPLE, "Mesh data"),
             Self::Source(Primitive::Obj(_)) => (Icon::Load, MINT, "OBJ import"),
             Self::SaveObj(_) => (Icon::Save, MINT, "OBJ export"),
@@ -90,6 +99,13 @@ impl Kind {
 }
 
 fn node_size(node: &Node) -> Vec2 {
+    if matches!(node.kind, Kind::Reroute) && !node.thumbnail && !node.profile {
+        return vec2(30., 24.);
+    }
+    let base = base_size(node);
+    vec2(base.x, base.y + inspect::extra_height(node))
+}
+fn base_size(node: &Node) -> Vec2 {
     if node.kind.point_pairs() {
         return vec2(232., NODE_SIZE.y);
     }
@@ -106,6 +122,9 @@ fn node_size(node: &Node) -> Vec2 {
             | Kind::TransferAttributes(_)
             | Kind::AutomaticWeights
             | Kind::TriangulateFaces(_)
+            | Kind::Timeline
+            | Kind::Viewer
+            | Kind::Addon(_)
     ) {
         return vec2(206_f32.max(socket_width), NODE_SIZE.y);
     }
@@ -119,13 +138,13 @@ fn node_bounds(node: &Node) -> Rect {
     Rect::from_center_size(node.position.into(), node_size(node))
 }
 
-#[derive(Clone, Copy, PartialEq, Debug, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 struct Socket {
     node: NodeId,
     port: Port,
 }
 
-#[derive(Clone, Copy, PartialEq, Debug, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 enum Port {
     Input(usize),
     Output,
@@ -459,6 +478,8 @@ mod editor_vec {
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct NodeEditor {
+    #[serde(skip)]
+    tools: tools::Tools,
     #[serde(with = "editor_vec")]
     pan: Vec2,
     zoom: f32,
@@ -554,7 +575,15 @@ impl NodeEditor {
         graph: &Graph,
         selected: &[NodeId],
     ) {
-        let anchor = Vec2::from(graph.get(*selected.last().unwrap()).unwrap().position);
+        let last = *selected.last().unwrap();
+        let anchor = if graph.containers.is_empty() {
+            Vec2::from(graph.get(last).unwrap().position)
+        } else {
+            tools::Layout::new(graph)
+                .node(graph.get(last).unwrap())
+                .center()
+                .to_vec2()
+        };
         let offsets = selected
             .iter()
             .map(|&id| (id, Vec2::from(graph.get(id).unwrap().position) - anchor))
@@ -658,7 +687,7 @@ impl NodeEditor {
         title: &str,
         bar_height: f32,
     ) -> (Rect, Response, bool) {
-        let title = if rect.width() < 300. { "" } else { title };
+        let title = if rect.width() < 360. { "" } else { title };
         let head = header(ui, rect, Icon::Graph, title);
         let body = Rect::from_min_max(head.left_bottom() + vec2(0., bar_height), rect.max);
         // Keep a manually chosen center and zoom through splits, docking and
@@ -690,7 +719,7 @@ impl NodeEditor {
             ui,
             head.right_center() - vec2(22., 0.),
             Icon::Fit,
-            "Frame all nodes  (F)",
+            &Shortcut::FrameNodes.tooltip(ui.ctx(), "Frame all nodes"),
             false,
         )
         .clicked();
@@ -725,7 +754,7 @@ impl NodeEditor {
             && !self.placing()
             && !ui.input(|i| i.pointer.any_down())
         {
-            fit |= ui.input(|i| i.key_pressed(Key::F));
+            fit |= Shortcut::FrameNodes.take(ui.ctx());
             selection = SelectionCommand::shortcut(ui.ctx());
             if let Some(pos) = pointer
                 && self.zoom > 0.
@@ -751,10 +780,10 @@ impl NodeEditor {
         }
         let z = self.zoom;
 
-        if head.width() >= 410. {
+        if head.width() >= 448. {
             right(
                 ui.painter(),
-                head.right_center() - vec2(112., 0.),
+                head.right_center() - vec2(141., 0.),
                 format!("{:.0}%", 100. * z),
                 13.,
                 MUTED,
@@ -782,6 +811,7 @@ impl NodeEditor {
     ) -> bool {
         let (head, canvas, mut fit) = self.begin_canvas(ui, rect, slot, "Node Editor", 0.);
         let body = canvas.rect;
+        fit |= self.commands(ui, head, body, graph, selected);
         let menu_open = Popup::is_any_open(ui.ctx());
         let already_placing = self.placing();
         self.cut.update(
@@ -869,18 +899,16 @@ impl NodeEditor {
                 fit = true;
                 let node = graph.get_mut(id).unwrap();
                 node.position = self.grid.snap(node.position.into());
-                if matches!(node.kind, Kind::Timeline) {
+                let timeline = matches!(node.kind, Kind::Timeline);
+                tools::space_nodes(graph, &[id], self.grid);
+                if timeline {
                     crate::timeline::request_panel(ui.ctx());
                 }
             }
         }
-        let (p, z, command) = self.navigate(ui, head, &canvas, fit, cutting, || {
-            graph
-                .nodes
-                .iter()
-                .map(node_bounds)
-                .fold(Rect::NOTHING, Rect::union)
-        });
+        let mut layout = tools::Layout::new(graph);
+        let (p, z, command) =
+            self.navigate(ui, head, &canvas, fit, cutting, || layout.bounds(graph));
         if let Some(command) = command {
             command.apply_to_nodes(selected, graph.nodes.iter().map(|n| n.id));
         }
@@ -888,7 +916,7 @@ impl NodeEditor {
         if let Some(id) = self.reveal.take()
             && let Some(node) = graph.get(id)
         {
-            let center = Vec2::from(node.position) * z;
+            let center = layout.node(node).center().to_vec2() * z;
             if !body.contains_rect(Rect::from_center_size(
                 body.center() + self.pan + center,
                 node_size(node) * z,
@@ -897,18 +925,27 @@ impl NodeEditor {
             }
         }
         self.place(ui, body, graph, selected);
+        if already_placing {
+            layout = tools::Layout::new(graph);
+        }
         let origin = self.draw_grid(&p, body);
         if graph.nodes.is_empty() {
             p.text(
                 body.center(),
                 Align2::CENTER_CENTER,
-                "Right-click or press Tab to add a node",
+                match Shortcut::AddNode.hint(ui.ctx()) {
+                    keys if !keys.is_empty() => {
+                        format!("Right-click or press {keys} to add a node")
+                    }
+                    _ => "Right-click to add a node".to_owned(),
+                },
                 FontId::proportional(14.),
                 MUTED,
             );
         }
         let node_rect = |node: &Node| {
-            Rect::from_center_size(origin + Vec2::from(node.position) * z, node_size(node) * z)
+            let bounds = layout.node(node);
+            Rect::from_center_size(origin + bounds.center().to_vec2() * z, bounds.size() * z)
         };
         let selection_rect = if menu_open || already_placing || cutting {
             None
@@ -919,9 +956,22 @@ impl NodeEditor {
                 graph.nodes.iter().map(|n| (n.id, node_rect(n))),
             )
         };
+        let (mut move_by, toggle_group) =
+            layout.draw(ui, &p, slot, graph, selected, self, origin, z);
+        let socket_pos = |s: Socket, n: &Node| {
+            layout.pin(s).map_or_else(
+                || s.position(node_rect(n), n),
+                |pin| origin + pin.to_vec2() * z,
+            )
+        };
+        let mut reroute = None;
+        let add_dot = canvas.double_clicked() && !menu_open && !cutting && !already_placing;
         for node in &graph.nodes {
             for link in node.links() {
                 if let Some(source) = graph.source_node(link.from) {
+                    if layout.internal(node.id, source.id) {
+                        continue;
+                    }
                     let port = if source.id != link.from {
                         Port::Member(link.from)
                     } else if node.is_collection_link(link) && source.attribute_output() {
@@ -929,16 +979,20 @@ impl NodeEditor {
                     } else {
                         Port::Output
                     };
-                    let from = Socket {
-                        node: source.id,
-                        port,
-                    }
-                    .position(node_rect(source), source);
-                    let to = Socket {
-                        node: node.id,
-                        port: Port::Input(node.link_socket(link)),
-                    }
-                    .position(node_rect(node), node);
+                    let from = socket_pos(
+                        Socket {
+                            node: source.id,
+                            port,
+                        },
+                        source,
+                    );
+                    let to = socket_pos(
+                        Socket {
+                            node: node.id,
+                            port: Port::Input(node.link_socket(link)),
+                        },
+                        node,
+                    );
                     let mut curve = wire(
                         from,
                         to,
@@ -953,6 +1007,12 @@ impl NodeEditor {
                             MINT
                         },
                     );
+                    if add_dot
+                        && let Some(pos) = pointer
+                        && tools::on_wire(&curve, pos)
+                    {
+                        reroute = Some((link, self.grid.snap((pos - origin) / z)));
+                    }
                     self.cut.preview(link, &mut curve, |point| {
                         body.contains(point)
                             && !graph.nodes.iter().any(|n| node_rect(n).contains(point))
@@ -964,111 +1024,161 @@ impl NodeEditor {
         let mut target = None;
         let mut action = None;
         let mut visibility = None;
+        let mut timeline_choice = None;
+        let mut open_timeline = None;
         let mut nodes: Vec<_> = graph.nodes.iter().collect();
         nodes.sort_by_key(|node| selected.contains(&node.id));
         let shift = ui.input(|i| i.modifiers.shift);
-        let mut move_by = Vec2::ZERO;
+        self.tools.caches.retain(|id, _| {
+            graph
+                .get(*id)
+                .is_some_and(|n| inspect::extra_height(n) > 0.)
+        });
         for node in nodes {
             let area = node_rect(node);
-            let drag = ui
-                .interact(
-                    area.intersect(body),
-                    panel_id(slot, ("node", node.id)),
-                    Sense::click_and_drag(),
-                )
-                .on_hover_cursor(CursorIcon::Grab);
-            if drag.double_clicked() && !menu_open && matches!(node.kind, Kind::Material(_)) {
-                crate::material::request(ui.ctx(), node.id);
-            }
-            if drag.double_clicked() && !menu_open && matches!(node.kind, Kind::Timeline) {
-                crate::timeline::request_panel(ui.ctx());
-            }
-            if drag.clicked() && !menu_open {
-                objects.preview_output = None;
-                if shift {
-                    if selected.contains(&node.id) {
-                        selected.retain(|&id| id != node.id);
-                    } else {
-                        selected.push(node.id);
-                    }
-                } else {
-                    *selected = vec![node.id];
-                }
-                ui.ctx().request_repaint();
-            }
-            if drag.drag_started_by(PointerButton::Primary) {
-                if !shift && !selected.contains(&node.id) {
-                    selected.clear();
-                }
-                selected.retain(|&id| id != node.id);
-                selected.push(node.id);
-                self.drag_origin = node.position.into();
-            }
-            // Accumulate unsnapped pointer movement from the original grab.
-            // Rounding each frame's delta would lose small movements.
-            if drag.dragged_by(PointerButton::Primary)
-                && let Some(delta) = drag.total_drag_delta()
-            {
-                let anchor = self.grid.snap(self.drag_origin + delta / z);
-                move_by = Vec2::from(anchor) - Vec2::from(node.position);
-            }
-            if !area.expand(12.).intersects(body) {
-                continue;
-            }
-            draw_node(
-                &p,
-                area,
-                node,
-                z,
-                selected.contains(&node.id),
-                selected.last() == Some(&node.id),
-                drag.hovered(),
-            );
-            if matches!(node.kind, Kind::Timeline) {
-                right(
-                    &p,
-                    area.right_center() - vec2(10. * z, 0.),
-                    graph.timeline.frame,
-                    12. * z,
-                    BLUE,
-                );
-                drag.on_hover_text("Double-click to open the timeline");
-            } else if matches!(node.kind, Kind::Material(_)) {
-                drag.on_hover_text("Double-click to edit material nodes");
-            } else if node.name != node.kind.name() {
-                drag.on_hover_text(format!("{}  ·  {}", node.name, node.kind.name()));
-            }
-            if node.displayable() {
-                let eye = area.right_center() - vec2(18. * z, 0.);
-                let toggle = ui
+            let folded = layout.hidden(node.id);
+            if !folded {
+                let drag = ui
                     .interact(
-                        Rect::from_center_size(eye, Vec2::splat(27. * z)).intersect(body),
-                        panel_id(slot, ("visibility", node.id)),
-                        Sense::click(),
+                        area.intersect(body),
+                        panel_id(slot, ("node", node.id)),
+                        Sense::click_and_drag(),
                     )
-                    .on_hover_cursor(CursorIcon::PointingHand)
-                    .on_hover_text(if node.visible {
-                        "Hide preview   •   Ctrl+click to show only this node"
-                    } else {
-                        "Show preview   •   Ctrl+click to show only this node"
-                    });
-                if toggle.clicked() {
-                    let solo = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
-                    visibility = Some((node.id, solo));
+                    .on_hover_cursor(CursorIcon::Grab);
+                if drag.double_clicked() && !menu_open && matches!(node.kind, Kind::Material(_)) {
+                    crate::material::request(ui.ctx(), node.id);
                 }
-                let icon = if node.visible {
-                    Icon::Eye
+                if drag.double_clicked() && !menu_open && matches!(node.kind, Kind::Timeline) {
+                    open_timeline = Some(node.id);
+                    crate::timeline::request_panel(ui.ctx());
+                }
+                if drag.clicked() && !menu_open {
+                    objects.preview_output = None;
+                    if shift {
+                        if selected.contains(&node.id) {
+                            selected.retain(|&id| id != node.id);
+                        } else {
+                            selected.push(node.id);
+                        }
+                    } else {
+                        *selected = vec![node.id];
+                    }
+                    ui.ctx().request_repaint();
+                }
+                if drag.drag_started_by(PointerButton::Primary) {
+                    if !shift && !selected.contains(&node.id) {
+                        selected.clear();
+                    }
+                    selected.retain(|&id| id != node.id);
+                    selected.push(node.id);
+                    self.drag_origin = node.position.into();
+                }
+                // Accumulate unsnapped pointer movement from the original grab.
+                // Rounding each frame's delta would lose small movements.
+                if drag.dragged_by(PointerButton::Primary)
+                    && let Some(delta) = drag.total_drag_delta()
+                {
+                    let anchor = self.grid.snap(self.drag_origin + delta / z);
+                    move_by = Vec2::from(anchor) - Vec2::from(node.position);
+                }
+                if !area.expand(12.).intersects(body) {
+                    continue;
+                }
+                draw_node(
+                    &p,
+                    area,
+                    node,
+                    z,
+                    selected.contains(&node.id),
+                    selected.last() == Some(&node.id),
+                    drag.hovered(),
+                );
+                let top = Rect::from_min_size(area.min, base_size(node) * z);
+                if inspect::extra_height(node) > 0. && area.intersects(body) {
+                    let content = Rect::from_min_max(top.left_bottom(), area.max);
+                    inspect::draw(
+                        self.tools.caches.entry(node.id).or_default(),
+                        &p,
+                        content,
+                        z,
+                        graph,
+                        node,
+                    );
+                }
+                let area = top;
+                let timeline = matches!(node.kind, Kind::Timeline);
+                let visible = if timeline {
+                    graph.timeline.active_id() == Some(node.id)
                 } else {
-                    Icon::Hidden
+                    node.visible
                 };
-                let color = if toggle.hovered() {
-                    TEXT
-                } else if node.visible {
-                    MINT
-                } else {
-                    MUTED
-                };
-                icon.draw(&p, eye, 17. * z, color);
+                if timeline {
+                    if visible {
+                        right(
+                            &p,
+                            area.right_center() - vec2(36. * z, 0.),
+                            graph.timeline.frame,
+                            12. * z,
+                            BLUE,
+                        );
+                    }
+                    drag.on_hover_text(format!("{}  ·  Double-click to edit its keys", node.name));
+                } else if matches!(node.kind, Kind::Material(_)) {
+                    drag.on_hover_text("Double-click to edit material nodes");
+                } else if let Kind::Addon(a) = &node.kind {
+                    if let Some(message) = a.problem() {
+                        p.rect_stroke(
+                            area.shrink(1.),
+                            5.,
+                            Stroke::new(1.4, PINK),
+                            StrokeKind::Inside,
+                        );
+                        drag.on_hover_text(message);
+                    } else {
+                        drag.on_hover_text(format!(
+                            "{} · {}\n{}",
+                            a.addon, a.spec.label, a.spec.description
+                        ));
+                    }
+                } else if node.name != node.kind.name() {
+                    drag.on_hover_text(format!("{}  ·  {}", node.name, node.kind.name()));
+                }
+                if (node.displayable() && !matches!(node.kind, Kind::Reroute)) || timeline {
+                    let eye = area.right_center() - vec2(18. * z, 0.);
+                    let toggle = ui
+                        .interact(
+                            Rect::from_center_size(eye, Vec2::splat(27. * z)).intersect(body),
+                            panel_id(slot, ("visibility", node.id)),
+                            Sense::click(),
+                        )
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text(if timeline && visible {
+                            "Hide this timeline and show the base pose"
+                        } else if timeline {
+                            "Use only this timeline’s keys in the viewport"
+                        } else if node.visible {
+                            "Hide preview   •   Ctrl+click to show only this node"
+                        } else {
+                            "Show preview   •   Ctrl+click to show only this node"
+                        });
+                    if toggle.clicked() {
+                        if timeline {
+                            timeline_choice = Some((!visible).then_some(node.id));
+                        } else {
+                            let solo = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
+                            visibility = Some((node.id, solo));
+                        }
+                    }
+                    let icon = if visible { Icon::Eye } else { Icon::Hidden };
+                    let color = if toggle.hovered() {
+                        TEXT
+                    } else if visible {
+                        MINT
+                    } else {
+                        MUTED
+                    };
+                    icon.draw(&p, eye, 17. * z, color);
+                }
             }
             let count = node.input_socket_count();
             let output = (!node.kind.sink() && !node.automatic_weights()).then_some(Port::Output);
@@ -1089,7 +1199,10 @@ impl NodeEditor {
                 } else {
                     None
                 };
-                let pos = socket.position(area, node);
+                if folded && layout.pin(socket).is_none() {
+                    continue;
+                }
+                let pos = socket_pos(socket, node);
                 let attribute_group = input.is_some_and(|i| node.attribute_group(i));
                 let group = attribute_group
                     || input.is_some() && node.group_input()
@@ -1101,6 +1214,13 @@ impl NodeEditor {
                 let port = ui
                     .interact(region, panel_id(slot, socket), Sense::click_and_drag())
                     .on_hover_cursor(CursorIcon::Crosshair);
+                let port = if folded {
+                    let role =
+                        input.map_or_else(|| "Output".to_owned(), |i| format!("Input {}", i + 1));
+                    port.on_hover_text(format!("{} · {role}", node.name))
+                } else {
+                    port
+                };
                 if port.drag_started_by(PointerButton::Primary) {
                     self.drag = Some(socket);
                 }
@@ -1389,6 +1509,23 @@ impl NodeEditor {
                 }
             }
         }
+        if let Some(i) = toggle_group {
+            graph.containers[i].closed = !graph.containers[i].closed;
+            ui.ctx().request_repaint();
+        }
+        if let Some((link, pos)) = reroute
+            && let Some(id) = graph.reroute(link, pos)
+        {
+            *selected = vec![id];
+            ui.ctx().request_repaint();
+        }
+        if let Some(id) = open_timeline {
+            graph.select_editor_timeline(id);
+        }
+        if let Some(choice) = timeline_choice {
+            graph.activate_timeline(choice);
+            ui.ctx().request_repaint();
+        }
         if let Some((id, solo)) = visibility {
             objects.preview_output = None;
             if solo {
@@ -1429,7 +1566,7 @@ impl NodeEditor {
             if let Some(pos) = pointer
                 && let Some(node) = graph.get(start.node)
             {
-                let anchor = start.position(node_rect(node), node);
+                let anchor = socket_pos(start, node);
                 let (from, to) = if matches!(start.port, Port::Input(_)) {
                     (pos, anchor)
                 } else {
@@ -1448,6 +1585,7 @@ impl NodeEditor {
         }
         self.cut
             .finish_frame(&p, |hits| graph.disconnect_links(hits));
+        self.notice(&p, body);
         visibility.is_some()
     }
 }
@@ -1471,11 +1609,37 @@ fn draw_node(
     active: bool,
     hover: bool,
 ) {
+    if matches!(node.kind, Kind::Reroute) && inspect::extra_height(node) == 0. {
+        p.rect(
+            rect,
+            8.,
+            PANEL,
+            Stroke::new(1.5, if selected { TEXT } else { MINT }),
+            StrokeKind::Inside,
+        );
+        p.line_segment(
+            [rect.center_top(), rect.center_bottom()],
+            Stroke::new(z * 2., MINT),
+        );
+        return;
+    }
     let (icon, accent, _) = node.kind.style();
+    let accent = if node.muted { MUTED } else { accent };
     node_body(p, rect, z, (icon, accent), selected, active, hover);
+    if node.muted {
+        p.rect_filled(rect.shrink(2.), 5, BAR.gamma_multiply(0.65));
+        p.line_segment(
+            [
+                rect.left_center() + vec2(4., 0.),
+                rect.left_center() + vec2(38. * z, 0.),
+            ],
+            Stroke::new(2., PINK),
+        );
+    }
+    let rect = Rect::from_min_size(rect.min, base_size(node) * z);
     let width = rect.width()
         - if matches!(node.kind, Kind::Timeline) {
-            94.
+            130.
         } else if node.displayable() {
             78.
         } else {
@@ -1484,7 +1648,11 @@ fn draw_node(
     node_label(
         p,
         rect.left_center() + vec2(46. * z, 0.),
-        &node.name,
+        &if node.muted {
+            format!("Bypass · {}", node.name)
+        } else {
+            node.name.clone()
+        },
         14.5 * z,
         width,
     );
@@ -1548,5 +1716,5 @@ pub(crate) fn node_body(
         ),
         StrokeKind::Middle,
     );
-    icon.draw(p, at(18., 0.), 18. * z, accent);
+    icon.draw(p, rect.min + vec2(18., 18.) * z, 18. * z, accent);
 }

@@ -32,6 +32,7 @@ mod topology;
 mod uv;
 mod visibility;
 mod workbench;
+use crate::keymap::Action as Shortcut;
 use eframe::egui::*;
 use glam::{Mat4, Vec3};
 pub(crate) use material_preview::MaterialPreview;
@@ -235,12 +236,12 @@ impl Viewport {
             && ui.input(|i| !i.pointer.any_down())
             && let Some(&id) = selected.last()
         {
-            if mode_pie::shortcut(ui) {
+            if let Some(key) = mode_pie::shortcut(ui) {
                 let modes = Mode::available(graph, id);
                 if !modes.is_empty()
                     && let Some(pos) = ui.ctx().pointer_interact_pos()
                 {
-                    objects.pie = Some(mode_pie::ModePie::new(id, pos));
+                    objects.pie = Some(mode_pie::ModePie::new(id, pos, key));
                     ui.ctx().request_repaint();
                 }
             } else if objects.mode(id) == Mode::Sculpt
@@ -248,12 +249,12 @@ impl Viewport {
                 || graph.get(id).is_some_and(|n| n.bone())
             {
                 // Topology shortcuts below operate on meshes only.
-            } else if ui.input(|i| pressed_once(i, Key::R, Modifiers::CTRL))
+            } else if Shortcut::LoopCut.take(ui.ctx())
                 && graph.get(id).is_some_and(|node| node.mesh())
             {
                 objects.begin_cut(id, false);
             } else if objects.mode(id) == Mode::Edit
-                && let Some(action) = ui.input(edit_menu::Action::shortcut)
+                && let Some(action) = edit_menu::Action::shortcut(ui.ctx())
             {
                 action.apply(ui.ctx(), graph, id, selected, objects);
             } else if objects.mode(id) == Mode::Edit
@@ -262,18 +263,14 @@ impl Viewport {
                 objects.edit_menu = Some(menu);
                 ui.ctx().request_repaint();
             } else if objects.mode(id) == Mode::Edit
-                && let Some(kind) = ui.input(|i| {
-                    if pressed_once(i, Key::E, Modifiers::NONE) {
-                        Some(Kind::Extrude(Default::default()))
-                    } else if pressed_once(i, Key::I, Modifiers::NONE) {
-                        Some(Kind::Inset(Default::default()))
-                    } else if pressed_once(i, Key::B, Modifiers::CTRL)
-                        || pressed_once(i, Key::B, Modifiers::COMMAND)
-                    {
-                        Some(Kind::Bevel(Default::default()))
-                    } else {
-                        None
-                    }
+                && let Some(kind) = (if Shortcut::Extrude.take(ui.ctx()) {
+                    Some(Kind::Extrude(Default::default()))
+                } else if Shortcut::Inset.take(ui.ctx()) {
+                    Some(Kind::Inset(Default::default()))
+                } else if Shortcut::Bevel.take(ui.ctx()) {
+                    Some(Kind::Bevel(Default::default()))
+                } else {
+                    None
                 })
                 && let Some(pos) = ui.ctx().pointer_interact_pos()
             {
@@ -366,13 +363,17 @@ impl Viewport {
         } else {
             let button = hit(ui, mode_rect, "object mode").on_hover_text(
                 if is_attribute && !editable && active.is_some_and(|id| graph.is_curve(id)) {
-                    "Connect a curve to the input."
+                    "Connect a curve to the input.".to_owned()
                 } else if is_attribute && !editable {
-                    "Connect a mesh to the green input."
+                    "Connect a mesh to the green input.".to_owned()
                 } else if active.is_some() {
-                    "Switch mode  (Tab)   •   Mode pie  (Ctrl+Tab)"
+                    format!(
+                        "{}   •   {}",
+                        Shortcut::ToggleMode.tooltip(ui.ctx(), "Switch mode"),
+                        Shortcut::ModePie.tooltip(ui.ctx(), "Mode pie")
+                    )
                 } else {
-                    "Select an object to edit it"
+                    "Select an object to edit it".to_owned()
                 },
             );
             let color = highlight(p, &button, editing);
@@ -402,21 +403,15 @@ impl Viewport {
             && !objects.menu_open()
             && (objects.busy() || shortcuts)
             && objects.adjustment.is_none()
-            && ui.input_mut(|i| {
-                pressed_once(i, Key::Tab, Modifiers::SHIFT)
-                    && i.consume_key(Modifiers::SHIFT, Key::Tab)
-            });
+            && Shortcut::Snap.take(ui.ctx());
         if snap_toggle {
             objects.snapping.enabled = !objects.snapping.enabled;
             ui.ctx().request_repaint();
         }
         let mode_toggle = shortcuts
             && ui.rect_contains_pointer(body)
-            && ui.input_mut(|i| {
-                !i.pointer.any_down()
-                    && !i.modifiers.any()
-                    && i.consume_key(Modifiers::NONE, Key::Tab)
-            });
+            && !ui.input(|i| i.pointer.any_down())
+            && Shortcut::ToggleMode.take(ui.ctx());
         if snap_toggle || mode_toggle {
             ui.memory_mut(|m| {
                 m.move_focus(FocusDirection::None);
@@ -459,12 +454,13 @@ impl Viewport {
                 .iter()
                 .any(|&id| graph.get(id).is_some_and(|n| n.bone()));
         if proportional && shortcuts && !objects.busy() {
+            let keys = crate::keymap::Keymap::current(ui.ctx());
             ui.input(|i| {
                 for event in &i.events {
                     objects
                         .settings
                         .proportional
-                        .shortcut(event, edit.is_some());
+                        .shortcut(&keys, event, edit.is_some());
                 }
             });
         }
@@ -497,7 +493,8 @@ impl Viewport {
             && shortcuts
             && !objects.busy()
             && ui.rect_contains_pointer(body)
-            && ui.input(|i| !i.pointer.any_down() && pressed_once(i, Key::K, Modifiers::NONE))
+            && !ui.input(|i| i.pointer.any_down())
+            && Shortcut::Expose.take(ui.ctx())
         {
             objects.toggle_expose();
         }
@@ -532,7 +529,7 @@ impl Viewport {
             ui,
             pos(141.),
             Icon::Grid,
-            "Toggle grid  (Shift+G)",
+            &Shortcut::Grid.tooltip(ui.ctx(), "Toggle grid"),
             self.grid,
         )
         .clicked()
@@ -545,13 +542,14 @@ impl Viewport {
                     ui,
                     pos(110.),
                     Icon::Xray,
-                    "X-Ray · Select through meshes  (Alt+Z)",
+                    &Shortcut::XRay.tooltip(ui.ctx(), "X-Ray · Select through meshes"),
                     objects.selection.xray,
                 )
                 .clicked();
             let toggle = shortcuts
                 && !objects.busy()
-                && ui.input(|i| !i.pointer.any_down() && pressed_once(i, Key::Z, Modifiers::ALT));
+                && !ui.input(|i| i.pointer.any_down())
+                && Shortcut::XRay.take(ui.ctx());
             if clicked || toggle {
                 objects.selection.xray = !objects.selection.xray;
                 ui.ctx().request_repaint();
@@ -573,13 +571,22 @@ impl Viewport {
                         .panel(ui, xray, sculpt_cap, &mut self.texture, &mut self.cycles)
                 });
         }
-        if !small && tool(ui, pos(48.), Icon::Cube, "Wire overlay  (W)", self.wire).clicked() {
+        if !small
+            && tool(
+                ui,
+                pos(48.),
+                Icon::Cube,
+                &Shortcut::Wire.tooltip(ui.ctx(), "Wire overlay"),
+                self.wire,
+            )
+            .clicked()
+        {
             self.wire = !self.wire;
         }
         let fit_hint = if edit.is_some() || sculpt.is_some() {
             "Frame visible geometry"
         } else {
-            "Frame visible geometry  (F)"
+            &Shortcut::Frame.tooltip(ui.ctx(), "Frame visible geometry")
         };
         let fit = tool(ui, pos(17.), Icon::Fit, fit_hint, false);
         let response = ui.interact(body, panel_id(slot, "orbit"), Sense::click_and_drag());
@@ -599,22 +606,21 @@ impl Viewport {
             ui.input(|i| {
                 self.distance =
                     (self.distance * (-i.smooth_scroll_delta().y * 0.0025).exp()).clamp(0.001, 1e7);
-                if shortcuts && i.modifiers.shift_only() && i.key_pressed(Key::G) {
-                    self.grid = !self.grid;
-                }
-                if !i.modifiers.any() && shortcuts {
-                    if edit.is_none()
-                        && sculpt.is_none()
-                        && !objects.busy()
-                        && pressed_once(i, Key::F, Modifiers::NONE)
-                    {
-                        frame_requested = true;
-                    }
-                    if i.key_pressed(Key::W) {
-                        self.wire = !self.wire;
-                    }
-                }
             });
+            if shortcuts && Shortcut::Grid.take(ui.ctx()) {
+                self.grid = !self.grid;
+            }
+            if shortcuts
+                && edit.is_none()
+                && sculpt.is_none()
+                && !objects.busy()
+                && Shortcut::Frame.take(ui.ctx())
+            {
+                frame_requested = true;
+            }
+            if shortcuts && Shortcut::Wire.take(ui.ctx()) {
+                self.wire = !self.wire;
+            }
         }
         if self.texture.frame && !pending {
             self.texture.frame = false;
@@ -969,7 +975,7 @@ impl Viewport {
                     && objects.adjustment.is_none()
                     && paint::over_canvas(&response)
                     && !ui.ctx().egui_wants_keyboard_input()
-                    && ui.input(|i| pressed_once(i, Key::B, Modifiers::NONE));
+                    && Shortcut::BrushPicker.take(ui.ctx());
                 brush.sculpt_menu(ui, menus, shortcut, &mut objects.library, id);
                 // Sculpt replaces the edit-mode X-ray control in the shading
                 // cluster. In compact panels, put it next to brush settings.
@@ -1103,7 +1109,7 @@ impl Viewport {
                     ui,
                     at,
                     Icon::ExposeKnots,
-                    "Expose NURBS knots  (K)",
+                    &Shortcut::Expose.tooltip(ui.ctx(), "Expose NURBS knots"),
                     objects.selection.active == selection::ViewportTool::Expose,
                 )
                 .clicked()

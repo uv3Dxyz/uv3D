@@ -100,9 +100,12 @@ impl ModelCache {
     }
 
     // Nodes no longer visible (including deleted nodes) release their jobs.
-    pub(crate) fn finish_previews(&self) -> Option<&'static str> {
+    pub(crate) fn finish_previews(&self) -> Option<String> {
         let mut jobs = self.background.tasks.borrow_mut();
-        let label = jobs.values().next().map(|t| t.request.kind.name());
+        let label = jobs
+            .values()
+            .next()
+            .map(|t| t.request.kind.name().to_owned());
         jobs.retain(|_, task| std::mem::take(&mut task.used));
         label
     }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::keymap::Action as Shortcut;
 
 pub(crate) fn request_panel(ctx: &Context) {
     ctx.data_mut(|d| d.insert_temp(Id::unique("open timeline"), true));
@@ -15,15 +16,13 @@ pub(super) fn key_shortcut(ctx: &Context) -> Option<bool> {
     if ctx.egui_wants_keyboard_input() || Popup::is_any_open(ctx) {
         return None;
     }
-    ctx.input_mut(|i| {
-        for mods in [Modifiers::NONE, Modifiers::ALT] {
-            if pressed_once(i, Key::I, mods) {
-                i.consume_key(mods, Key::I);
-                return Some(mods.alt);
-            }
-        }
+    if Shortcut::InsertKey.take(ctx) {
+        Some(false)
+    } else if Shortcut::RemoveKey.take(ctx) {
+        Some(true)
+    } else {
         None
-    })
+    }
 }
 
 pub(super) fn diamond(p: &Painter, at: Pos2, r: f32, fill: Color32, border: Color32) {
@@ -36,29 +35,69 @@ pub(super) fn diamond(p: &Painter, at: Pos2, r: f32, fill: Color32, border: Colo
     ));
 }
 
+struct FieldState {
+    linkable: bool,
+    label: String,
+    key: String,
+    color: Color32,
+    source: Option<uv3d::parameters::ParameterRef>,
+    driver: Option<(bool, Option<String>)>,
+}
+
 #[derive(Default)]
 pub(crate) struct Buttons {
     pub group: String,
-    states: Vec<(String, Color32)>,
+    node: NodeId,
+    states: Vec<FieldState>,
+    destination: Option<String>,
     pub action: Option<(String, bool)>,
 }
 impl Buttons {
-    pub(crate) fn new(node: &Node, frame: i32) -> Self {
+    pub(crate) fn new(node: &Node, graph: &Graph) -> Self {
+        let clock = graph.timeline;
+        let frame = clock.frame;
+        let separate = clock.editing_id() != clock.active_id();
         let states = node
             .keyable()
             .into_iter()
             .map(|c| {
-                let color = match node.tracks.iter().find(|t| t.path == c.path) {
+                let color = match node.editor_tracks(clock).iter().find(|t| t.path == c.path) {
                     None => MUTED,
                     Some(t) if t.index(frame).is_err() => MINT,
-                    Some(t) if t.sample(frame) == c.value => GOLD,
+                    // A preview from another timeline can differ even when
+                    // the user has made no manual change to the property.
+                    Some(t) if separate || t.sample(frame) == c.value => GOLD,
                     _ => Color32::from_rgb(255, 144, 72),
                 };
-                (c.path, color)
+                FieldState {
+                    linkable: c.linkable,
+                    source: node
+                        .bindings
+                        .get(&c.path)
+                        .and_then(|b| b.input.source().cloned()),
+                    driver: node
+                        .bindings
+                        .get(&c.path)
+                        .and_then(|b| b.input.driver())
+                        .map(|d| {
+                            let error = graph.parameter_cache.driver_error(
+                                &uv3d::parameters::ParameterRef::new(node.id, &c.path),
+                            );
+                            (d.muted, error.map(str::to_owned))
+                        }),
+                    label: c.label,
+                    key: c.path,
+                    color,
+                }
             })
             .collect();
         Self {
+            node: node.id,
             states,
+            destination: clock
+                .editing_id()
+                .and_then(|id| graph.get(id))
+                .map(|n| n.name.clone()),
             ..Default::default()
         }
     }
@@ -72,15 +111,59 @@ impl Buttons {
         } else {
             format!("{} {title}", self.group)
         };
-        let Some(&(_, state)) = self.states.iter().find(|(p, _)| p == &path) else {
+        let Some(field) = self.states.iter().find(|f| f.label == path) else {
             return;
         };
+        let state = field.color;
         let at = rect.left_center() - vec2(13., 0.);
         let resp = hit(
             ui,
             Rect::from_center_size(at, vec2(19., 19.)),
             ("key", &path),
         );
+        if (field.linkable && resp.secondary_clicked())
+            || (field.driver.is_some() && resp.clicked())
+        {
+            crate::driver_editor::request(ui.ctx(), self.node, &field.key);
+        }
+        if let Some((muted, error)) = &field.driver {
+            let tint = if resp.hovered() {
+                TEXT
+            } else if *muted {
+                MUTED
+            } else if error.is_some() {
+                Color32::LIGHT_RED
+            } else {
+                PURPLE
+            };
+            ui.painter().text(
+                at,
+                Align2::CENTER_CENTER,
+                "ƒ",
+                FontId::proportional(17.),
+                tint,
+            );
+            resp.on_hover_text(error.as_deref().unwrap_or(if *muted {
+                "Muted driver · click to edit"
+            } else {
+                "Click to edit driver"
+            }));
+            return;
+        }
+        if let Some(source) = &field.source {
+            let color = if resp.hovered() { TEXT } else { PURPLE };
+            let d = vec2(4., -3.);
+            ui.painter()
+                .line_segment([at - d, at + d], Stroke::new(1.7, color));
+            for center in [at - d, at + d] {
+                ui.painter().circle_filled(center, 2.7, color);
+            }
+            if resp.clicked() {
+                crate::parameter::inspect_link(ui.ctx(), self.node, &field.key);
+            }
+            resp.on_hover_text(format!("Linked from {source}\nClick to inspect the link"));
+            return;
+        }
         let color = if resp.hovered() { TEXT } else { state };
         diamond(
             ui.painter(),
@@ -106,19 +189,43 @@ impl Buttons {
             None
         };
         if let Some(remove) = action {
-            self.action = Some((path, remove));
+            self.action = Some((field.key.clone(), remove));
             ui.data_mut(|d| d.insert_temp(Id::unique("timeline stop"), true));
         }
-        resp.on_hover_text(if state == GOLD {
-            "Delete keyframe  Alt+I"
+        let action = if state == GOLD {
+            Shortcut::RemoveKey.tooltip(ui.ctx(), "Delete keyframe")
         } else {
-            "Insert or update keyframe  I"
+            Shortcut::InsertKey.tooltip(ui.ctx(), "Insert or update keyframe")
+        };
+        resp.on_hover_ui(|ui| {
+            ui.label(action);
+            if field.linkable {
+                ui.weak("Right-click to add a driver");
+            }
+            if let Some(name) = &self.destination {
+                ui.weak(format!("Editing {name}"));
+            }
         });
     }
 }
 
-pub(crate) fn node_controls(ui: &mut Ui, graph: &mut Graph) {
+pub(crate) fn node_controls(ui: &mut Ui, graph: &mut Graph, id: NodeId) {
     crate::properties::section(ui, "Playback", |ui| {
+        let visible = graph.timeline.active_id() == Some(id);
+        let r = crate::properties::property(ui, "Viewport");
+        if ui
+            .place(
+                r,
+                Button::new(if visible {
+                    "Hide in viewport"
+                } else {
+                    "Show in viewport"
+                }),
+            )
+            .clicked()
+        {
+            graph.activate_timeline((!visible).then_some(id));
+        }
         let mut t = graph.timeline;
         for (name, value, range) in [
             ("Frame", &mut t.frame, MIN..=MAX),
@@ -133,7 +240,7 @@ pub(crate) fn node_controls(ui: &mut Ui, graph: &mut Graph) {
         ui.horizontal(|ui| {
             ui.add_space(12.);
             ui.checkbox(&mut t.looping, "Loop");
-            ui.checkbox(&mut t.auto_key, "Auto Key");
+            ui.add_enabled(!t.muted(), Checkbox::new(&mut t.auto_key, "Auto Key"));
         });
         let frame = graph.timeline.frame;
         graph.timeline = t;
@@ -147,6 +254,7 @@ pub(crate) fn node_controls(ui: &mut Ui, graph: &mut Graph) {
                 ui.data_mut(|d| d.insert_temp(Id::unique("timeline node play"), true));
             }
             if ui.button("Open timeline").clicked() {
+                graph.select_editor_timeline(id);
                 request_panel(ui.ctx())
             }
             ui.weak(format!("{:.2} s", t.seconds()));

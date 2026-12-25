@@ -1,6 +1,7 @@
 //! Side-by-side correspondence editor. Each pane has its own camera and
 //! projected picking data. Both panes use the ordinary viewport renderer.
 use super::*;
+use crate::keymap::Action as Shortcut;
 use crate::{
     geometry::Mesh,
     modeling::{PairMirrors, PointPairs},
@@ -125,7 +126,7 @@ pub(super) fn show(
     let frame = active.is_some()
         && !r.dragged()
         && !ui.ctx().egui_wants_keyboard_input()
-        && ui.input(|i| i.key_pressed(Key::F));
+        && Shortcut::PairFrame.take(ui.ctx());
     // Smoothed wheel events last several frames. Stop that gesture on F
     // or when the pointer leaves its pane, before it can move the other view.
     if frame || r.dragged() {

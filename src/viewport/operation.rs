@@ -396,36 +396,36 @@ impl Operation {
         }
     }
 
-    pub fn input(&mut self, events: &[Event], starting: bool, options: &mut Proportional) {
-        // Native input sends both a physical keystroke and text. Keep the
-        // opening transform shortcut and axis keys out of the expression.
-        let mut opening = starting && !self.drag;
+    pub fn input(
+        &mut self,
+        events: &[Event],
+        starting: bool,
+        options: &mut Proportional,
+        keys: &crate::keymap::Keymap,
+    ) {
+        // Suppress the native text paired with a proportional editing command.
+        let mut skip_text = false;
         let text_input = events.iter().any(|e| matches!(e, Event::Text(_)));
         for event in events {
             // Let O complete function names such as cos, round and floor.
             let in_function = self.numbers.fields[self.numbers.index]
                 .ends_with(|c: char| c.is_ascii_alphabetic());
+            if std::mem::take(&mut skip_text)
+                && matches!(event, Event::Text(s) if s.chars().count() == 1)
+            {
+                continue;
+            }
             if !starting
                 && !in_function
-                && matches!(event, Event::Key { key: Key::O, .. })
                 && self.supports_proportional()
+                && options.shortcut(keys, event, self.mask.is_some())
             {
-                options.shortcut(event, self.mask.is_some());
+                skip_text = true;
+                continue;
             }
             match event {
                 Event::Text(text) => {
-                    let is_tool = opening
-                        && matches!(
-                            (self.tool, text.as_str()),
-                            (Tool::Move, "g" | "G")
-                                | (Tool::Rotate, "r" | "R")
-                                | (Tool::Scale, "s" | "S")
-                        );
-                    opening = false;
-                    if !is_tool
-                        && !matches!(text.as_str(), "x" | "X" | "y" | "Y" | "z" | "Z")
-                        && (in_function || !text.eq_ignore_ascii_case("o"))
-                    {
+                    if !matches!(text.as_str(), "x" | "X" | "y" | "Y" | "z" | "Z") {
                         self.numbers.push(text);
                     }
                 }

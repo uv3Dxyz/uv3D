@@ -1,6 +1,7 @@
 //! Dedicated quad drawing view. The reference mesh and its pick tree stay
 //! resident for the session, while the cage is a lightweight overlay.
 use super::*;
+use crate::keymap::Action as Shortcut;
 use crate::{
     modeling::surface_map::Surface,
     obj::{ObjMesh, Polygon},
@@ -212,9 +213,7 @@ impl Retopo {
             ui.checkbox(&mut self.strip, "Continue strip");
             if ui.button("Relax").on_hover_text("Even out interior spacing and project back to the surface. Boundary points stay pinned.").clicked(){self.relax();}
             if ui.button("Undo").clicked()
-                || ui.input(|i| {
-                    i.key_pressed(Key::Backspace) || (i.modifiers.command && i.key_pressed(Key::Z))
-                })
+                || (!ui.ctx().egui_wants_keyboard_input() && Shortcut::RetopoUndo.take(ui.ctx()))
             {
                 self.undo();
             }

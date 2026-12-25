@@ -8,6 +8,7 @@ use super::{
 };
 use crate::geometry::Mesh;
 use crate::graph::{Attribute, AttributeType, MeshKey, NodeId, Scene, Value};
+use crate::keymap::Action as Shortcut;
 use crate::ui::{self, Icon, LABEL, TEXT};
 use eframe::egui::*;
 use falloff::Falloff;
@@ -301,9 +302,7 @@ impl Brush {
     }
 
     pub fn shortcuts(&mut self, ctx: &Context) {
-        let step = ctx.input(|i| {
-            i.num_presses(Key::CloseBracket) as f32 - i.num_presses(Key::OpenBracket) as f32
-        });
+        let step = Shortcut::Larger.presses(ctx) as f32 - Shortcut::Smaller.presses(ctx) as f32;
         if step != 0. {
             self.radius = (self.radius * 1.15_f32.powf(step)).clamp(2., 300.);
             ctx.request_repaint();
@@ -607,21 +606,13 @@ impl Adjustment {
             return None;
         }
         let pointer = ctx.pointer_interact_pos()?;
-        let shift = ctx.input(|i| {
-            if i.pointer.any_down() {
-                return None;
-            }
-            i.events.iter().find_map(|event| match event {
-                Event::Key {
-                    key: Key::F,
-                    pressed: true,
-                    repeat: false,
-                    modifiers,
-                    ..
-                } if !modifiers.any() || modifiers.shift_only() => Some(modifiers.shift),
-                _ => None,
-            })
-        })?;
+        if ctx.input(|i| i.pointer.any_down()) {
+            return None;
+        }
+        let shift = Shortcut::Strength.take(ctx);
+        if !shift && !Shortcut::Radius.take(ctx) {
+            return None;
+        }
         let (setting, original, radius) = if shift {
             (
                 Setting::Strength,

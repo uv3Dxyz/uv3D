@@ -344,8 +344,7 @@ impl Tree {
         }) {
             return Err("Invalid material frame.");
         }
-        let mut incoming = vec![0usize; self.nodes.len()];
-        let mut edges = vec![vec![]; self.nodes.len()];
+        let mut dependencies = uv3d::dependency::DependencyGraph::default();
         let mut wired = HashSet::new();
         for link in &self.links {
             let from = self
@@ -378,19 +377,9 @@ impl Tree {
             {
                 return Err("Connect a shader output to a shader input.");
             }
-            edges[link.from].push(link.to);
-            incoming[link.to] += 1;
+            dependencies.edge(link.from, link.to);
         }
-        let mut ready: Vec<_> = (0..incoming.len()).filter(|&i| incoming[i] == 0).collect();
-        while let Some(i) = ready.pop() {
-            for &next in &edges[i] {
-                incoming[next] -= 1;
-                if incoming[next] == 0 {
-                    ready.push(next);
-                }
-            }
-        }
-        if incoming.iter().any(|&n| n != 0) {
+        if dependencies.schedule().is_err() {
             return Err("Material nodes cannot form a cycle.");
         }
         Ok(())

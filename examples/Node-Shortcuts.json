@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "overrides": {
+    "add_node": [
+      { "chord": "Shift+A", "enabled": true },
+      { "chord": "F3", "enabled": true },
+      { "chord": "Tab", "enabled": true }
+    ],
+    "frame_nodes": [
+      { "chord": "Home", "enabled": true },
+      { "chord": "F", "enabled": true }
+    ],
+    "delete": [
+      { "chord": "Delete", "enabled": true },
+      { "chord": "X", "enabled": true }
+    ]
+  }
+}

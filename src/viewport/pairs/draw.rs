@@ -1,4 +1,5 @@
 use super::*;
+use crate::keymap::Action as Shortcut;
 use crate::modeling::{Anchor, DrawSurface, Drawing, SplinePairs, SurfaceSpline};
 
 type Surfaces = [Result<Arc<DrawSurface>, &'static str>; 2];
@@ -268,7 +269,7 @@ impl Editor {
                 self.finish();
                 return;
             }
-            if r.hovered() && ui.input(|i| i.modifiers.is_none() && i.key_pressed(Key::D)) {
+            if r.hovered() && Shortcut::PairDraw.take(ui.ctx()) {
                 self.finish();
                 self.samples = !self.samples;
             }

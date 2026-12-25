@@ -1,4 +1,5 @@
 use super::*;
+use crate::keymap::Action as Shortcut;
 use layout::Card;
 
 impl Editor {
@@ -79,8 +80,19 @@ impl Editor {
             self.back();
         }
         if keys && hover && !cutting {
-            self.delete |= ui.input(|i| i.key_pressed(Key::Delete));
-            if ui.input(|i| pressed_once(i, Key::D, Modifiers::SHIFT)) {
+            if Shortcut::SelectNodes.take(ui.ctx()) {
+                self.selected = (0..tree.nodes.len() as NodeId).collect();
+            }
+            let copy = Shortcut::CopyNodes.take(ui.ctx());
+            if copy || Shortcut::PasteNodes.pressed(ui.ctx()) {
+                self.warning = self.clipboard(ui.ctx(), tree, slot, copy).err();
+            }
+            if Shortcut::ArrangeNodes.take(ui.ctx()) {
+                tree.arrange(0);
+                fit = true;
+            }
+            self.delete |= Shortcut::Delete.take(ui.ctx());
+            if Shortcut::Duplicate.take(ui.ctx()) {
                 self.duplicate = Some(slot);
             }
         }

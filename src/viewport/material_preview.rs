@@ -41,6 +41,47 @@ impl Viewport {
 }
 
 impl MaterialPreview {
+    /// Render a small, read-only view with the same shader graphs and mesh
+    /// buffers as the main viewport. It never receives navigation events.
+    pub(crate) fn thumbnail(
+        cache: &mut MeshCache,
+        p: &Painter,
+        area: Rect,
+        scene: &Scene,
+        graph: &Graph,
+        source: std::sync::Arc<crate::geometry::Mesh>,
+    ) {
+        if !area.is_positive() || scene.parts.is_empty() || !p.clip_rect().intersects(area) {
+            return;
+        }
+        let mut cam = Viewport::default();
+        cam.select_engine(Engine::Eevee);
+        cam.frame(scene, &source, area.aspect_ratio());
+        let (mesh, nodes, _) = cache.material(p.ctx(), scene, source, cam.workbench, Some(graph));
+        renderer::paint_live(
+            p,
+            area,
+            scene,
+            mesh,
+            renderer::Display {
+                workbench: cam.workbench,
+                view_proj: cam.view(area).vp,
+                eye: cam.eye(),
+                grid: false,
+                xray: false,
+                wire: false,
+                selected: &[],
+                edit: None,
+                domain: None,
+            },
+            None,
+            renderer::Shading {
+                nodes,
+                ..Default::default()
+            },
+        );
+    }
+
     pub(crate) fn settings(&self, main: &Viewport) -> renderer::Workbench {
         self.camera.as_ref().unwrap_or(main).material_settings()
     }

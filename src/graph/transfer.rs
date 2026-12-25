@@ -110,7 +110,7 @@ impl Graph {
         }
     }
 
-    pub(super) fn embedded_field(&self, id: NodeId) -> Option<(&Node, &EmbeddedAttribute)> {
+    pub(crate) fn embedded_field(&self, id: NodeId) -> Option<(&Node, &EmbeddedAttribute)> {
         self.nodes
             .iter()
             .find_map(|n| n.embedded.iter().find(|f| f.id == id).map(|f| (n, f)))

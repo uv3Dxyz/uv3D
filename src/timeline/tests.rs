@@ -1,4 +1,5 @@
 use super::*;
+use crate::geometry::Primitive;
 
 fn position(g: &Graph) -> f32 {
     g.evaluate().parts[0].model.w_axis.x
@@ -9,7 +10,7 @@ fn translation(g: &mut Graph) -> &mut f32 {
     };
     &mut t.translation[0]
 }
-fn animated() -> Graph {
+pub(super) fn animated() -> Graph {
     let mut g = Graph::default();
     for (frame, x) in [(21, 20.), (1, 0.), (21, 8.)] {
         g.seek(frame);
@@ -89,16 +90,30 @@ fn scrub_does_not_change_history_or_discard_unkeyed_edits_in_comparisons() {
 
 #[test]
 fn retime_copy_replace_delete_and_duplicate() {
-    let mut g = animated();
+    let mut app = Studio {
+        graph: animated(),
+        ..Default::default()
+    };
     let first = Mark {
         node: 2,
         path: None,
         frame: 1,
     };
-    assert!(g.edit_mark(&first, Some(12), true));
-    assert_eq!(g.adjacent_key(true), Some(21));
-    assert_eq!(g.adjacent_key(false), Some(1));
-    assert!(g.edit_mark(&first, Some(21), false));
+    app.select_key(Some(first.clone()));
+    app.move_keys(Drag {
+        mark: first.clone(),
+        to: 12,
+        copy: true,
+    });
+    assert_eq!(app.graph.adjacent_key(true), Some(21));
+    assert_eq!(app.graph.adjacent_key(false), Some(1));
+    app.select_key(Some(first.clone()));
+    app.move_keys(Drag {
+        mark: first,
+        to: 21,
+        copy: false,
+    });
+    let mut g = app.graph;
     assert_eq!(position(&g), 0.);
     let id = g.duplicate(&[2])[0];
     assert!(g.key_node(id, None, true));
@@ -126,13 +141,19 @@ fn shape_keys_follow_target_copies_and_disconnects() {
         .weights
         .insert(target, 1.);
     assert!(g.key_node(blend, None, false));
+    let active = g.add(Kind::Timeline, None);
+    let blank = g.add(Kind::Timeline, None);
     let ids = g.duplicate(&[target, blend]);
+    g.activate_timeline(Some(active));
     g.seek(6);
     assert_eq!(g.get(blend).unwrap().shape_weight(target), 0.5);
     assert_eq!(g.get(ids[1]).unwrap().shape_weight(ids[0]), 0.5);
     g.validate().unwrap();
+    g.activate_timeline(Some(blank));
     g.disconnect(blend, 1);
+    g.activate_timeline(Some(active));
     assert!(g.get(blend).unwrap().tracks.is_empty());
+    assert_eq!(g.get(ids[1]).unwrap().shape_weight(ids[0]), 0.5);
     g.validate().unwrap();
 }
 
@@ -220,4 +241,518 @@ fn playback_uses_elapsed_time_loops_inclusively_and_stops() {
     tick(3., &mut app);
     assert_eq!(app.graph.timeline.frame, 3);
     assert!(app.playback.started.is_none());
+}
+
+#[test]
+fn graph_editor_bezier_solves_frame_coordinates_and_survives_rekey_and_save() {
+    let mut g = animated();
+    // At t=0.5 these four x positions give frame 8, not the midpoint.
+    let track = &mut g.get_mut(2).unwrap().tracks[0];
+    track.move_handle(0, 0, 1, [3., 8.], true);
+    track.move_handle(1, 0, 0, [11., 8.], true);
+    assert_eq!(track.keys[0].interpolation, Interpolation::Bezier);
+    // x(.5) = (1 + 3*3 + 3*11 + 21)/8. y(.5) = 7.
+    assert_eq!(track.segment(0, 0).value(8.), 7.);
+    g.seek(8);
+    assert_eq!(position(&g), 7.);
+    let start = g.clone();
+    g.seek(1);
+    g.key_node(2, Some("Translation X"), false);
+    assert_eq!(g, start);
+    let mut studio = Studio {
+        graph: g,
+        ..Default::default()
+    };
+    studio.toggle_animation_panel(crate::Editor::Curves);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("curves.uv");
+    studio.save_project(&path).unwrap();
+    let mut loaded = Studio::read_project(&path).unwrap();
+    assert!(loaded.has_panel(crate::Editor::Curves));
+    loaded.graph.seek(8);
+    assert_eq!(position(&loaded.graph), 7.);
+    assert_eq!(loaded.graph, start);
+}
+
+#[test]
+fn graph_editor_handle_modes_align_split_and_follow_neighbors() {
+    use curves::Mode;
+    let mut g = animated();
+    g.seek(11);
+    *translation(&mut g) = 6.;
+    g.key_node(2, Some("Translation X"), false);
+    let t = &mut g.get_mut(2).unwrap().tracks[0];
+    for key in &mut t.keys {
+        key.interpolation = Interpolation::Bezier;
+    }
+    t.change_mode(1, 0, Mode::Aligned);
+    t.move_handle(1, 0, 1, [13., 9.], false);
+    let [x, y] = t.segment(0, 0).points[2];
+    assert!(((y - 6.) / (x - 11.) - 1.5).abs() < 1e-8);
+    t.move_handle(1, 0, 1, [15., -3.], true);
+    assert_eq!(t.segment(0, 0).points[2], [x, y]);
+    assert_eq!(t.keys[1].handles[0].mode, Mode::Free);
+    for i in 0..3 {
+        t.change_mode(i, 0, Mode::Vector);
+    }
+    assert_eq!(t.sample(6)[0], 3.);
+    assert_eq!(t.sample(16)[0], 7.);
+    t.keys[1].value[0] = 10.;
+    t.change_mode(1, 0, Mode::Clamped);
+    assert_eq!(t.segment(1, 0).points[1][1], 10.);
+    t.change_mode(1, 0, Mode::Auto);
+    assert!(t.segment(1, 0).points[1][1] > 10.);
+    g.validate().unwrap();
+}
+
+#[test]
+fn graph_editor_clamps_bounded_values_and_rejects_malformed_handles() {
+    let mut g = Graph::default();
+    for frame in [1, 21] {
+        g.seek(frame);
+        g.key_node(3, Some("Roughness"), false);
+    }
+    let track = &mut g.get_mut(3).unwrap().tracks[0];
+    track.move_handle(0, 0, 1, [3., 100.], false);
+    g.seek(11);
+    assert_eq!(g.evaluate().parts[0].material.roughness, 1.);
+    g.validate().unwrap();
+    let mut json = serde_json::to_value(g).unwrap();
+    json["nodes"][2]["tracks"][0]["keys"][0]["handles"][0]["offsets"][1][0] =
+        serde_json::json!(-2.);
+    let damaged: Graph = serde_json::from_value(json).unwrap();
+    assert!(damaged.validate().is_err());
+}
+
+#[test]
+fn graph_editor_color_handles_are_independent_and_legacy_smooth_loads() {
+    let mut g = Graph::default();
+    for (frame, color) in [(1, [0, 0, 0]), (21, [200, 200, 200])] {
+        g.seek(frame);
+        let Kind::Material(m) = &mut g.get_mut(3).unwrap().kind else {
+            unreachable!()
+        };
+        m.color = color;
+        g.key_node(3, Some("Base color"), false);
+    }
+    let json = serde_json::to_string(&g).unwrap();
+    assert!(!json.contains("\"handles\""));
+    let mut g: Graph = serde_json::from_str(&json).unwrap();
+    g.get_mut(3).unwrap().tracks[0].move_handle(0, 1, 1, [3., 210.], false);
+    g.seek(11);
+    let color = g.evaluate().parts[0].material.color;
+    assert_eq!([color[0], color[2]], [100, 100]);
+    assert!(color[1] > 100);
+    g.validate().unwrap();
+}
+
+#[cfg(test)]
+pub(crate) fn graph_editor_example() -> Studio {
+    let mut app = Studio {
+        selected: vec![2],
+        ..Default::default()
+    };
+    app.toggle_animation_panel(crate::Editor::Curves);
+    let g = &mut app.graph;
+    let id = g.add(Kind::Timeline, None);
+    g.get_mut(id).unwrap().position = [218., 80.];
+    g.timeline.end = 121;
+    g.timeline.interpolation = Interpolation::Bezier;
+    for (frame, rotation) in [
+        (1, [-18., 12., 32.]),
+        (25, [30., -18., 9.]),
+        (49, [9., 26., -28.]),
+        (73, [-28., 3., 16.]),
+        (97, [15., -30., -5.]),
+        (121, [-18., 12., 32.]),
+    ] {
+        g.seek(frame);
+        let Kind::Transform(t) = &mut g.get_mut(2).unwrap().kind else {
+            unreachable!()
+        };
+        t.rotation = rotation;
+        for path in ["Rotation X", "Rotation Y", "Rotation Z"] {
+            g.key_node(2, Some(path), false);
+        }
+    }
+    g.get_mut(2).unwrap().tracks[0].move_handle(2, 0, 1, [59., -2.], false);
+    let Kind::Material(m) = &mut g.get_mut(3).unwrap().kind else {
+        unreachable!()
+    };
+    m.color = [110, 192, 238];
+    g.seek(49);
+    app.select_key(Some(Mark {
+        node: 2,
+        path: Some("rotation_x".into()),
+        frame: 49,
+    }));
+    app
+}
+
+#[test]
+fn timeline_switch_samples_only_one_take_at_the_shared_frame() {
+    let mut g = Graph::default();
+    for (frame, x) in [(1, 0.), (21, 8.)] {
+        g.seek(frame);
+        *translation(&mut g) = x;
+        assert!(g.key_node(2, Some("Translation X"), false));
+    }
+    let first = g.add(Kind::Timeline, None);
+    g.seek(11);
+    assert_eq!(g.timeline.active_id(), Some(first));
+    assert_eq!(position(&g), 4.);
+    let second = g.add(Kind::Timeline, None);
+    assert_eq!(g.timeline.active_id(), Some(second));
+    assert_eq!(position(&g), 0.);
+    assert_eq!(g.adjacent_key(true), None);
+    for (frame, x) in [(1, -8.), (21, -4.)] {
+        g.seek(frame);
+        *translation(&mut g) = x;
+        g.key_node(2, Some("Translation X"), false);
+    }
+    g.seek(11);
+    let color = g.evaluate().parts[0].material.color;
+    g.key_node(3, Some("Base color"), false);
+    g.seek(13);
+    let Kind::Material(m) = &mut g.get_mut(3).unwrap().kind else {
+        unreachable!()
+    };
+    m.color = [255, 0, 0];
+    g.key_node(3, Some("Base color"), false);
+    assert!(g.activate_timeline(Some(first)));
+    assert_eq!(g.evaluate().parts[0].material.color, color);
+    assert!(g.activate_timeline(Some(second)));
+    assert_eq!(g.evaluate().parts[0].material.color, [255, 0, 0]);
+    g.seek(11);
+    assert_eq!(position(&g), -6.);
+    assert!(!g.activate_timeline(Some(3)));
+    assert!(g.activate_timeline(Some(first)));
+    assert_eq!(position(&g), 4.);
+    assert_eq!(g.timeline.frame, 11);
+    assert_eq!(g.timeline.editing_id(), Some(second));
+    assert_eq!(g.adjacent_key(true), Some(13));
+    assert!(g.select_editor_timeline(first));
+    assert_eq!(g.adjacent_key(true), Some(21));
+    assert!(g.activate_timeline(None));
+    g.seek(12);
+    assert_eq!(position(&g), 0.);
+    assert!(!g.key_node(2, None, false));
+    assert!(g.nodes.iter().all(|node| node.tracks.is_empty()));
+    *translation(&mut g) = 2.;
+    g.activate_timeline(Some(first));
+    g.activate_timeline(Some(second));
+    g.activate_timeline(None);
+    assert_eq!(position(&g), 2.);
+    g.validate().unwrap();
+}
+
+#[test]
+fn timeline_copies_are_independent_and_survive_save_delete_and_mute() {
+    let mut app = Studio {
+        graph: animated(),
+        ..Default::default()
+    };
+    let g = &mut app.graph;
+    let first = g.add(Kind::Timeline, None);
+    g.get_mut(2).unwrap().tracks[0].move_handle(0, 0, 1, [4., 7.], false);
+    let original = g.get(2).unwrap().tracks.clone();
+    let second = g.add(Kind::Timeline, None);
+    let copy = g.duplicate(&[first])[0];
+    assert_eq!(g.timeline.active_id(), Some(copy));
+    assert_eq!(position(g), 8.);
+    assert_eq!(g.get(2).unwrap().tracks, original);
+    g.get_mut(2).unwrap().tracks[0].move_handle(0, 0, 1, [3., 1.], false);
+    *translation(g) = 17.;
+    g.key_node(2, Some("Translation X"), false);
+    g.activate_timeline(Some(first));
+    assert_eq!(g.get(2).unwrap().tracks, original);
+    assert_eq!(position(g), 8.);
+    g.remove(&[first]);
+    assert_eq!(g.timeline.active_id(), Some(second));
+    assert!(g.get(2).unwrap().tracks.is_empty());
+    g.activate_timeline(None);
+    g.validate().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("takes.uv");
+    app.save_project(&path).unwrap();
+    let mut loaded = Studio::read_project(&path).unwrap();
+    let g = &mut loaded.graph;
+    assert_eq!(*g, app.graph);
+    assert!(g.timeline.muted());
+    assert!(g.activate_timeline(Some(copy)));
+    assert_eq!(position(g), 17.);
+    g.remove(&[second, copy]);
+    assert_eq!(g.timeline.source, Source::Project);
+    assert_eq!(position(g), 17.);
+    assert!(g.key_node(2, None, false));
+    g.validate().unwrap();
+}
+
+#[test]
+fn timeline_switch_does_not_record_hidden_or_restored_properties() {
+    let mut app = Studio::default();
+    let ctx = Context::default();
+    let first = app.graph.add(Kind::Timeline, None);
+    app.graph.timeline.auto_key = true;
+    let snapshot = app.before_keys();
+    *translation(&mut app.graph) = 9.;
+    app.finish_keys(&ctx, snapshot, false);
+    let before = app.before_keys();
+    let second = app.graph.add(Kind::Timeline, None);
+    app.finish_keys(&ctx, before, false);
+    assert_eq!(position(&app.graph), 0.);
+    assert!(app.graph.get(2).unwrap().tracks.is_empty());
+    app.graph.activate_timeline(None);
+    assert!(app.before_keys().is_none());
+    app.graph.activate_timeline(Some(first));
+    assert_eq!(position(&app.graph), 9.);
+    app.graph.activate_timeline(Some(second));
+    assert!(app.graph.get(2).unwrap().tracks.is_empty());
+}
+
+#[test]
+fn timeline_migrates_legacy_keys_and_rejects_bad_hidden_data() {
+    let mut g = animated();
+    let first = g.add(Kind::Timeline, None);
+    let mut json = serde_json::to_value(g).unwrap();
+    json["timeline"].as_object_mut().unwrap().remove("source");
+    json["timeline"].as_object_mut().unwrap().remove("editor");
+    json["nodes"][1]["tracks"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("rest");
+    let mut g: Graph = serde_json::from_value(json).unwrap();
+    g.validate().unwrap();
+    g.normalize_after_load();
+    assert_eq!(g.timeline.active_id(), Some(first));
+    assert_eq!(g.timeline.editing_id(), Some(first));
+    g.seek(11);
+    assert_eq!(position(&g), 4.);
+    let second = g.add(Kind::Timeline, None);
+    assert_eq!(position(&g), 0.);
+    g.validate().unwrap();
+    let mut invalid = g.clone();
+    invalid.timeline.source = Source::Timeline(3);
+    assert!(invalid.validate().is_err());
+    invalid.timeline.source = Source::Timeline(second);
+    invalid.timeline.editor = Some(3);
+    assert!(invalid.validate().is_err());
+    let keys = g
+        .get_mut(2)
+        .unwrap()
+        .timeline_tracks
+        .get_mut(&first)
+        .unwrap();
+    Arc::make_mut(keys)[0].keys.reverse();
+    assert!(g.validate().is_err());
+    g.remove(&[first]);
+    assert_eq!(g.timeline.active_id(), Some(second));
+    g.validate().unwrap();
+}
+
+#[test]
+fn timeline_edits_only_touch_the_displayed_keys_and_survive_reload() {
+    let mut app = Studio {
+        graph: animated(),
+        ..Default::default()
+    };
+    let g = &mut app.graph;
+    let first = g.add(Kind::Timeline, None);
+    let second = g.add(Kind::Timeline, None);
+    assert!(g.activate_timeline(Some(first)));
+    assert!(!g.select_editor_timeline(2));
+    g.seek(11);
+    assert_eq!(position(g), 4.);
+    let visible = g.get(2).unwrap().tracks.clone();
+    assert!(g.key_node(2, Some("Translation X"), false));
+    let mark = Mark {
+        node: 2,
+        frame: 11,
+        path: None,
+    };
+    app.select_key(Some(mark.clone()));
+    app.move_keys(Drag {
+        mark,
+        to: 21,
+        copy: false,
+    });
+    let g = &app.graph;
+    assert_eq!(position(g), 8.);
+    assert_eq!(g.get(2).unwrap().tracks, visible);
+    assert_eq!(
+        g.get(2).unwrap().editor_tracks(g.timeline)[0].sample(21)[0],
+        4.
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("editor-and-viewport.uv");
+    app.save_project(&path).unwrap();
+    let mut loaded = Studio::read_project(&path).unwrap();
+    let g = &mut loaded.graph;
+    assert_eq!(g.timeline.active_id(), Some(first));
+    assert_eq!(g.timeline.editing_id(), Some(second));
+    assert_eq!(position(g), 8.);
+    assert!(g.key_node(2, None, true));
+    assert!(g.get(2).unwrap().editor_tracks(g.timeline).is_empty());
+    assert_eq!(g.get(2).unwrap().tracks, visible);
+    g.validate().unwrap();
+    g.remove(&[second]);
+    assert_eq!(g.timeline.active_id(), Some(first));
+    assert_eq!(g.timeline.editing_id(), Some(first));
+    g.validate().unwrap();
+}
+
+#[test]
+fn timeline_auto_key_records_on_editor_timeline_and_scrubs_the_viewport_timeline() {
+    let mut app = Studio {
+        graph: animated(),
+        ..Default::default()
+    };
+    let first = app.graph.add(Kind::Timeline, None);
+    let second = app.graph.add(Kind::Timeline, None);
+    app.graph.activate_timeline(Some(first));
+    app.graph.timeline.auto_key = true;
+    app.graph.seek(11);
+    let snapshot = app.before_keys();
+    *translation(&mut app.graph) = 17.;
+    app.finish_keys(&Context::default(), snapshot, false);
+    let g = &mut app.graph;
+    g.seek(11);
+    assert_eq!(position(g), 4.);
+    assert_eq!(
+        g.get(2).unwrap().editor_tracks(g.timeline)[0].sample(11)[0],
+        17.
+    );
+    g.activate_timeline(Some(second));
+    assert_eq!(position(g), 17.);
+    g.select_editor_timeline(first);
+    g.remove(&[second]);
+    assert_eq!(g.timeline.editing_id(), Some(first));
+    assert_eq!(position(g), 4.);
+    g.validate().unwrap();
+}
+
+#[test]
+fn timeline_clipboard_preserves_handles_rgb_and_spacing_and_only_replaces_collisions() {
+    let mut app = Studio {
+        graph: animated(),
+        ..Default::default()
+    };
+    let source = app.graph.add(Kind::Timeline, None);
+    let g = &mut app.graph;
+    let track = &mut g.get_mut(2).unwrap().tracks[0];
+    track.move_handle(0, 0, 1, [3., 8.], true);
+    track.move_handle(1, 0, 0, [11., 8.], true);
+    let expected = track.keys.clone();
+    for (frame, color) in [(6, [16, 120, 213]), (21, [42, 140, 50])] {
+        g.seek(frame);
+        let Kind::Material(m) = &mut g.get_mut(3).unwrap().kind else {
+            unreachable!()
+        };
+        m.color = color;
+        g.key_node(3, Some("Base color"), false);
+    }
+    let track = &mut g.get_mut(3).unwrap().tracks[0];
+    track.move_handle(0, 1, 1, [8., 85.], true);
+    let color = track.keys[0];
+    let destination = g.add(Kind::Timeline, None);
+    g.seek(101);
+    *translation(g) = 123.;
+    g.key_node(2, Some("Translation X"), false);
+    g.seek(108);
+    *translation(g) = 99.;
+    g.key_node(2, Some("Translation X"), false);
+    g.activate_timeline(Some(source));
+    g.select_editor_timeline(source);
+    for (node, frame) in [(2, 1), (2, 21), (3, 6)] {
+        app.playback.selection.add(
+            g,
+            Mark {
+                node,
+                path: None,
+                frame,
+            },
+            false,
+        );
+    }
+    app.copy_keys(&Context::default());
+    app.playback.clear_editor_selection();
+    app.graph.select_editor_timeline(destination);
+    app.graph.seek(101);
+    let pose = position(&app.graph);
+    app.paste_keys();
+    let g = &app.graph;
+    assert_eq!(position(g), pose);
+    assert_eq!(g.get(2).unwrap().tracks[0].keys, expected);
+    let track = &g.get(2).unwrap().editor_tracks(g.timeline)[0];
+    assert_eq!(track.keys.len(), 3);
+    assert_eq!(
+        track.keys[0],
+        Keyframe {
+            frame: 101,
+            ..expected[0]
+        }
+    );
+    assert_eq!(track.keys[1].frame, 108);
+    assert_eq!(track.keys[1].value[0], 99.);
+    assert_eq!(
+        track.keys[2],
+        Keyframe {
+            frame: 121,
+            ..expected[1]
+        }
+    );
+    assert_eq!(
+        g.get(3).unwrap().editor_tracks(g.timeline)[0].keys,
+        [Keyframe {
+            frame: 106,
+            ..color
+        }]
+    );
+    app.playback
+        .selection
+        .set_interpolation(&mut app.graph, Interpolation::Constant);
+    let track = &app.graph.get(2).unwrap().editor_tracks(app.graph.timeline)[0];
+    assert_eq!(track.keys[0].interpolation, Interpolation::Constant);
+    assert_eq!(track.keys[1].interpolation, Interpolation::Smooth);
+    app.delete_keys();
+    let g = &app.graph;
+    assert_eq!(g.get(2).unwrap().editor_tracks(g.timeline)[0].keys.len(), 1);
+    assert!(g.get(3).unwrap().editor_tracks(g.timeline).is_empty());
+    assert_eq!(g.get(2).unwrap().tracks[0].keys, expected);
+    g.validate().unwrap();
+}
+
+#[test]
+fn timeline_clipboard_handles_overlapping_paste_limits_and_removed_nodes() {
+    let mut app = Studio {
+        graph: animated(),
+        ..Default::default()
+    };
+    for frame in [1, 21] {
+        app.playback.selection.add(
+            &app.graph,
+            Mark {
+                node: 2,
+                frame,
+                path: None,
+            },
+            false,
+        );
+    }
+    app.copy_keys(&Context::default());
+    app.graph.seek(21);
+    app.paste_keys();
+    let t = &app.graph.get(2).unwrap().tracks[0];
+    assert_eq!(t.keys.len(), 3);
+    assert_eq!(t.sample(21)[0], 0.);
+    assert_eq!(t.sample(41)[0], 8.);
+    app.graph.seek(MAX - 1);
+    let before = app.graph.clone();
+    app.paste_keys();
+    assert_eq!(app.graph, before);
+    app.graph.remove(&[2]);
+    app.graph.seek(1);
+    app.paste_keys();
+    app.graph.validate().unwrap();
+    assert!(app.graph.nodes.iter().all(|n| n.tracks.is_empty()));
 }

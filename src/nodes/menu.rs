@@ -1,3 +1,4 @@
+use crate::keymap::Action as Shortcut;
 use crate::{
     geometry::{
         Primitive, Tube,
@@ -16,9 +17,15 @@ pub(crate) struct NodeMenu {
 }
 
 fn add_width(head: Rect) -> f32 {
-    if head.width() >= 360. {
+    if head.width() >= 390. {
         88.
-    } else if head.width() >= 312. {
+    } else if head.width() >= 360. {
+        64.
+    } else if head.width() >= 272. {
+        88.
+    } else if head.width() >= 250. {
+        64.
+    } else if head.width() >= 232. {
         46.
     } else {
         28.
@@ -26,7 +33,7 @@ fn add_width(head: Rect) -> f32 {
 }
 
 pub(crate) trait MenuItem: Clone {
-    fn name(&self) -> &'static str;
+    fn name(&self) -> &str;
     fn style(&self) -> (Icon, Color32, &'static str);
     fn alias(&self, query: &str) -> bool;
     fn tooltip(&self) -> Option<String> {
@@ -35,14 +42,24 @@ pub(crate) trait MenuItem: Clone {
 }
 
 impl MenuItem for Kind {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         self.name()
+    }
+    fn tooltip(&self) -> Option<String> {
+        if let Kind::Addon(a) = self {
+            return Some(format!(
+                "{}  ·  {}\n{}",
+                a.addon, a.spec.key, a.spec.description
+            ));
+        }
+        None
     }
     fn style(&self) -> (Icon, Color32, &'static str) {
         self.style()
     }
     fn alias(&self, query: &str) -> bool {
-        (matches!(self, Kind::Mesh(None)) && "emptymesh".contains(query))
+        matches!(self,Kind::Addon(a) if a.addon.contains(query)||a.spec.key.contains(query)||"addon".starts_with(query))
+            || (matches!(self, Kind::Mesh(None)) && "emptymesh".contains(query))
             || (matches!(self, Kind::SoftAlignment(_))
                 && ("fastwrapping".contains(query) || "nonrigidalignment".starts_with(query)))
             || (matches!(self, Kind::BlendShape(_))
@@ -107,6 +124,8 @@ pub(super) fn geometry() -> impl Iterator<Item = Kind> {
         Kind::BridgeEdgeLoops(Default::default()),
         Kind::Material(Default::default()),
         Kind::Timeline,
+        Kind::Reroute,
+        Kind::Viewer,
     ]
     .into_iter()
     .chain([
@@ -131,6 +150,7 @@ pub(super) fn geometry() -> impl Iterator<Item = Kind> {
     .chain(Element::ALL.map(Kind::load))
     .chain([Kind::Source(Primitive::Obj(None)), Kind::SaveObj(None)])
     .chain(crate::modeling::Process::ALL.map(Kind::Process))
+    .chain(crate::addons::catalog())
 }
 
 impl NodeMenu {
@@ -142,11 +162,12 @@ impl NodeMenu {
         context_click: bool,
         catalog: impl FnOnce() -> Vec<T>,
     ) -> Option<(T, bool)> {
-        let (start, width) = if head.width() < 300. {
-            (46., if head.width() >= 250. { 88. } else { 46. })
+        let width = add_width(head);
+        let start = if head.width() < 360. {
+            46.
         } else {
             divider(ui.painter(), head.left() + 148., head.center().y);
-            (158., add_width(head))
+            158.
         };
         let add = hit(
             ui,
@@ -156,7 +177,9 @@ impl NodeMenu {
             ),
             "add",
         )
-        .on_hover_text("Add node  (Tab or right-click)");
+        .on_hover_text(
+            Shortcut::AddNode.tooltip(ui.ctx(), "Add node or right-click on the canvas"),
+        );
         let col = highlight(ui.painter(), &add, false);
         Icon::Plus.draw(
             ui.painter(),
@@ -173,7 +196,7 @@ impl NodeMenu {
                 col,
             );
         }
-        if width > 30. {
+        if width == 46. || width > 64. {
             Icon::Down.draw(
                 ui.painter(),
                 add.rect.right_center() - vec2(13., 0.),
@@ -186,11 +209,8 @@ impl NodeMenu {
             && ui.rect_contains_pointer(body)
             && !ui.ctx().text_edit_focused()
             && !Popup::is_any_open(ui.ctx())
-            && ui.input_mut(|i| {
-                !i.pointer.any_down()
-                    && !i.modifiers.any()
-                    && i.consume_key(Modifiers::NONE, Key::Tab)
-            });
+            && !ui.input(|i| i.pointer.any_down())
+            && Shortcut::AddNode.take(ui.ctx());
         let at_pointer = by_tab || context_click;
         if at_pointer {
             Popup::open_id(ui.ctx(), Popup::default_response_id(&add));

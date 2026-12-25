@@ -769,6 +769,17 @@ fn workbench_texture_vulkan() {
 #[test]
 #[ignore = "requires a Vulkan device"]
 fn timeline_capture() {
+    capture_timelines(false);
+}
+
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn timelines_capture() {
+    capture_timelines(true);
+}
+
+#[cfg(test)]
+fn capture_timelines(multiple: bool) {
     use crate::{Studio, graph::Kind};
     use eframe::App;
     let state = setup();
@@ -809,8 +820,291 @@ fn timeline_capture() {
             assert!(g.key_node(node, Some(path), false));
         }
     }
+    let (name, shots) = if multiple {
+        let orbit = g.get_mut(id).unwrap();
+        orbit.name = "Orbit".into();
+        orbit.position = [220., 40.];
+        let other = g.add(Kind::Timeline, None);
+        let sway = g.get_mut(other).unwrap();
+        sway.name = "Sway".into();
+        sway.position = [220., 120.];
+        for (frame, tilt) in [(1, 0.), (63, 48.), (125, 0.), (187, -48.), (250, 0.)] {
+            g.seek(frame);
+            let Kind::Transform(t) = &mut g.get_mut(2).unwrap().kind else {
+                unreachable!()
+            };
+            t.rotation[0] = tilt;
+            assert!(g.key_node(2, Some("Rotation X"), false));
+        }
+        (
+            "Timelines",
+            vec![(other, other, 68), (id, id, 68), (id, other, 68)],
+        )
+    } else {
+        ("Timeline", vec![(id, id, 1), (id, id, 68)])
+    };
     let mut images = vec![];
-    for frame in [1, 68] {
+    for (viewport, editor, frame) in shots {
+        app.graph.activate_timeline(Some(viewport));
+        app.graph.seek(frame);
+        app.graph.select_editor_timeline(editor);
+        for pass in 0..3 {
+            let mut events = Vec::new();
+            if viewport != editor {
+                let area = ctx
+                    .read_response(egui::Id::unique("timeline"))
+                    .unwrap()
+                    .rect;
+                let key = |pressed| egui::Event::Key {
+                    key: egui::Key::A,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                match pass {
+                    0 => events.extend([egui::Event::PointerMoved(area.center()), key(true)]),
+                    1 => events.extend([key(false), egui::Event::Copy]),
+                    _ => events.push(egui::Event::PointerGone),
+                }
+            }
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(WIDTH as f32, HEIGHT as f32),
+                    )),
+                    ..Default::default()
+                },
+                |ui| app.ui(ui, &mut eframe::Frame::_new_kittest()),
+            );
+            if viewport != editor && pass == 1 {
+                assert!(output.platform_output.commands.iter().any(|cmd| {
+                    matches!(cmd, egui::OutputCommand::CopyText(text) if text.contains("5 animation keys"))
+                }));
+            }
+            let img = readback(&state, &ctx, output);
+            if pass == 2 {
+                images.push(img);
+            }
+        }
+    }
+    let changed = (100..500)
+        .flat_map(|y| (200..800).map(move |x| (x, y)))
+        .filter(|&(x, y)| images[0].get_pixel(x, y) != images[1].get_pixel(x, y))
+        .count();
+    assert!(changed > 5000, "animated viewport did not update");
+    if multiple {
+        let changed = (100..500)
+            .flat_map(|y| (200..800).map(move |x| (x, y)))
+            .filter(|&(x, y)| images[1].get_pixel(x, y) != images[2].get_pixel(x, y))
+            .count();
+        assert_eq!(
+            changed, 0,
+            "editing a different timeline changed the viewport"
+        );
+        assert_ne!(
+            app.graph.timeline.active_id(),
+            app.graph.timeline.editing_id()
+        );
+    }
+    images
+        .last()
+        .unwrap()
+        .save(format!("target/{name}.png"))
+        .unwrap();
+    let path = std::path::PathBuf::from(format!("target/{name}.uv"));
+    app.write_project_copy(&path).unwrap();
+    let saved = Studio::read_project(&path).unwrap();
+    assert_eq!(saved.graph, app.graph);
+    assert_eq!(saved.graph.timeline.frame, 68);
+    assert_eq!(saved.graph.timeline.active_id(), Some(id));
+}
+
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn keymap_capture() {
+    use eframe::App;
+    let state = setup();
+    let ctx = egui::Context::default();
+    crate::ui::style(&ctx);
+    let mut app = crate::Studio {
+        selected: vec![1],
+        ..Default::default()
+    };
+    crate::keymap::open(&ctx);
+    for pass in 0..4 {
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(WIDTH as f32, HEIGHT as f32),
+                )),
+                ..Default::default()
+            },
+            |ui| app.ui(ui, &mut eframe::Frame::_new_kittest()),
+        );
+        let image = readback(&state, &ctx, output);
+        if pass == 3 {
+            image.save("target/Keymap.png").unwrap();
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn node_tools_capture() {
+    use crate::{
+        Studio, Workspace,
+        graph::{Kind, Material},
+    };
+    use eframe::App;
+    let state = setup();
+    let ctx = egui::Context::default();
+    crate::ui::style(&ctx);
+    let mut app = Studio {
+        workspace: Workspace::Nodes,
+        ..Default::default()
+    };
+    let g = &mut app.graph;
+    g.get_mut(3).unwrap().kind = Kind::Material(Material {
+        color: [80, 177, 222],
+        roughness: 0.35,
+        smooth: true,
+        ..Default::default()
+    });
+    g.get_mut(1).unwrap().thumbnail = true;
+    g.get_mut(1).unwrap().profile = true;
+    g.get_mut(2).unwrap().position = [0., 160.];
+    g.get_mut(3).unwrap().position = [0., 306.];
+    g.get_mut(3).unwrap().thumbnail = true;
+    let viewer = g.add(Kind::Viewer, Some(3));
+    g.get_mut(viewer).unwrap().position = [0., 500.];
+    g.get_mut(viewer).unwrap().profile = true;
+    let branch = g.duplicate(&[1, 2, 3]);
+    for (id, x) in [(2, -3.4), (branch[1], 3.4)] {
+        if let Kind::Transform(t) = &mut g.get_mut(id).unwrap().kind {
+            t.translation[0] = x;
+        }
+    }
+    if let Kind::Material(m) = &mut g.get_mut(branch[2]).unwrap().kind {
+        m.color = [237, 141, 63];
+    }
+    for &id in &branch {
+        g.get_mut(id).unwrap().position[0] = 300.;
+    }
+    let group = g.organize(&branch, true).unwrap();
+    g.containers[group].name = "Knot generator".into();
+    g.containers[group]
+        .exposed
+        .push(uv3d::parameters::ParameterRef::new(branch[0], "radius"));
+    let second = g.add(Kind::Viewer, Some(branch[2]));
+    g.get_mut(second).unwrap().position = [300., 500.];
+    let key = g.evaluate_node(1).parts[0].key.clone();
+    let vertices = std::sync::Arc::<[u32]>::from([0, 4, 8, 12, 16, 20, 24, 28]);
+    let mask = crate::graph::Attribute {
+        parts: [(
+            key,
+            crate::graph::SelectionPart {
+                elements: vertices.clone(),
+                vertices,
+                ..Default::default()
+            },
+        )]
+        .into(),
+        ..Default::default()
+    };
+    let field = g.add(Kind::Attribute(mask), Some(1));
+    let n = g.get_mut(field).unwrap();
+    n.name = "Ring selection".into();
+    n.position = [-232., 160.];
+    let wire = g.get(3).unwrap().links().next().unwrap();
+    let dot = g.reroute(wire, [0., 208.]).unwrap();
+    let frame = g.organize(&[1, 2, dot, 3], false).unwrap();
+    g.containers[frame].name = "Shape and shading".into();
+    app.selected = vec![viewer];
+    for pass in 0..4 {
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(WIDTH as f32, HEIGHT as f32),
+                )),
+                ..Default::default()
+            },
+            |ui| app.ui(ui, &mut eframe::Frame::_new_kittest()),
+        );
+        let image = readback(&state, &ctx, output);
+        if pass == 3 {
+            image.save("target/Node-Tools.png").unwrap();
+            let shaded = image
+                .enumerate_pixels()
+                .filter(|(x, y, p)| {
+                    *x < WIDTH / 2
+                        && *y > HEIGHT / 2
+                        && p[2] > 140
+                        && p[1] > 105
+                        && p[2] > p[0].saturating_add(55)
+                })
+                .count();
+            assert!(
+                shaded > 550,
+                "Expected blue material in node thumbnails, got {shaded} pixels"
+            );
+        }
+    }
+    let path = std::path::Path::new("target/Node-Tools.uv");
+    app.write_project_copy(path).unwrap();
+    assert_eq!(Studio::read_project(path).unwrap().graph, app.graph);
+}
+
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn native_addon_capture() {
+    use crate::{
+        Graph, Studio,
+        graph::{Kind, Material},
+    };
+    use eframe::App;
+    use uv3d::{drivers::Driver, parameters::ParameterRef};
+    let _guard = crate::addons::wave();
+    let state = setup();
+    let ctx = egui::Context::default();
+    crate::ui::style(&ctx);
+    let mut app = Studio {
+        graph: Graph::empty(),
+        selected: vec![2],
+        gpu: state.adapter.get_info().name,
+        ..Default::default()
+    };
+    app.camera.select_engine(workbench::Engine::Eevee);
+    let mut camera = serde_json::to_value(&app.camera).unwrap();
+    camera["pitch"] = 0.77.into();
+    camera["yaw"] = 0.56.into();
+    camera["distance"] = 8.2.into();
+    camera["target"] = serde_json::json!([0., 0., 0.]);
+    app.camera = serde_json::from_value(camera).unwrap();
+    let mut nodes = crate::addons::catalog().into_iter();
+    let grid = app.graph.add(nodes.next().unwrap(), None);
+    let ripple = app.graph.add(nodes.next().unwrap(), Some(grid));
+    app.graph.add(
+        Kind::Material(Material {
+            color: [69, 165, 221],
+            roughness: 0.35,
+            smooth: true,
+            ..Default::default()
+        }),
+        Some(ripple),
+    );
+    app.graph
+        .set_driver(
+            &ParameterRef::new(ripple, "amplitude"),
+            Some(Driver::new("base + 0.06 * sin(pi * time)")),
+        )
+        .unwrap();
+    let mut images = vec![];
+    for frame in [1, 25] {
         app.graph.seek(frame);
         for pass in 0..3 {
             let output = ctx.run_ui(
@@ -829,15 +1123,247 @@ fn timeline_capture() {
             }
         }
     }
-    let changed = (100..500)
+    let changed = (100..550)
         .flat_map(|y| (200..800).map(move |x| (x, y)))
         .filter(|&(x, y)| images[0].get_pixel(x, y) != images[1].get_pixel(x, y))
         .count();
-    assert!(changed > 5000, "animated viewport did not update");
-    images[1].save("target/Timeline.png").unwrap();
-    let path = std::path::Path::new("target/Timeline.uv");
+    assert!(changed > 5000, "Wave modifier did not animate the mesh");
+    let path = std::path::Path::new("target/Wave-Tools.uv");
     app.write_project_copy(path).unwrap();
     let saved = Studio::read_project(path).unwrap();
     assert_eq!(saved.graph, app.graph);
-    assert_eq!(saved.graph.timeline.frame, 68);
+    assert_eq!(saved.graph.evaluate().parts.len(), 1);
+    images[1].save("target/Wave-Tools.png").unwrap();
+}
+
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn driver_editor_capture() {
+    use crate::{Editor, Studio};
+    use eframe::App;
+    use uv3d::{drivers::Driver, parameters::ParameterRef as Id};
+    let state = setup();
+    let ctx = egui::Context::default();
+    crate::ui::style(&ctx);
+    let mut app = Studio {
+        selected: vec![1],
+        gpu: state.adapter.get_info().name,
+        ..Default::default()
+    };
+    app.camera.select_engine(workbench::Engine::Eevee);
+    app.toggle_animation_panel(Editor::Drivers);
+    let radius = Id::new(1, "tube_radius");
+    app.graph
+        .set_driver(
+            &radius,
+            Some(
+                Driver::new("depth * 0.4 + 0.14 * sin(pi * time)")
+                    .with_variable("depth", Id::new(1, "depth")),
+            ),
+        )
+        .unwrap();
+    app.graph
+        .set_driver(
+            &Id::new(3, "roughness"),
+            Some(Driver::new("clamp(2 * width, 0, 1)").with_variable("width", radius)),
+        )
+        .unwrap();
+    let mut images = vec![];
+    for frame in [37, 61] {
+        app.graph.seek(frame);
+        for pass in 0..3 {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(WIDTH as f32, HEIGHT as f32),
+                    )),
+                    ..Default::default()
+                },
+                |ui| app.ui(ui, &mut eframe::Frame::_new_kittest()),
+            );
+            let img = readback(&state, &ctx, output);
+            if pass == 2 {
+                images.push(img);
+            }
+        }
+    }
+    let changed = (100..385)
+        .flat_map(|y| (200..800).map(move |x| (x, y)))
+        .filter(|&(x, y)| images[0].get_pixel(x, y) != images[1].get_pixel(x, y))
+        .count();
+    assert!(
+        changed > 5000,
+        "Driver did not update geometry in the viewport"
+    );
+    let path = std::path::Path::new("target/Driver-Editor.uv");
+    app.write_project_copy(path).unwrap();
+    let saved = Studio::read_project(path).unwrap();
+    assert_eq!(saved.graph, app.graph);
+    assert!(saved.has_panel(Editor::Drivers));
+    images[1].save("target/Driver-Editor.png").unwrap();
+}
+
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn parameter_links_capture() {
+    use crate::{Studio, graph::Kind};
+    use eframe::App;
+    use uv3d::parameters::ParameterRef;
+    let state = setup();
+    let ctx = egui::Context::default();
+    crate::ui::style(&ctx);
+    let mut app = Studio {
+        selected: vec![1],
+        gpu: state.adapter.get_info().name,
+        ..Default::default()
+    };
+    app.show_timeline();
+    // Workbench geometry changes here can only come from the link. The
+    // animation itself is on an independent, invisible controller.
+    let g = &mut app.graph;
+    let control = g.add(Kind::Transform(Default::default()), None);
+    let controller = g.get_mut(control).unwrap();
+    controller.visible = false;
+    controller.name = "Pulse".into();
+    controller.position = [245., 0.];
+    let timeline = g.add(Kind::Timeline, None);
+    g.get_mut(timeline).unwrap().position = [245., 240.];
+    for (frame, x) in [(1, 0.12), (63, 0.42), (125, 0.12), (187, 0.42), (250, 0.12)] {
+        g.seek(frame);
+        let Kind::Transform(t) = &mut g.get_mut(control).unwrap().kind else {
+            unreachable!()
+        };
+        t.translation[0] = x;
+        assert!(g.key_node(control, Some("translation_x"), false));
+    }
+    let target = ParameterRef::new(1, "tube_radius");
+    g.bind_parameter(&target, Some(ParameterRef::new(control, "translation_x")))
+        .unwrap();
+    g.bind_parameter(&ParameterRef::new(3, "roughness"), Some(target))
+        .unwrap();
+    let mut images = vec![];
+    for frame in [1, 63] {
+        app.graph.seek(frame);
+        for pass in 0..3 {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(WIDTH as f32, HEIGHT as f32),
+                    )),
+                    ..Default::default()
+                },
+                |ui| app.ui(ui, &mut eframe::Frame::_new_kittest()),
+            );
+            let img = readback(&state, &ctx, output);
+            if pass == 2 {
+                images.push(img);
+            }
+        }
+    }
+    let changed = (100..385)
+        .flat_map(|y| (200..800).map(move |x| (x, y)))
+        .filter(|&(x, y)| images[0].get_pixel(x, y) != images[1].get_pixel(x, y))
+        .count();
+    assert!(changed > 5000, "Linked geometry failed to update");
+    let path = std::path::Path::new("target/Parameter-Links.uv");
+    app.write_project_copy(path).unwrap();
+    let saved = Studio::read_project(path).unwrap();
+    assert_eq!(saved.graph, app.graph);
+    images[1].save("target/Parameter-Links.png").unwrap();
+}
+
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn graph_editor_capture() {
+    use eframe::App;
+    let state = setup();
+    let ctx = egui::Context::default();
+    crate::ui::style(&ctx);
+    let mut app = crate::timeline::tests::graph_editor_example();
+    app.gpu = state.adapter.get_info().name;
+    app.camera.select_engine(workbench::Engine::Eevee);
+    let mut images = vec![];
+    for frame in [25, 49] {
+        app.graph.seek(frame);
+        for pass in 0..3 {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(WIDTH as f32, HEIGHT as f32),
+                    )),
+                    ..Default::default()
+                },
+                |ui| app.ui(ui, &mut eframe::Frame::_new_kittest()),
+            );
+            let img = readback(&state, &ctx, output);
+            if pass == 2 {
+                images.push(img);
+            }
+        }
+    }
+    let changed = (100..385)
+        .flat_map(|y| (200..800).map(move |x| (x, y)))
+        .filter(|&(x, y)| images[0].get_pixel(x, y) != images[1].get_pixel(x, y))
+        .count();
+    assert!(changed > 5000);
+    images[1].save("target/Graph-Editor.png").unwrap();
+    let path = std::path::Path::new("target/Graph-Editor.uv");
+    app.write_project_copy(path).unwrap();
+    let saved = crate::Studio::read_project(path).unwrap();
+    assert_eq!(saved.graph, app.graph);
+    assert!(saved.has_panel(crate::Editor::Curves));
+
+    // Exercise the real key transform preview while rendering the scene.
+    let plot = ctx
+        .read_response(egui::Id::unique("curve plot"))
+        .unwrap()
+        .rect;
+    let mouse = plot.center() + egui::vec2(260., -60.);
+    for (pass, key) in [
+        Some(egui::Key::A),
+        Some(egui::Key::S),
+        Some(egui::Key::X),
+        None,
+        Some(egui::Key::Escape),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut events = vec![egui::Event::PointerMoved(mouse)];
+        if let Some(key) = key {
+            for pressed in [true, false] {
+                events.push(egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+        } else {
+            events.push(egui::Event::Text("0.75".into()));
+        }
+        let output = ctx.run_ui(
+            egui::RawInput {
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(WIDTH as f32, HEIGHT as f32),
+                )),
+                ..Default::default()
+            },
+            |ui| app.ui(ui, &mut eframe::Frame::_new_kittest()),
+        );
+        let img = readback(&state, &ctx, output);
+        if pass == 3 {
+            assert!(app.transforming_keys());
+            assert_ne!(saved.graph, app.graph);
+            img.save("target/Scale-Keys.png").unwrap();
+        }
+    }
+    assert!(!app.transforming_keys());
+    assert_eq!(saved.graph, app.graph);
 }

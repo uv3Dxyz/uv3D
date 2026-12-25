@@ -3,6 +3,7 @@ use super::{
     pick::View,
     snap::{SnapMode, Snapping},
 };
+use crate::keymap::Action as Shortcut;
 use crate::{graph::Orientation, ui::*};
 use eframe::egui::*;
 use glam::Vec3;
@@ -30,7 +31,7 @@ impl Snapping {
             ui,
             at,
             Icon::Magnet,
-            "Toggle snapping  (Shift+Tab)",
+            &Shortcut::Snap.tooltip(ui.ctx(), "Toggle snapping"),
             enabled,
         )
         .clicked()

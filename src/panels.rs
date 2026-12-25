@@ -2,6 +2,7 @@
 mod controls;
 mod layout;
 
+use crate::keymap::Action as Shortcut;
 use crate::{NodeEditor, Studio, Viewport, Workspace, properties, ui::*};
 use eframe::egui::*;
 use layout::Tile;
@@ -9,11 +10,15 @@ pub(crate) use layout::{Editor, Layouts, Pane};
 
 impl Studio {
     pub(crate) fn toggle_timeline(&mut self) {
-        let visible = self.has_panel(Editor::Timeline);
+        self.toggle_animation_panel(Editor::Timeline);
+    }
+
+    pub(crate) fn toggle_animation_panel(&mut self, editor: Editor) {
+        let visible = self.has_panel(editor);
         self.maximized = None;
         let root = &mut self.layouts.roots[self.workspace as usize];
-        let pane = Pane::primary(Editor::Timeline);
-        if let Some(pane) = root.first(|p| p.editor == Editor::Timeline) {
+        let pane = Pane::primary(editor);
+        if let Some(pane) = root.first(|p| p.editor == editor) {
             if !visible {
                 return;
             }
@@ -26,7 +31,11 @@ impl Studio {
             let old = std::mem::replace(root, Tile::Leaf(pane));
             *root = Tile::Split {
                 axis: layout::Axis::Y,
-                fraction: Some(0.695),
+                fraction: Some(if editor == Editor::Timeline {
+                    0.695
+                } else {
+                    0.56
+                }),
                 children: Box::new([old, Tile::Leaf(pane)]),
             };
             if !root.valid(0) {
@@ -65,13 +74,13 @@ impl Studio {
             .into_iter()
             .find(|&w| self.layouts.root(w).has(Editor::Viewport))
             .unwrap_or(Workspace::Viewport);
-        if !self.has_panel(Editor::Viewport) {
-            let from = if self.has_panel(Editor::Nodes) {
-                Editor::Nodes
-            } else {
-                Editor::Properties
-            };
-            self.change_editor(Pane::primary(from), Editor::Viewport);
+        if !self.has_panel(Editor::Viewport)
+            && let Some(from) = self
+                .root()
+                .first(|p| p.editor == Editor::Nodes)
+                .or_else(|| self.root().first(|_| true))
+        {
+            self.change_editor(from, Editor::Viewport);
         }
     }
 
@@ -102,8 +111,12 @@ impl Studio {
                 .find(|&w| self.layouts.root(w).has(Editor::Nodes))
             {
                 self.workspace = workspace;
-            } else {
-                self.change_editor(Pane::primary(Editor::Properties), Editor::Nodes);
+            } else if let Some(from) = self
+                .root()
+                .first(|p| p.editor == Editor::Properties)
+                .or_else(|| self.root().first(|_| true))
+            {
+                self.change_editor(from, Editor::Nodes);
             }
         }
     }
@@ -121,13 +134,22 @@ impl Studio {
         }
     }
 
-    pub(crate) fn over_timeline(&self, ui: &Ui) -> bool {
+    pub(crate) fn over_animation(&self, ui: &Ui, editor: Editor) -> bool {
         self.root().any(|p| {
             self.maximized.is_none_or(|visible| visible == p)
-                && p.editor == Editor::Timeline
+                && p.editor == editor
                 && ui
                     .ctx()
-                    .read_response(panel_id(p.slot, "timeline"))
+                    .read_response(panel_id(
+                        p.slot,
+                        if editor == Editor::Timeline {
+                            "timeline"
+                        } else if editor == Editor::Drivers {
+                            "driver editor"
+                        } else {
+                            "graph editor"
+                        },
+                    ))
                     .is_some_and(|r| {
                         let mut rect = r.rect;
                         rect.min.y -= HEADER_H;
@@ -196,7 +218,7 @@ impl Studio {
                     material.split_view(from.slot, pane.slot);
                 }
             }
-            Editor::Properties | Editor::Timeline => (),
+            Editor::Properties | Editor::Timeline | Editor::Curves | Editor::Drivers => (),
         }
     }
 
@@ -231,7 +253,14 @@ impl Studio {
                     self.editor.grid = grid;
                 }
             }
-            Editor::Properties | Editor::Timeline => (),
+            Editor::Properties | Editor::Timeline | Editor::Curves => (),
+            Editor::Drivers => {
+                if let Some(view) = self.driver_editors.remove(&removed.slot)
+                    && pane.slot == 0
+                {
+                    self.driver_editors.insert(0, view);
+                }
+            }
         }
     }
 
@@ -308,7 +337,8 @@ impl Studio {
         if ui.is_enabled()
             && !ui.ctx().egui_wants_keyboard_input()
             && !Popup::is_any_open(ui.ctx())
-            && ui.input(|i| !i.pointer.any_down() && pressed_once(i, Key::Space, Modifiers::CTRL))
+            && ui.input(|i| !i.pointer.any_down())
+            && Shortcut::Maximize.take(ui.ctx())
         {
             self.maximized = if self.maximized.is_some() {
                 None
@@ -342,7 +372,9 @@ impl Studio {
                                 .unwrap_or(&self.editor)
                                 .placing()
                     }
-                    Editor::Properties | Editor::Timeline => false,
+                    Editor::Properties | Editor::Timeline | Editor::Curves | Editor::Drivers => {
+                        false
+                    }
                 }
         }) {
             geometry = Tile::Leaf(owner).geometry(area, legacy);
@@ -377,12 +409,18 @@ impl Studio {
         let has_props = visible(Editor::Properties);
         let has_view = visible(Editor::Viewport);
         // Evaluate graph edits before drawing the views, regardless of docking order.
+        let mut switch = None;
         for kind in [
             Editor::Timeline,
+            Editor::Curves,
+            Editor::Drivers,
             Editor::Nodes,
             Editor::Properties,
             Editor::Viewport,
         ] {
+            if kind == Editor::Viewport {
+                self.graph.refresh_parameters();
+            }
             for &(pane, rect) in &geometry.panes {
                 if pane.editor != kind || rect.width() < 1. || rect.height() < 1. {
                     continue;
@@ -408,6 +446,8 @@ impl Studio {
                 }
                 match kind {
                     Editor::Timeline => self.timeline_panel(&mut child, rect, pane.slot),
+                    Editor::Curves => self.graph_editor(&mut child, rect, pane.slot),
+                    Editor::Drivers => self.driver_editor(&mut child, rect, pane.slot),
                     Editor::Nodes if self.material_editor.is_some() => {
                         self.material_panel(&mut child, rect, pane, !has_props);
                     }
@@ -426,10 +466,34 @@ impl Studio {
                     ),
                     Editor::Viewport => self.viewport(&mut child, rect, pane.slot),
                 }
+                if matches!(kind, Editor::Curves | Editor::Timeline) {
+                    let (other, tip) = if kind == Editor::Timeline {
+                        (Editor::Curves, "Switch to Graph Editor")
+                    } else {
+                        (Editor::Timeline, "Switch to Timeline")
+                    };
+                    if tool(
+                        &child,
+                        rect.right_top() + vec2(-24., HEADER_H / 2.),
+                        other.icon(),
+                        tip,
+                        false,
+                    )
+                    .clicked()
+                    {
+                        switch = Some((pane, other));
+                    }
+                }
                 if ui.rect_contains_pointer(rect) {
                     hint = match kind {
+                        Editor::Drivers => Some(
+                            "Enter  Apply expression     •     Drag plot  Scrub frames     •     Space  Play / Pause     •     Shift+F7  Toggle Driver Editor",
+                        ),
+                        Editor::Curves => Some(
+                            "G  Move keys     •     S  Scale keys     •     X / Y  Axis     •     Ctrl + Click  Insert     •     Shift + Drag  Copy     •     Home  Fit",
+                        ),
                         Editor::Timeline => Some(
-                            "Space  Play / Pause     •     I  Insert key     •     Drag keys to move     •     Scroll  Zoom     •     MMB  Pan",
+                            "G  Move keys     •     S  Scale around playhead     •     Space  Play / Pause     •     I  Insert key     •     Scroll  Zoom     •     MMB  Pan",
                         ),
                         Editor::Nodes if self.material_editor.is_some() => Some(
                             "Tab or right-click  Add     •     Drag sockets to link     •     Ctrl + Right drag  Cut wires     •     F  Frame     •     Esc  Back",
@@ -470,6 +534,22 @@ impl Studio {
         } else {
             controls.show(self, ui, area, &geometry, legacy)
         };
+        if let Some((pane, other)) = switch {
+            let maximized = self.maximized.take().is_some();
+            let slot = if self.has_panel(other) {
+                self.layouts.free_slot(other)
+            } else {
+                0
+            };
+            self.change_editor(pane, other);
+            if maximized {
+                self.maximized = Some(Pane {
+                    editor: other,
+                    slot,
+                });
+            }
+            ui.ctx().request_repaint();
+        }
         if self.maximized.is_none() && !self.has_panel(Editor::Nodes) {
             self.material_editor = None;
         }

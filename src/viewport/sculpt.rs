@@ -3,6 +3,7 @@ use super::{
     paint::{self, Adjustment, Brush, BrushKind, Dab, Mirrors},
     pick::{Picker, View},
 };
+use crate::keymap::Action as Shortcut;
 mod cache;
 mod deform;
 mod display;
@@ -1073,11 +1074,11 @@ impl Objects {
             && !ctx.egui_wants_keyboard_input()
         {
             brush.shortcuts(ctx);
-            if ctx.input(|i| pressed_once(i, Key::M, Modifiers::NONE)) {
+            if Shortcut::Mask.take(ctx) {
                 brush.kind = BrushKind::Mask;
                 brush.tip.mask_mode = masking::MaskMode::Brush;
             }
-            let clear = ctx.input(|i| pressed_once(i, Key::M, Modifiers::ALT));
+            let clear = Shortcut::ClearMask.take(ctx);
             let invert = matches!(
                 SelectionCommand::shortcut(ctx),
                 Some(SelectionCommand::Invert)

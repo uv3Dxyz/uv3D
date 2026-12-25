@@ -1,4 +1,5 @@
 use super::*;
+use crate::keymap::Action as Shortcut;
 use buttons::diamond;
 use std::collections::{BTreeSet, HashSet};
 
@@ -8,6 +9,7 @@ const RULER: f32 = 26.;
 #[derive(Default, Clone)]
 struct View {
     zoom: f32,
+    box_start: Option<Pos2>,
     pan: f32,
     scroll: f32,
     collapsed: HashSet<NodeId>,
@@ -37,17 +39,22 @@ impl Scale {
     }
 }
 
-fn transport(ui: &mut Ui, at: Pos2, index: i32, playing: bool) -> bool {
-    let tip = match index {
-        -3 => "First frame    Shift+Left",
-        -2 => "Previous keyframe    Down",
-        -1 | 1 if playing => "Pause    Space",
-        -1 => "Play backward    Shift+Space",
-        1 => "Play    Space",
-        2 => "Next keyframe    Up",
-        _ => "Last frame    Shift+Right",
+pub(super) fn transport(ui: &mut Ui, at: Pos2, index: i32, playing: bool) -> bool {
+    let (label, key) = match index {
+        -3 => ("First frame", Shortcut::FirstFrame),
+        -2 => ("Previous keyframe", Shortcut::PrevKey),
+        -1 | 1 if playing => ("Pause", Shortcut::Play),
+        -1 => ("Play backward", Shortcut::Reverse),
+        1 => ("Play", Shortcut::Play),
+        2 => ("Next keyframe", Shortcut::NextKey),
+        _ => ("Last frame", Shortcut::LastFrame),
     };
-    let r = hit(ui, Rect::from_center_size(at, vec2(27., 26.)), tip);
+    let tip = key.tooltip(ui.ctx(), label);
+    let r = hit(
+        ui,
+        Rect::from_center_size(at, vec2(27., 26.)),
+        ("transport", index),
+    );
     let p = ui.painter();
     let mut col = highlight(p, &r, index.abs() == 1 && playing);
     if index.abs() == 1 {
@@ -79,23 +86,24 @@ fn transport(ui: &mut Ui, at: Pos2, index: i32, playing: bool) -> bool {
     r.on_hover_text(tip).clicked()
 }
 
-fn interpolation_label(mode: Interpolation) -> &'static str {
+pub(super) fn interpolation_label(mode: Interpolation) -> &'static str {
     match mode {
         Interpolation::Smooth => "Smooth",
+        Interpolation::Bezier => "Bézier",
         Interpolation::Linear => "Linear",
         Interpolation::Constant => "Constant",
     }
 }
 
 impl Studio {
-    fn interpolation_control(&mut self, ui: &mut Ui) {
-        let selected = self.playback.selection.as_ref();
+    pub(super) fn interpolation_control(&mut self, ui: &mut Ui) -> Response {
+        let selected = self.playback.selection.active.as_ref();
         let mut mode = selected
             .and_then(|m| {
                 let track = self
                     .graph
                     .get(m.node)?
-                    .tracks
+                    .editor_tracks(self.graph.timeline)
                     .iter()
                     .find(|t| m.includes(t))?;
                 Some(track.keys[track.index(m.frame).ok()?].interpolation)
@@ -106,6 +114,7 @@ impl Studio {
             .selected_text(interpolation_label(mode))
             .show_ui(ui, |ui| {
                 for option in [
+                    Interpolation::Bezier,
                     Interpolation::Smooth,
                     Interpolation::Linear,
                     Interpolation::Constant,
@@ -115,29 +124,80 @@ impl Studio {
                         .clicked()
                     {
                         self.graph.timeline.interpolation = option;
-                        if let Some(mark) = selected
-                            && let Some(n) = self.graph.get_mut(mark.node)
-                        {
-                            for track in n.tracks.iter_mut().filter(|t| mark.includes(t)) {
-                                let i = track.index(mark.frame).unwrap();
-                                track.keys[i].interpolation = option;
-                            }
-                            self.graph.seek(self.graph.timeline.frame);
-                        }
+                        self.playback
+                            .selection
+                            .set_interpolation(&mut self.graph, option);
                     }
                 }
             })
             .response
-            .on_hover_text("Interpolation after the selected key and for new keys");
+            .on_hover_text("Interpolation after selected keys and for new keys")
+    }
+
+    fn timeline_picker(&mut self, ui: &mut Ui, view: &mut View) {
+        let Some(current) = self.graph.timeline.editing_id() else {
+            return;
+        };
+        let Some(node) = self.graph.get(current) else {
+            return;
+        };
+        let name = &node.name;
+        let mut choice = current;
+        ui.weak("Edit");
+        ComboBox::from_id_salt("timeline editor")
+            .selected_text(name)
+            .width(130.)
+            .truncate()
+            .show_ui(ui, |ui| {
+                for node in self.graph.timelines() {
+                    ui.selectable_value(&mut choice, node.id, &node.name);
+                }
+            })
+            .response
+            .on_hover_text(format!("Edit keys and curves for {name}"));
+        if choice != current && self.graph.select_editor_timeline(choice) {
+            self.playback.clear_editor_selection();
+            view.scroll = 0.;
+            ui.ctx().request_repaint();
+        }
+        let preview = self
+            .graph
+            .timeline
+            .active_id()
+            .and_then(|id| self.graph.get(id));
+        let name = preview.map_or("Base pose", |n| n.name.as_str());
+        let (icon, color) = if preview.is_some() {
+            (Icon::Eye, MINT)
+        } else {
+            (Icon::Hidden, MUTED)
+        };
+        ui.separator();
+        let (_, eye) = ui.allocate_space(vec2(17., 20.));
+        icon.draw(ui.painter(), eye.center(), 16., color);
+        ui.weak("Viewport");
+        ui.add_sized(
+            vec2(102., 22.),
+            Label::new(RichText::new(name).color(color)).truncate(),
+        )
+        .on_hover_text(format!(
+            "Viewport  ·  {name}\nUse a Timeline node’s eye to change the preview"
+        ));
+        ui.separator();
     }
 
     fn time_header(&mut self, ui: &mut Ui, area: Rect, view: &mut View) {
-        let head = header(ui, area, Icon::Timeline, "Timeline");
+        let picker = self.graph.timeline.source != Source::Project;
+        let head = header(
+            ui,
+            area,
+            Icon::Timeline,
+            if picker { "" } else { "Timeline" },
+        );
         let mut bar = ui.new_child(
             UiBuilder::new()
                 .max_rect(Rect::from_min_max(
-                    head.min + vec2(119., 4.),
-                    head.max - vec2(12., 4.),
+                    head.min + vec2(if picker { 44. } else { 119. }, 4.),
+                    head.max - vec2(45., 4.),
                 ))
                 .layout(Layout::left_to_right(Align::Center)),
         );
@@ -147,6 +207,9 @@ impl Studio {
         ScrollArea::horizontal()
             .scroll_bar_visibility(scroll_area::ScrollBarVisibility::AlwaysHidden)
             .show(&mut bar, |ui| {
+                if picker {
+                    self.timeline_picker(ui, view);
+                }
                 let t = self.graph.timeline;
                 let (_, row) = ui.allocate_space(vec2(171., 27.));
                 for (j, i) in [-3, -2, -1, 1, 2, 3].into_iter().enumerate() {
@@ -182,41 +245,43 @@ impl Studio {
                     self.jump(frame);
                 }
                 ui.separator();
-                let (_, buttons) = ui.allocate_space(vec2(60., 27.));
-                let at = buttons.center() - vec2(15., 0.);
-                let r = hit(
-                    ui,
-                    Rect::from_center_size(at, vec2(28., 26.)),
-                    "key selection",
-                );
-                let c = highlight(ui.painter(), &r, false);
-                diamond(
-                    ui.painter(),
-                    at,
-                    6.,
-                    Color32::TRANSPARENT,
-                    if r.hovered() { c } else { GOLD },
-                );
-                if r.on_hover_text("Insert keys on selected nodes    I")
-                    .clicked()
-                {
-                    self.key_selected(false);
-                }
-                let at = at + vec2(30., 0.);
-                let r = hit(ui, Rect::from_center_size(at, vec2(28., 26.)), "auto key");
-                let c = highlight(ui.painter(), &r, t.auto_key);
-                let red = Color32::from_rgb(255, 97, 111);
-                ui.painter().circle_stroke(
-                    at,
-                    6.6,
-                    Stroke::new(1.5, if t.auto_key { red } else { c }),
-                );
-                ui.painter()
-                    .circle_filled(at, 3.8, if t.auto_key { red } else { MUTED });
-                if r.on_hover_text("Auto Key    Record changes to supported properties")
-                    .clicked()
-                {
-                    self.graph.timeline.auto_key = !t.auto_key;
+                if !t.muted() {
+                    let (_, buttons) = ui.allocate_space(vec2(60., 27.));
+                    let at = buttons.center() - vec2(15., 0.);
+                    let r = hit(
+                        ui,
+                        Rect::from_center_size(at, vec2(28., 26.)),
+                        "key selection",
+                    );
+                    let c = highlight(ui.painter(), &r, false);
+                    diamond(
+                        ui.painter(),
+                        at,
+                        6.,
+                        Color32::TRANSPARENT,
+                        if r.hovered() { c } else { GOLD },
+                    );
+                    if r.on_hover_text("Insert keys on selected nodes    I")
+                        .clicked()
+                    {
+                        self.key_selected(false);
+                    }
+                    let at = at + vec2(30., 0.);
+                    let r = hit(ui, Rect::from_center_size(at, vec2(28., 26.)), "auto key");
+                    let c = highlight(ui.painter(), &r, t.auto_key);
+                    let red = Color32::from_rgb(255, 97, 111);
+                    ui.painter().circle_stroke(
+                        at,
+                        6.6,
+                        Stroke::new(1.5, if t.auto_key { red } else { c }),
+                    );
+                    ui.painter()
+                        .circle_filled(at, 3.8, if t.auto_key { red } else { MUTED });
+                    if r.on_hover_text("Auto Key    Record changes to supported properties")
+                        .clicked()
+                    {
+                        self.graph.timeline.auto_key = !t.auto_key;
+                    }
                 }
                 ui.toggle_value(&mut self.graph.timeline.looping, "Loop")
                     .on_hover_text("Loop playback");
@@ -232,7 +297,8 @@ impl Studio {
                 )
                 .on_hover_text("Frames per second");
                 ui.separator();
-                self.interpolation_control(ui);
+                let _ = self.interpolation_control(ui);
+                self.key_clipboard_controls(ui);
                 let (_, r) = ui.allocate_space(vec2(32., 28.));
                 if tool(
                     ui,
@@ -256,12 +322,12 @@ struct Row<'a> {
     y: f32,
 }
 impl Row<'_> {
-    fn frames(&self) -> BTreeSet<i32> {
+    fn frames(&self, clock: Timeline) -> BTreeSet<i32> {
         if let Some(t) = self.track {
             t.keys.iter().map(|k| k.frame).collect()
         } else {
             self.node
-                .tracks
+                .editor_tracks(clock)
                 .iter()
                 .flat_map(|t| t.keys.iter().map(|k| k.frame))
                 .collect()
@@ -356,6 +422,7 @@ fn playhead(p: &Painter, plot: Rect, s: Scale, frame: i32) {
 
 impl Studio {
     pub(crate) fn timeline_panel(&mut self, ui: &mut Ui, area: Rect, slot: u32) {
+        self.select_all_shortcut(ui, area, |_, _| true);
         let id = panel_id(slot, "timeline");
         let mut v = ui.data_mut(|d| {
             d.get_temp::<View>(id).unwrap_or_else(|| View {
@@ -384,7 +451,7 @@ impl Studio {
                 v.pan = offset - (offset - v.pan) * zoom / v.zoom + scroll.x;
                 v.zoom = zoom;
             }
-            if !ui.ctx().egui_wants_keyboard_input() && ui.input(|i| i.key_pressed(Key::Home)) {
+            if !ui.ctx().egui_wants_keyboard_input() && Shortcut::FitTimeline.take(ui.ctx()) {
                 v.pan = 0.;
                 v.zoom = 1.;
                 v.scroll = 0.;
@@ -398,13 +465,16 @@ impl Studio {
         v.pan = v.pan.clamp(-bound, plot.width());
         let t = self.graph.timeline;
         let s = Scale::new(plot, t, &v);
+        self.begin_key_transform(ui, area, false, |p| {
+            [f64::from(p.x - s.x) / f64::from(s.pixels), 0.]
+        });
         let top = plot.top() + RULER;
         let tracks = Rect::from_min_max(pos2(area.left(), top), area.max);
         let nodes: Vec<_> = self
             .graph
             .nodes
             .iter()
-            .filter(|n| !n.tracks.is_empty())
+            .filter(|n| !n.editor_tracks(t).is_empty())
             .collect();
         let count: usize = nodes
             .iter()
@@ -412,7 +482,7 @@ impl Studio {
                 1 + if v.collapsed.contains(&n.id) {
                     0
                 } else {
-                    n.tracks.len()
+                    n.editor_tracks(t).len()
                 }
             })
             .sum();
@@ -456,7 +526,7 @@ impl Studio {
             });
             y += ROW;
             if !v.collapsed.contains(&node.id) {
-                for track in &node.tracks {
+                for track in node.editor_tracks(t) {
                     rows.push(Row {
                         node,
                         track: Some(track),
@@ -475,6 +545,12 @@ impl Studio {
         };
         let mut picked = None;
         let mut channel = None;
+        let shift = ui.input(|i| i.modifiers.shift);
+        let released = response.drag_stopped_by(PointerButton::Primary);
+        let marquee = v
+            .box_start
+            .zip(pointer)
+            .map(|(start, end)| Rect::from_two_pos(start, end).intersect(tracks.intersect(plot)));
         if rows.is_empty() {
             labels.text(
                 pos2(sidebar.left() + 12., top + ROW),
@@ -483,7 +559,9 @@ impl Studio {
                 FontId::proportional(13.),
                 MUTED,
             );
-            let msg = if plot.width() > 455. {
+            let msg = if self.graph.timeline.muted() {
+                "Show a timeline in the viewport to record new keys"
+            } else if plot.width() > 455. {
                 "Select a node and press I, or click a diamond in Node Properties"
             } else {
                 "Press I to insert keys"
@@ -528,7 +606,14 @@ impl Studio {
                 let target = track
                     .target()
                     .and_then(|id| self.graph.get(id))
-                    .map(|n| format!("Weight · {}", n.name));
+                    .map(|n| format!("Weight · {}", n.name))
+                    .or_else(|| {
+                        row.node
+                            .keyable()
+                            .into_iter()
+                            .find(|c| c.path == track.path)
+                            .map(|c| c.label)
+                    });
                 label(
                     &labels,
                     pos2(area.left() + 32., y),
@@ -566,7 +651,7 @@ impl Studio {
                 }
             }
             let mut closest = 8.;
-            for frame in row.frames() {
+            for frame in row.frames(t) {
                 let x = s.pos(frame);
                 if x < plot.left() - 8. || x > plot.right() + 8. {
                     continue;
@@ -578,13 +663,18 @@ impl Studio {
                     picked = Some(row.mark(frame));
                     closest = (x - pos.x).abs();
                 }
-                let selected = self.playback.selection.as_ref().is_some_and(|m| {
-                    m.node == row.node.id
-                        && m.frame == frame
-                        && (m.path.is_none()
-                            || m.path.as_deref() == row.track.map(|t| t.path.as_str()))
-                });
                 let center = pos2(x, y);
+                let in_box = marquee.is_some_and(|r| r.contains(center));
+                if in_box && released {
+                    self.playback
+                        .selection
+                        .add(&self.graph, row.mark(frame), false);
+                }
+                let selected = self.playback.selection.contains(
+                    row.node.id,
+                    row.track.map(|t| t.path.as_str()),
+                    frame,
+                );
                 let hot = hovered && pointer.is_some_and(|pos| pos.distance(center) < 8.);
                 if hot {
                     ui.ctx().set_cursor_icon(CursorIcon::Grab);
@@ -592,7 +682,7 @@ impl Studio {
                 let radius = if group { 6.5 } else { 5. };
                 let fill = if hot {
                     TEXT
-                } else if selected {
+                } else if selected || in_box {
                     GOLD
                 } else if group {
                     PURPLE
@@ -601,11 +691,29 @@ impl Studio {
                 };
                 diamond(&keys, center, radius, fill, BORDER);
                 if let Some(drag) = &self.playback.drag
-                    && drag.mark == row.mark(frame)
+                    && selected
                 {
-                    diamond(&keys, pos2(s.pos(drag.to), y), radius + 1., GOLD, TEXT);
+                    diamond(
+                        &keys,
+                        pos2(s.pos(frame + drag.to - drag.mark.frame), y),
+                        radius + 1.,
+                        GOLD,
+                        TEXT,
+                    );
                 }
             }
+        }
+        if let Some(r) = marquee {
+            keys.rect(
+                r,
+                1,
+                Color32::from_rgba_unmultiplied(133, 111, 240, 32),
+                Stroke::new(1., PURPLE),
+                StrokeKind::Inside,
+            );
+        }
+        if released || !ui.input(|i| i.pointer.primary_down()) {
+            v.box_start = None;
         }
         if height > tracks.height() {
             let h = tracks.height();
@@ -622,23 +730,44 @@ impl Studio {
         let started = response.drag_started_by(PointerButton::Primary);
         if let Some(id) = channel {
             self.selected = vec![id];
-            self.playback.selection = None;
+            self.playback.selection.clear();
         } else if let Some(mark) = picked {
             self.jump(mark.frame);
             self.selected = vec![mark.node];
-            self.playback.selection = Some(mark.clone());
+            if started
+                && self
+                    .playback
+                    .selection
+                    .contains(mark.node, mark.path.as_deref(), mark.frame)
+            {
+                self.playback.selection.active = Some(mark.clone());
+            } else if shift && !started {
+                self.playback.selection.add(&self.graph, mark.clone(), true);
+            } else {
+                self.select_key(Some(mark.clone()));
+            }
             if started {
                 self.playback.drag = Some(Drag {
                     to: mark.frame,
                     mark,
-                    copy: ui.input(|i| i.modifiers.shift),
+                    copy: shift,
                 });
             }
         } else if let Some(pos) = origin
             && plot.contains(pos)
         {
-            self.playback.selection = None;
-            self.jump(s.frame(pos.x));
+            if started && tracks.contains(pos) {
+                self.playback.started = None;
+                if !shift {
+                    self.playback.selection.clear();
+                }
+                v.box_start = Some(pos);
+            } else {
+                if tracks.contains(pos) && !shift {
+                    self.playback.selection.clear();
+                }
+                self.jump(s.frame(pos.x));
+            }
         }
         if response.dragged_by(PointerButton::Primary)
             && let Some(pos) = response.interact_pointer_pos()
@@ -646,21 +775,14 @@ impl Studio {
             if let Some(drag) = &mut self.playback.drag {
                 ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
                 drag.to = s.frame(pos.x);
-            } else if ui.input(|i| i.pointer.press_origin().is_some_and(|o| plot.contains(o))) {
+            } else if v.box_start.is_none()
+                && ui.input(|i| i.pointer.press_origin().is_some_and(|o| plot.contains(o)))
+            {
                 self.jump(s.frame(pos.x));
             }
         }
-        if response.drag_stopped_by(PointerButton::Primary)
-            && let Some(drag) = self.playback.drag.take()
-        {
-            if drag.to != drag.mark.frame
-                && self.graph.edit_mark(&drag.mark, Some(drag.to), drag.copy)
-            {
-                self.playback.selection = Some(Mark {
-                    frame: drag.to,
-                    ..drag.mark
-                });
-            }
+        if released && let Some(drag) = self.playback.drag.take() {
+            self.move_keys(drag);
             ui.ctx().request_repaint();
         }
         if origin.is_some() {

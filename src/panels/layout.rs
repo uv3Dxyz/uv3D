@@ -13,14 +13,20 @@ pub(crate) enum Editor {
     Nodes,
     Properties,
     Timeline,
+    #[serde(rename = "GraphEditor")]
+    Curves,
+    #[serde(rename = "DriverEditor")]
+    Drivers,
 }
 
 impl Editor {
-    pub(super) const ALL: [Self; 4] = [
+    pub(super) const ALL: [Self; 6] = [
         Self::Viewport,
         Self::Nodes,
         Self::Properties,
         Self::Timeline,
+        Self::Curves,
+        Self::Drivers,
     ];
 
     pub(super) fn title(self) -> &'static str {
@@ -29,6 +35,8 @@ impl Editor {
             Self::Nodes => "Node Editor",
             Self::Properties => "Node Properties",
             Self::Timeline => "Timeline",
+            Self::Curves => "Graph Editor",
+            Self::Drivers => "Driver Editor",
         }
     }
 
@@ -38,6 +46,8 @@ impl Editor {
             Self::Nodes => Icon::Graph,
             Self::Properties => Icon::Sliders,
             Self::Timeline => Icon::Timeline,
+            Self::Curves => Icon::Curves,
+            Self::Drivers => Icon::Math,
         }
     }
 
@@ -46,6 +56,8 @@ impl Editor {
             Self::Viewport => vec2(360., 250.),
             Self::Nodes | Self::Properties => vec2(310., 180.),
             Self::Timeline => vec2(310., 126.),
+            Self::Curves => vec2(380., 205.),
+            Self::Drivers => vec2(390., 214.),
         }
     }
 }
@@ -161,10 +173,12 @@ impl Layouts {
                 return Err("Unexpected node editor.");
             }
         }
-        if copies
-            .iter()
-            .any(|p| !matches!(p.editor, Editor::Properties | Editor::Timeline))
-        {
+        if copies.iter().any(|p| {
+            !matches!(
+                p.editor,
+                Editor::Properties | Editor::Timeline | Editor::Curves | Editor::Drivers
+            )
+        }) {
             return Err("Missing panel view.");
         }
         Ok(())

@@ -1,16 +1,20 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod addons;
 mod attribute_file;
 mod curve;
+mod driver_editor;
 mod files;
 mod geometry;
 mod graph;
+mod keymap;
 mod material;
 mod mesh_tools;
 mod modeling;
 mod nodes;
 mod obj;
 mod panels;
+mod parameter;
 mod project;
 #[cfg(windows)]
 mod project_files;
@@ -22,6 +26,7 @@ mod timeline;
 mod ui;
 mod viewport;
 
+use crate::keymap::Action as Shortcut;
 use eframe::{
     egui::{self, *},
     egui_wgpu,
@@ -70,6 +75,8 @@ fn main() -> eframe::Result {
             eprintln!("uv3D running on {:?} – {}", gpu.backend, gpu.name);
             renderer::install(state);
             ui::style(&cc.egui_ctx);
+            keymap::startup(&cc.egui_ctx);
+            addons::startup(&cc.egui_ctx);
             let mut studio = Studio {
                 project: ProjectSession::desktop(),
                 gpu: gpu.name,
@@ -95,7 +102,11 @@ enum Workspace {
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct Studio {
     #[serde(skip)]
+    driver_editors: std::collections::BTreeMap<u32, driver_editor::View>,
+    #[serde(skip)]
     playback: timeline::Playback,
+    #[serde(skip)]
+    key_clipboard: timeline::KeyClipboard,
     #[serde(skip)]
     material_editor: Option<material::Editor>,
     #[serde(skip)]
@@ -241,10 +252,10 @@ impl Studio {
         let mut action = None;
         menu(143., 40., "File").show(|ui| {
             for (name, shortcut, command) in [
-                ("New Project", "Ctrl+N", ProjectAction::New),
-                ("Open Project…", "Ctrl+O", ProjectAction::Open),
+                ("New Project", Shortcut::NewProject, ProjectAction::New),
+                ("Open Project…", Shortcut::OpenProject, ProjectAction::Open),
             ] {
-                if ui.add(Button::new(name).shortcut_text(shortcut)).clicked() {
+                if shortcut.menu(ui, Button::new(name), true) {
                     action = Some(command);
                     ui.close();
                 }
@@ -258,12 +269,16 @@ impl Studio {
                 ui.close();
             }
             self.exchange_menu(ui);
+            if Shortcut::Addons.menu(ui, Button::new("Add-ons…"), true) {
+                addons::open(ui.ctx());
+                ui.close();
+            }
             ui.separator();
             for (name, shortcut, command) in [
-                ("Save", "Ctrl+S", ProjectAction::Save),
-                ("Save As…", "Ctrl+Shift+S", ProjectAction::SaveAs),
+                ("Save", Shortcut::Save, ProjectAction::Save),
+                ("Save As…", Shortcut::SaveAs, ProjectAction::SaveAs),
             ] {
-                if ui.add(Button::new(name).shortcut_text(shortcut)).clicked() {
+                if shortcut.menu(ui, Button::new(name), true) {
                     action = Some(command);
                     ui.close();
                 }
@@ -279,6 +294,8 @@ impl Studio {
             ui.separator();
             if ui.button("Reset demo scene").clicked() {
                 self.graph = Graph::default();
+                self.playback = Default::default();
+                self.key_clipboard = Default::default();
                 self.camera = Viewport::default();
                 self.reset_extra_cameras();
                 self.objects = Objects::default();
@@ -287,6 +304,8 @@ impl Studio {
             }
             if ui.button("Clear graph").clicked() {
                 self.graph.clear();
+                self.playback = Default::default();
+                self.key_clipboard = Default::default();
                 self.selected.clear();
                 self.reset_node_views();
             }
@@ -297,54 +316,49 @@ impl Studio {
             }
         });
         menu(244., 44., "Edit").show(|ui| {
-            if ui
-                .add_enabled(
-                    self.history.has_undo(&self.graph),
-                    Button::new("Undo     Ctrl+Z"),
-                )
-                .clicked()
-            {
+            if Shortcut::Undo.menu(ui, Button::new("Undo"), self.history.has_undo(&self.graph)) {
                 self.history_step(false);
             }
-            if ui
-                .add_enabled(
-                    self.history.has_redo(&self.graph),
-                    Button::new("Redo     Ctrl+Y"),
-                )
-                .clicked()
-            {
+            if Shortcut::Redo.menu(ui, Button::new("Redo"), self.history.has_redo(&self.graph)) {
                 self.history_step(true);
             }
             ui.separator();
-            if ui
-                .add_enabled(
-                    self.has_panel(Editor::Nodes) && self.has_selected_nodes(),
-                    Button::new("Duplicate selection     Shift+D"),
-                )
-                .clicked()
-            {
+            if Shortcut::Duplicate.menu(
+                ui,
+                Button::new("Duplicate selection"),
+                self.has_panel(Editor::Nodes) && self.has_selected_nodes(),
+            ) {
                 self.duplicate_nodes(ui);
             }
-            if ui
-                .add_enabled(
-                    self.has_selected_nodes(),
-                    Button::new("Delete selection     Del"),
-                )
-                .clicked()
-            {
+            if Shortcut::Delete.menu(
+                ui,
+                Button::new("Delete selection"),
+                self.has_selected_nodes(),
+            ) {
                 self.delete();
+            }
+            ui.separator();
+            if Shortcut::Preferences.menu(ui, Button::new("Keymap…"), true) {
+                keymap::open(ui.ctx());
+                ui.close();
             }
         });
         menu(292., 50., "View").show(|ui| {
-            if ui.selectable_label(self.has_panel(Editor::Timeline), "Timeline").clicked() {
-                self.toggle_timeline();
-                ui.close();
+            for (panel, name, key) in [
+                (Editor::Drivers, "Driver Editor", Shortcut::ShowDrivers),
+                (Editor::Curves, "Graph Editor", Shortcut::ShowGraph),
+                (Editor::Timeline, "Timeline", Shortcut::ShowTimeline),
+            ] {
+                if key.menu(ui, Button::selectable(self.has_panel(panel), name), true) {
+                    self.toggle_animation_panel(panel);
+                    ui.close();
+                }
             }
-            if ui.button("Reset camera").clicked() {
+            if Shortcut::ResetCamera.menu(ui, Button::new("Reset camera"), true) {
                 self.camera = Viewport::default();
                 self.reset_extra_cameras();
             }
-            if ui.button("Reset panel layout").clicked() {
+            if Shortcut::ResetLayout.menu(ui, Button::new("Reset panel layout"), true) {
                 self.reset_layout();
             }
             if let Some(mut surface)=frame.wgpu_surface_config() {
@@ -399,7 +413,7 @@ impl Studio {
             ui,
             rect.right_center() - vec2(139., 0.),
             Icon::Timeline,
-            "Toggle timeline",
+            &Shortcut::ShowTimeline.tooltip(ui.ctx(), "Toggle timeline"),
             self.has_panel(Editor::Timeline),
         )
         .clicked()
@@ -411,20 +425,20 @@ impl Studio {
                 false,
                 Icon::Undo,
                 101.,
-                "Undo  (Ctrl+Z)",
+                Shortcut::Undo.tooltip(ui.ctx(), "Undo"),
                 self.history.has_undo(&self.graph),
             ),
             (
                 true,
                 Icon::Redo,
                 67.,
-                "Redo  (Ctrl+Y)",
+                Shortcut::Redo.tooltip(ui.ctx(), "Redo"),
                 self.history.has_redo(&self.graph),
             ),
         ] {
             let at = rect.right_center() - vec2(dx, 0.);
             if enabled {
-                if tool(ui, at, icon, title, false).clicked() {
+                if tool(ui, at, icon, &title, false).clicked() {
                     self.history_step(redo);
                 }
             } else {
@@ -456,6 +470,11 @@ impl Studio {
             .cut_hint()
             .or_else(|| self.extra_editors.values().find_map(NodeEditor::cut_hint))
             .or_else(|| self.objects.hint());
+        let key = |action: Shortcut| {
+            let s = action.hint(ui.ctx());
+            if s.is_empty() { "–".to_owned() } else { s }
+        };
+        let selection_hint = self.objects.selection.status(ui.ctx());
         let hints = if let Some(hint) = operation.as_deref() {
             hint
         } else if self.placing_nodes() {
@@ -468,7 +487,15 @@ impl Studio {
             .and_then(|&id| self.graph.get(id))
             .is_some_and(|node| matches!(node.kind, graph::Kind::Uv(_)))
         {
-            "Shift + Click  Toggle     •     A  Select all     •     G R S  Transform     •     Ctrl  Snap     •     F  Frame     •     Home  All UVs"
+            &format!(
+                "Shift + Click  Toggle     •     {}  Select all     •     {} {} {}  Transform     •     Ctrl  Snap     •     {}  Frame     •     {}  All UVs",
+                key(Shortcut::UvSelect),
+                key(Shortcut::UvMove),
+                key(Shortcut::UvRotate),
+                key(Shortcut::UvScale),
+                key(Shortcut::UvFrame),
+                key(Shortcut::UvHome)
+            )
         } else if let Some(&id) = self.selected.last()
             && self.objects.editing(id)
             && self
@@ -476,21 +503,34 @@ impl Studio {
                 .get(id)
                 .is_some_and(|n| matches!(n.kind, graph::Kind::Transform(_) | graph::Kind::Bone(_)))
         {
-            "G  Move pivot     •     R  Rotate pivot     •     X Y Z  Lock axis     •     Tab  Object Mode"
+            &format!(
+                "{}  Move pivot     •     {}  Rotate pivot     •     X Y Z  Lock axis     •     {}  Object Mode",
+                key(Shortcut::Move),
+                key(Shortcut::Rotate),
+                key(Shortcut::ToggleMode)
+            )
         } else if self
             .selected
             .last()
             .and_then(|&id| self.graph.get(id))
             .is_some_and(|node| node.kind.attribute_filter())
         {
-            "Middle drag  Orbit     •     Shift + Middle drag  Pan     •     Scroll  Zoom     •     F  Frame preview"
+            &format!(
+                "Middle drag  Orbit     •     Shift + Middle drag  Pan     •     Scroll  Zoom     •     {}  Frame preview",
+                key(Shortcut::Frame)
+            )
         } else if self
             .selected
             .last()
             .is_some_and(|&id| self.objects.mode(id) == viewport::Mode::Sculpt)
         {
-            "Drag  Sculpt     •     Shift  Smooth     •     F  Radius     •     Shift + F  Strength     •     Esc  Cancel stroke     •     Tab  Object Mode"
-        } else if let Some(hint) = self.objects.selection.hint()
+            &format!(
+                "Drag  Sculpt     •     Shift  Smooth     •     {}  Radius     •     {}  Strength     •     Esc  Cancel stroke     •     {}  Object Mode",
+                key(Shortcut::Radius),
+                key(Shortcut::Strength),
+                key(Shortcut::ToggleMode)
+            )
+        } else if let Some(hint) = selection_hint.as_deref()
             && self
                 .selected
                 .last()
@@ -501,12 +541,21 @@ impl Studio {
             && self.graph.attribute(id).is_some()
         {
             match self.objects.mode(id) {
-                viewport::Mode::Paint => {
-                    "Drag  Paint     •     Shift  Smooth     •     Ctrl  Erase     •     F  Radius     •     Shift + F  Strength"
-                }
-                viewport::Mode::Edit => {
-                    "B  Box    •    C  Circle    •    Shift + L  Lasso    •    L  Linked    •    H  Hide    •    Enter  Assign    •    Delete  Remove"
-                }
+                viewport::Mode::Paint => &format!(
+                    "Drag  Paint     •     Shift  Smooth     •     Ctrl  Erase     •     {}  Radius     •     {}  Strength",
+                    key(Shortcut::Radius),
+                    key(Shortcut::Strength)
+                ),
+                viewport::Mode::Edit => &format!(
+                    "{}  Box    •    {}  Circle    •    {}  Lasso    •    {}  Linked    •    {}  Hide    •    {}  Assign    •    {}  Remove",
+                    key(Shortcut::Box),
+                    key(Shortcut::Circle),
+                    key(Shortcut::EditLasso),
+                    key(Shortcut::LinkedHover),
+                    key(Shortcut::Hide),
+                    key(Shortcut::AssignAttribute),
+                    key(Shortcut::ClearAttribute)
+                ),
                 viewport::Mode::Object | viewport::Mode::Sculpt => {
                     "Choose Edit Mode to assign values or Paint Mode to brush them onto the input geometry."
                 }
@@ -516,15 +565,40 @@ impl Studio {
             .last()
             .is_some_and(|&id| self.graph.is_curve(id) && self.objects.editing(id))
         {
-            "Click  Select point     •     Shift + Click  Extend     •     G  Move     •     R  Rotate     •     S  Scale     •     Tab  Object Mode"
+            &format!(
+                "Click  Select point     •     Shift + Click  Extend     •     {}  Move     •     {}  Rotate     •     {}  Scale     •     {}  Object Mode",
+                key(Shortcut::Move),
+                key(Shortcut::Rotate),
+                key(Shortcut::Scale),
+                key(Shortcut::ToggleMode)
+            )
         } else if self
             .selected
             .last()
             .is_some_and(|&id| self.objects.editing(id))
         {
-            "F  Fill   •   Ctrl+F  Face menu   •   Ctrl+E  Edge menu   •   E  Extrude   •   I  Inset   •   Ctrl+B  Bevel   •   Ctrl+R  Loop Cut   •   X  Delete / Dissolve   •   M  Merge   •   H  Hide   •   Alt+H  Reveal"
+            &format!(
+                "{}  Fill   •   {}  Face menu   •   {}  Edge menu   •   {}  Extrude   •   {}  Inset   •   {}  Bevel   •   {}  Loop Cut   •   {}  Delete / Dissolve   •   {}  Merge   •   {}  Hide   •   {}  Reveal",
+                key(Shortcut::Fill),
+                key(Shortcut::Faces),
+                key(Shortcut::Edges),
+                key(Shortcut::Extrude),
+                key(Shortcut::Inset),
+                key(Shortcut::Bevel),
+                key(Shortcut::LoopCut),
+                key(Shortcut::Dissolve),
+                key(Shortcut::Merge),
+                key(Shortcut::Hide),
+                key(Shortcut::Reveal)
+            )
         } else {
-            "Click  Select     •     G  Move     •     R  Rotate     •     S  Scale     •     Tab  Edit Mode"
+            &format!(
+                "Click  Select     •     {}  Move     •     {}  Rotate     •     {}  Scale     •     {}  Edit Mode",
+                key(Shortcut::Move),
+                key(Shortcut::Rotate),
+                key(Shortcut::Scale),
+                key(Shortcut::ToggleMode)
+            )
         };
         let (hints, tint) = self.project.feedback(ui).unwrap_or((hints, MUTED));
         label(p, start + vec2(16., 0.), hints, 12.5, tint);
@@ -558,34 +632,68 @@ impl eframe::App for Studio {
         let ctx = ui.ctx().clone();
         let full = ui.max_rect();
         ui.painter().rect_filled(full, 0, BORDER);
+        if keymap::show(&ctx) {
+            ui.disable();
+            ui.set_opacity(1.);
+        }
         if self.mesh_tools_ui(ui) {
             if ctx.input(|i| i.viewport().close_requested()) {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             }
             return;
         }
+        let timeline = self.graph.timeline;
+        let key_modal = self.update_key_transform(&ctx);
         self.advance_timeline(&ctx);
         let mut allow_key = false;
-        if self.project.pending.is_none()
+        if !key_modal
+            && self.project.pending.is_none()
             && !self.objects.busy()
             && !self.placing_nodes()
             && !ctx.egui_wants_keyboard_input()
             && !Popup::is_any_open(&ctx)
             && !ui.input(|i| i.pointer.any_down())
         {
-            if ui.input(|i| i.modifiers.command && i.key_pressed(Key::Z)) {
-                self.history_step(ui.input(|i| i.modifiers.shift));
+            if Shortcut::Undo.take(&ctx) {
+                self.history_step(false);
             }
-            if ui.input(|i| i.modifiers.command && i.key_pressed(Key::Y)) {
+            if Shortcut::Redo.take(&ctx) {
                 self.history_step(true);
+            }
+            if Shortcut::ResetCamera.take(&ctx) {
+                self.camera = Viewport::default();
+                self.reset_extra_cameras();
+            }
+            if Shortcut::ResetLayout.take(&ctx) {
+                self.reset_layout();
+            }
+            if Shortcut::ShowTimeline.take(&ctx) {
+                self.toggle_timeline();
+            }
+            if Shortcut::Addons.take(&ctx) {
+                addons::open(&ctx);
+            }
+            if Shortcut::Preferences.take(&ctx) {
+                keymap::open(&ctx);
             }
             let editing_mesh = self
                 .selected
                 .last()
                 .is_some_and(|&id| self.objects.editing(id))
                 && self.over_viewport(ui);
-            let over_time = self.over_timeline(ui);
-            allow_key = !editing_mesh && (self.material_editor.is_none() || over_time);
+            if Shortcut::ShowGraph.take(&ctx) {
+                self.toggle_animation_panel(Editor::Curves);
+            }
+            if Shortcut::ShowDrivers.take(&ctx) {
+                self.toggle_animation_panel(Editor::Drivers);
+            }
+            let over_graph = self.over_animation(ui, Editor::Curves);
+            let over_drivers = self.over_animation(ui, Editor::Drivers);
+            let over_time = self.over_animation(ui, Editor::Timeline) || over_graph || over_drivers;
+            allow_key = !editing_mesh
+                && !over_graph
+                && !over_drivers
+                && (self.material_editor.is_none() || over_time);
             if !editing_mesh {
                 self.time_shortcuts(&ctx, over_time);
             }
@@ -604,30 +712,27 @@ impl eframe::App for Studio {
                 && !self.selected.is_empty()
                 && !editing_mesh
             {
-                if ui.input(|i| i.key_pressed(Key::Delete))
+                if Shortcut::Delete.pressed(&ctx)
                     && !self
                         .selected
                         .last()
                         .is_some_and(|&id| self.over_curve(ui, id))
                 {
                     self.delete();
-                } else if ui.input(|i| {
-                    i.events.iter().any(|event| {
-                        matches!(event,
-                            Event::Key { key: Key::D, pressed: true, repeat: false, modifiers, .. }
-                                if modifiers.shift_only()
-                        )
-                    })
-                }) {
+                } else if Shortcut::Duplicate.take(&ctx) {
                     self.duplicate_nodes(ui);
                 }
             }
-            if ui.input(|i| i.key_pressed(Key::F1)) {
+            if Shortcut::Help.take(&ctx) {
                 self.help = !self.help;
             }
         }
 
-        if self.placing_nodes() || self.objects.busy() || self.project.pending.is_some() {
+        if key_modal
+            || self.placing_nodes()
+            || self.objects.busy()
+            || self.project.pending.is_some()
+        {
             // Modal placement owns the next click, including over sockets and other panels.
             ui.disable();
             ui.set_opacity(1.);
@@ -644,9 +749,13 @@ impl eframe::App for Studio {
             }
             self.objects.end_interaction();
         }
-        let action = self
-            .toolbar(ui, bar, frame)
-            .or_else(|| ProjectAction::shortcut(ui));
+        let action = self.toolbar(ui, bar, frame).or_else(|| {
+            if key_modal {
+                None
+            } else {
+                ProjectAction::shortcut(ui)
+            }
+        });
         let action = if close_requested {
             Some(ProjectAction::Quit)
         } else {
@@ -667,8 +776,14 @@ impl eframe::App for Studio {
         );
         self.objects.retain(&self.graph);
         self.objects.consume_tool_scroll(&ctx);
-        let before = self.before_keys();
+        let before = if key_modal { None } else { self.before_keys() };
         let panel_hint = self.panels(ui, panels);
+        self.open_requested_driver(&ctx);
+        if timeline.editing_id() != self.graph.timeline.editing_id() {
+            self.playback.clear_editor_selection();
+            ctx.request_repaint();
+        }
+        self.graph.refresh_parameters();
         self.finish_keys(&ctx, before, allow_key);
         if let Some(target) = material::take_request(&ctx) {
             self.open_material(target);
@@ -682,7 +797,9 @@ impl eframe::App for Studio {
             self.project_action(action, &ctx);
         }
         self.update_project_title(&ctx);
-        self.autosave(&ctx);
+        if !self.transforming_keys() {
+            self.autosave(&ctx);
+        }
         if self.graph.models.take_preview_refresh() {
             ctx.request_repaint();
         }
@@ -691,7 +808,9 @@ impl eframe::App for Studio {
             format!("Computing {name}…   Showing the input mesh until the preview is ready.")
         });
         self.status(ui, status, progress.as_deref().or(panel_hint));
+        self.draw_key_transform(ui, status);
         self.save_prompt(&ctx);
+        addons::window(&ctx);
 
         Window::new("uv3D controls")
             .open(&mut self.help)
@@ -701,6 +820,8 @@ impl eframe::App for Studio {
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .show(&ctx, |ui| {
                 ui.spacing_mut().item_spacing.y = 3.;
+                if ui.button("Edit Keymap…").clicked() { keymap::open(&ctx); }
+                ui.weak("These instructions show the default shortcuts.");
                 ui.label("Ctrl+N starts a blank project. Ctrl+O opens a project. File lists recent projects.");
                 ui.label("Ctrl+S saves the project. Ctrl+Shift+S saves to a new .uv file.");
                 ui.strong("Panels");
@@ -709,9 +830,19 @@ impl eframe::App for Studio {
                 ui.label("Drag dividers to resize. View → Reset panel layout restores all three workspaces.");
                 ui.label("Ctrl+Space maximizes the panel under the pointer. Press it again to restore the layout.");
                 ui.strong("Timeline");
+                ui.label("A Timeline node’s eye controls viewport playback. The Edit dropdown chooses which keys and curves to edit.");
+                ui.label("Double-click a Timeline node to edit it. Turn off the active eye to show the base pose.");
                 ui.label("View → Timeline opens the editor. Space plays or pauses. Left / Right step frames. Up / Down jump between keys.");
                 ui.label("I keys the selected nodes or hovered property. Alt+I removes keys. Click a diamond beside a property to toggle a key.");
-                ui.label("Drag a key to move it. Shift-drag copies it. Delete removes the selected key over the timeline.");
+                ui.label("Shift-click keys or drag a box in the Timeline. A selects all. Drag selected keys to move them, Shift-drag to duplicate.");
+                ui.label("G moves selected keys. S scales time around the playhead. Move the mouse or type a number. Enter confirms and Esc cancels.");
+                ui.label("Ctrl+C copies keys. Choose another Edit timeline, set the playhead and press Ctrl+V. Delete removes selected keys.");
+                ui.strong("Graph Editor");
+                ui.label("G moves keys in time and value. S scales around the selection center. Press X for time or Y for value.");
+                ui.label("Shift+F6 opens the Graph Editor. Choose a channel, select a key and choose Bézier to edit its handles.");
+                ui.label("Shift+F7 opens the Driver Editor. Right-click a key diamond to drive its parameter.");
+                ui.label("Drag a key to change time and value. Ctrl+click inserts a key. Alt-drag a handle to move it independently.");
+                ui.label("Scroll to zoom, middle-drag to pan and press Home to fit visible curves.");
                 ui.strong("Node Editor");
                 ui.label("Use Tab or right-click to add a node. Ctrl + right drag cuts connections.");
                 ui.label("Double-click Material to edit its shader graph here. Connect bottom outputs to top inputs. Esc returns to the parent graph.");
@@ -821,7 +952,11 @@ impl eframe::App for Studio {
                 ui.label("F frames the graph or the viewport in Object Mode. Ctrl+Z / Ctrl+Y undo and redo.");
             });
         // A pause during a drag should never split a group move into two undos.
-        if !self.objects.busy() && !self.placing_nodes() && !ui.input(|i| i.pointer.any_down()) {
+        if !self.transforming_keys()
+            && !self.objects.busy()
+            && !self.placing_nodes()
+            && !ui.input(|i| i.pointer.any_down())
+        {
             self.history.feed_state(ui.input(|i| i.time), &self.graph);
             self.history.add_undo(&self.graph);
         }

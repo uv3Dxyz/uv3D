@@ -29,6 +29,7 @@ impl Entry {
                     && node.embedded == source.embedded
                     && (!(node.attribute() || node.bone())
                         || node.field_name() == source.field_name())
+                    && node.muted == source.muted
                     && node.kind == source.kind
             })
         })
@@ -187,12 +188,14 @@ impl SplineCache {
 impl Clone for Graph {
     fn clone(&self) -> Self {
         Self {
+            containers: self.containers.clone(),
             nodes: self.nodes.clone(),
             timeline: self.timeline,
             next_id: self.next_id,
             filters: FilterCache::default(),
             splines: Default::default(),
             models: Default::default(),
+            parameter_cache: Default::default(),
         }
     }
 }

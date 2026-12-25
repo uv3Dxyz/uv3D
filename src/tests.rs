@@ -6,6 +6,7 @@ use crate::{
 };
 use eframe::App;
 
+mod addons;
 mod alignment;
 mod attribute_files;
 mod attributes;
@@ -14,13 +15,17 @@ mod bone_deform;
 mod bones;
 mod conversion;
 mod curve_primitives;
+mod drivers;
 mod filters;
+mod graph_editor;
 mod join_attributes;
 mod join_curve;
+mod keymap;
 mod materials;
 mod mesh_tools;
 mod modal_tools;
 mod modeling_nodes;
+mod node_tools;
 mod obj_files;
 mod panels;
 mod parameters;
@@ -196,7 +201,8 @@ fn node_editor_has_no_bake_actions_or_shortcut() {
         assert_eq!(selected, h.studio.selected);
     }
     h.click(h.label("Edit"));
-    h.label("Duplicate selection     Shift+D");
+    h.label("Duplicate selection");
+    h.label("Shift+D");
     assert!(!h.labels.iter().any(|(s, _)| s.contains("Bake")));
     h.key(Key::Escape, Modifiers::NONE);
     h.tab_search(h.rect("canvas").center(), "empty curve");

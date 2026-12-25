@@ -3696,11 +3696,27 @@ dependencies = [
  "serde_json",
  "smallvec",
  "tempfile",
+ "uv3d-addon",
  "uvunwrap",
  "wgpu",
  "windows-sys 0.61.2",
  "winit",
  "zmij",
+]
+
+[[package]]
+name = "uv3d-addon"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "uv3d-wave"
+version = "0.1.0"
+dependencies = [
+ "uv3d-addon",
 ]
 
 [[package]]

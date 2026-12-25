@@ -1,4 +1,5 @@
 use crate::graph::NodeId;
+use crate::keymap::Action as Shortcut;
 use eframe::egui::*;
 
 mod brand;
@@ -25,17 +26,13 @@ pub enum SelectionCommand {
 
 impl SelectionCommand {
     pub fn shortcut(ctx: &Context) -> Option<Self> {
-        ctx.input(|i| {
-            if pressed_once(i, Key::I, Modifiers::CTRL)
-                || pressed_once(i, Key::I, Modifiers::COMMAND)
-            {
-                Some(Self::Invert)
-            } else if pressed_once(i, Key::A, Modifiers::ALT) {
-                Some(Self::Deselect)
-            } else {
-                None
-            }
-        })
+        if Shortcut::Invert.take(ctx) {
+            Some(Self::Invert)
+        } else if Shortcut::Deselect.take(ctx) {
+            Some(Self::Deselect)
+        } else {
+            None
+        }
     }
 
     pub fn apply_to_nodes(
@@ -237,6 +234,7 @@ pub fn header(ui: &Ui, rect: Rect, icon: Icon, title: &str) -> Rect {
 #[derive(Clone, Copy)]
 pub enum Icon {
     Timeline,
+    Curves,
     Tweak,
     Brush,
     SelectBox,
@@ -326,6 +324,22 @@ impl Icon {
             );
         };
         match self {
+            Self::Curves => {
+                path(&[
+                    (-9., 6.),
+                    (-6., 5.),
+                    (-4., 3.),
+                    (-2., -2.),
+                    (0., -5.),
+                    (2., -6.),
+                    (4., -5.),
+                    (7., 0.),
+                    (9., 1.),
+                ]);
+                for (x, y) in [(-8., 6.), (2., -6.), (8., 1.)] {
+                    p.circle_filled(pos(x, y), 2.1 * scale, color);
+                }
+            }
             Self::Timeline => {
                 circle(0., 0., 8.);
                 path(&[(0., -5.), (0., 0.), (4., 2.)]);

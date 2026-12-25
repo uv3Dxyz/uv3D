@@ -1,3 +1,8 @@
+[workspace]
+members = ["sdk", "examples/wave-addon"]
+default-members = [".", "sdk"]
+resolver = "3"
+
 [package]
 name = "uv3d"
 version = "0.3.0"
@@ -9,6 +14,7 @@ rust-version = "1.95"
 cycles = []
 
 [dependencies]
+uv3d-addon = { path = "sdk" }
 ahash = "0.8"
 bytemuck = { version = "1.25", features = ["derive"] }
 eframe = { version = "0.38", default-features = false, features = ["clipboard", "default_fonts", "wgpu_no_default_features", "x11", "wayland"] }

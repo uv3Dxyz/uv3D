@@ -1,5 +1,6 @@
 //! Numeric fields share a gesture within one properties panel or popup.
-use super::{PURPLE, pressed_once};
+use super::PURPLE;
+use crate::keymap::Action as Shortcut;
 use eframe::egui::*;
 use std::ops::RangeInclusive;
 
@@ -91,11 +92,7 @@ pub fn reset_requested(ui: &Ui, rect: Rect) -> bool {
     if !targeted(ui, rect) {
         return false;
     }
-    let reset = ui.input_mut(|i| {
-        !i.pointer.any_down()
-            && pressed_once(i, Key::Backspace, Modifiers::NONE)
-            && i.consume_key(Modifiers::NONE, Key::Backspace)
-    });
+    let reset = ui.input(|i| !i.pointer.any_down()) && Shortcut::Reset.take(ui.ctx());
     if reset {
         ui.ctx().request_repaint();
     }

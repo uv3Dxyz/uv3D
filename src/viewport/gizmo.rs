@@ -3,6 +3,7 @@ use super::{
     pick::View,
     selection::ViewportTool,
 };
+use crate::keymap::Action as Shortcut;
 use crate::{graph::Orientation, ui::*};
 use eframe::egui::*;
 use glam::{Quat, Vec3};
@@ -210,9 +211,21 @@ impl Gizmo {
             BAR,
         );
         for (i, (mode, icon, help)) in [
-            (Tool::Move, Icon::Move, "Move gizmo  (G)"),
-            (Tool::Rotate, Icon::Rotate, "Rotate gizmo  (R)"),
-            (Tool::Scale, Icon::Scale, "Scale gizmo  (S)"),
+            (
+                Tool::Move,
+                Icon::Move,
+                Shortcut::Move.tooltip(ui.ctx(), "Move gizmo"),
+            ),
+            (
+                Tool::Rotate,
+                Icon::Rotate,
+                Shortcut::Rotate.tooltip(ui.ctx(), "Rotate gizmo"),
+            ),
+            (
+                Tool::Scale,
+                Icon::Scale,
+                Shortcut::Scale.tooltip(ui.ctx(), "Scale gizmo"),
+            ),
         ]
         .into_iter()
         .enumerate()
@@ -221,7 +234,15 @@ impl Gizmo {
                 continue;
             }
             let active = *selected == ViewportTool::Gizmo(mode);
-            if tool(ui, start + direction * (i as f32 * 32.), icon, help, active).clicked() {
+            if tool(
+                ui,
+                start + direction * (i as f32 * 32.),
+                icon,
+                &help,
+                active,
+            )
+            .clicked()
+            {
                 *selected = if active {
                     ViewportTool::Box
                 } else {

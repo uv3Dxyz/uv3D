@@ -126,7 +126,12 @@ fn catalog() -> Vec<Entry> {
             preset: Some((name, mode)),
         });
     }
-    items.sort_by_key(|item| (item.spec.category.as_str(), item.name()));
+    items.sort_by(|a, b| {
+        a.spec
+            .category
+            .cmp(&b.spec.category)
+            .then_with(|| a.name().cmp(b.name()))
+    });
     items
 }
 
@@ -598,14 +603,16 @@ impl Editor {
         }
     }
 
-    fn start_duplicate(&mut self, tree: &Tree, slot: u32) {
+    // Duplicates may keep a parent frame in the same graph. Clipboard
+    // fragments must only refer to frames within the selection.
+    fn selection_fragment(&self, tree: &Tree, offset: Option<usize>) -> Option<Tree> {
         let mut ids: Vec<_> = self
             .selected
             .iter()
             .map(|&id| id as usize)
             .filter(|&i| self.path.is_empty() || i > 1)
             .collect();
-        let Some(&last) = ids.last() else { return };
+        let last = *ids.last()?;
         let anchor = Vec2::from(tree.nodes[last].position);
         // Repeat and closure pairs depend on their original creation order.
         ids.sort_unstable();
@@ -613,14 +620,16 @@ impl Editor {
         let mapping: BTreeMap<_, _> = ids
             .iter()
             .enumerate()
-            .map(|(i, &id)| (id, tree.nodes.len() + i))
+            .map(|(i, &id)| (id, offset.unwrap_or_default() + i))
             .collect();
         let nodes = ids
             .iter()
             .map(|&i| {
                 let mut n = tree.nodes[i].clone();
                 n.position = (Vec2::from(n.position) - anchor).into();
-                n.frame = n.frame.map(|f| mapping.get(&f).copied().unwrap_or(f));
+                n.frame = n
+                    .frame
+                    .and_then(|f| mapping.get(&f).copied().or_else(|| offset.map(|_| f)));
                 n.active = false;
                 n
             })
@@ -636,12 +645,54 @@ impl Editor {
                 })
             })
             .collect();
+        Some(Tree { nodes, links })
+    }
+
+    fn start_duplicate(&mut self, tree: &Tree, slot: u32) {
+        if let Some(fragment) = self.selection_fragment(tree, Some(tree.nodes.len())) {
+            self.place_fragment(fragment, slot);
+        }
+    }
+
+    fn place_fragment(&mut self, fragment: Tree, slot: u32) {
         self.linking = None;
         self.pending = Some(Placement {
             slot,
-            nodes,
-            links,
+            nodes: fragment.nodes,
+            links: fragment.links,
             first_frame: true,
         });
+    }
+
+    fn clipboard(
+        &mut self,
+        ctx: &Context,
+        tree: &Tree,
+        slot: u32,
+        copy: bool,
+    ) -> Result<(), String> {
+        const PREFIX: &str = "uv3d.shaders.v1\n";
+        if copy {
+            let fragment = self
+                .selection_fragment(tree, None)
+                .ok_or("Select shader nodes to copy.")?;
+            return nodes::copy_nodes(ctx, PREFIX, &fragment);
+        }
+        let mut fragment: Tree = nodes::paste_nodes(ctx, PREFIX)?;
+        fragment.validate()?;
+        if fragment.nodes.is_empty() {
+            return Err("No shaders to paste.".into());
+        }
+        let offset = tree.nodes.len();
+        for n in &mut fragment.nodes {
+            n.active = false;
+            n.frame = n.frame.map(|id| id + offset);
+        }
+        for link in &mut fragment.links {
+            link.from += offset;
+            link.to += offset;
+        }
+        self.place_fragment(fragment, slot);
+        Ok(())
     }
 }

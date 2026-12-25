@@ -145,11 +145,45 @@ These native files replace the previous Blender exchange tools. uv3D does not op
 
 The surface baker uses the Cycles combined pass with the selected Cycles device, samples and preview lighting. Scene Time uses the frame selected when the bake begins. PNGs contain sRGB color, transparency and four pixels of edge padding. View-dependent effects and volumes may look different from a camera render. The limit is 4096 pixels per side, 256 UDIM tiles and 128 megapixels per set. **Scene → Bake texture** remains the separate tool for geometric, paint and projection maps.
 
+## Custom keymaps
+
+Open **Edit → Keymap…** to change keyboard shortcuts. Search by action or key combination, filter by editor, or check **Modified only**. You can also right-click a configurable command in the File, Edit or View menu to jump to its entry.
+
+1. Click the current binding or **Assign shortcut**, then press a key with any combination of Ctrl, Shift and Alt. Esc cancels recording.
+2. Use **+** for an alternate binding, **−** to remove one, or the checkbox to disable it temporarily. **Reset** restores one action. **Restore Defaults** resets the whole draft.
+3. If two actions use the same shortcut in overlapping contexts, choose **Reassign here** to disable the other binding or pick a different key. Separate contexts can reuse a shortcut. For example, changing **3D Viewport → Move** leaves **Keyframes → Move Keyframes** unchanged.
+4. Choose **Save Keymap** to apply the draft across projects and future sessions. **Cancel** discards it.
+
+**Export…** writes a JSON file with your changes from the defaults. **Import…** loads a file into the draft for review. On Windows the saved preferences live in `%APPDATA%\uv3D\keymap-v1.json`. Project files keep their own animation data and never change shortcuts. The controls guide below lists the defaults. Mouse gestures, text editing, and modal controls such as Esc to cancel and axis locks remain fixed.
+
+Try the [Node Shortcuts example](examples/Node-Shortcuts.json) for **Shift+A** or **F3** to search nodes, **Home** to frame the graph and **X** to delete the selection. It keeps Tab, F and Delete as alternatives. Import replaces the draft, so export your own keymap first if you want to switch back later.
+
+## Node Editor tools
+
+Open [Node Tools](examples/Node-Tools.uv) and switch to **Nodes**. Press **F4** over the main graph or click the sliders beside the magnet. Select the purple **Knot generator**, then change its exposed **Radius** in Node Properties. The orange preview updates independently of the blue branch.
+
+| Action | Default control | What happens |
+|---|---|---|
+| Group | **Ctrl+G** | Collapse selected nodes into one card. Free inputs, terminal outputs and wires crossing the boundary use the original sockets. Double-click the header to expand or collapse. **Ctrl+Alt+G** ungroups. |
+| Frame | **Shift+P** | Put a colored frame around the selection. Drag the header to move it. Select a member to edit the name and color in Node Properties. **Remove frame** keeps the nodes. |
+| Reroute | Double-click a geometry wire | Insert a routing point. Drag its output to branch. Delete the point to reconnect the wire. You can also search for **Reroute** with **Tab**. |
+| Copy and paste | **Ctrl+C** and **Ctrl+V** | Copy selected nodes and internal links between projects. Click to place, or press **Esc** to cancel. **A** selects all nodes. The same shortcuts work inside material graphs. |
+| Bypass | **M** | Toggle selected geometry modifiers. A bypassed modifier forwards its primary input and keeps its settings. |
+| Presets | **Save parameter preset…** and **Load parameter preset…** | Store registered parameter values in a `.uvpreset` file and apply them to a compatible node. |
+| Previews | **P** | Toggle live Eevee thumbnails of selected mesh or curve outputs, including their assigned materials. |
+| Auto layout | **Shift+L** | Arrange two or more selected nodes vertically by dependency. With fewer selected, arrange the whole graph. In a material graph the shortcut arranges the whole tree. |
+| Statistics | **Evaluation statistics** | Show elapsed evaluation time including upstream work and an estimate of mesh or attribute buffer sizes. Shared buffers can appear on multiple cards. These figures exclude GPU rendering time and total application memory. |
+| Geometry Viewer | **Tab** → **Geometry Viewer** | Inspect an intermediate mesh or curve without breaking its output chain. Select the viewer to inspect counts, bounds, world-space vertex positions and linked attribute values in Node Properties. |
+
+Use **Expose parameter…** in a group's properties to choose controls. Editing a control changes its original node. Edit animation and drivers on that node. Groups can nest, and grouping preserves node IDs. Use **Save selection…** and **Load nodes…** to reuse a group or a branch as a `.uvnodes` file. Each insertion is an independent copy. Include referenced nodes in the selection to keep their wires and driver variables.
+
+The **Paste nodes** menu item and custom paste bindings use the last local copy. The default **Ctrl+V** also accepts the system clipboard from another uv3D window. Geometry and shader graphs each accept their own node types. Configure shortcuts under **Edit → Keymap… → Node Editor**.
+
 ## Arrange panels
 
 Each workspace tab (**Layout**, **Viewport** and **Nodes**) keeps its own arrangement in the project. Click the icon at the left of a panel header or right-click its title to open the panel menu.
 
-- **Change editors** by choosing **3D Viewport**, **Node Editor**, **Node Properties** or **Timeline**.
+- **Change editors** by choosing **3D Viewport**, **Node Editor**, **Node Properties**, **Timeline**, **Graph Editor** or **Driver Editor**.
 - **Split** by dragging a corner inward. Drag sideways for columns or up and down for rows. The menu also offers **Split Vertical** and **Split Horizontal** for equal halves. Enlarge the panel if a direction is unavailable.
 - **Resize** by dragging a divider. Double-click it to balance the two sides.
 - **Maximize** the panel under the pointer with **Ctrl+Space**. Press it again or click the layout icon in the top left to restore the previous arrangement. Maximizing is temporary and leaves the saved layout intact.
@@ -164,7 +198,16 @@ Scrolling stops at panel boundaries. In very narrow 3D views, open **Viewport di
 
 ## Timeline and keyframes
 
-Open **View → Timeline** or click the clock in the top toolbar. You can also add a **Timeline** node in the Node Editor. Its frame, range, FPS and playback options control the same clock in every workspace. Double-click the node to show the panel. You can hide the panel or delete the node and keep the animation.
+Open **View → Timeline** or click the clock in the top toolbar. You can start keyframing right away. Add **Timeline** nodes in the Node Editor to try different animations of the same scene.
+
+- The first Timeline node takes over your existing keys. Additional nodes start empty. Duplicate a Timeline to start with an independent copy of its keys and curves. A new or duplicated timeline initially opens for both editing and preview.
+- Click the **eye** on a Timeline node to choose the one animation that drives the 3D viewport. The Timeline header shows its name beside **Viewport**.
+- Choose a timeline from **Edit** in the Timeline header or double-click its node to show its keys and curves in the Timeline and Graph Editor. This is also the destination for **I**, property diamonds and **Auto Key**. Both choices are saved in the project.
+- To edit **Sway** while watching **Orbit**, turn on the eye for **Orbit** and pick **Sway** under **Edit**. Scrubbing and playback use the same frame, range and FPS for both. Moving a Sway key changes its timing while the viewport continues to sample Orbit.
+- Click the active eye again to show **Base pose** and suspend recording. You can still view and retime existing keys. The initial base value comes from the first recorded pose, the previous value for Auto Key, or the earliest key in older projects. Edit the base pose with the timelines hidden to update the shared pose.
+- Hiding a panel keeps the animation running. Deleting a Timeline removes its keys while other timelines exist. Deleting the last Timeline keeps its keys in the project so you can continue in the panel.
+
+To try a simple rotation, follow these steps.
 
 1. Select the starter **Transform** node. Hover over the **Rotation Z** field in Node Properties and press **I** to set a key at frame 1.
 2. Click the ruler at frame 61, set **Rotation Z** to **180°**, then press **I** over the field again. You can also click its diamond.
@@ -179,14 +222,56 @@ The clock defaults to frames 1–250 at 24 fps. **Scene Time** outputs the curre
 | **Space / Shift+Space** | Play forward or backward. Press again to pause. |
 | **Left / Right** | Step one frame. Hold **Shift** to jump to the playback limits. |
 | **Down / Up** | Jump to the previous or next key. |
-| **Click or drag** | Scrub on the ruler or empty track area. Select a diamond to jump to it. Drag a diamond to move it, or **Shift-drag** to copy. Dropping on an existing key replaces it. |
-| **Delete** or **X** over the timeline | Delete the selected diamond. A node-row diamond edits all its keys at that frame. **Ctrl+Z** and **Ctrl+Y** undo and redo edits. |
-| **Smooth / Linear / Constant** | Set the interpolation after the selected key and the default for new keys. Smooth eases in and out. Constant holds the value until the next key. |
+| Click / **Shift-click** | Click a diamond to select it. Shift-click to add or remove keys. A node-row diamond includes every keyed property of that node at the frame. |
+| Drag | Drag on the ruler to scrub. Drag from empty track space to box-select, or hold **Shift** to add to the selection. Drag a selected diamond to move the group. **Shift-drag** a selected diamond to duplicate the group. |
+| **A** / **Alt+A** | Select all keys in the Timeline or clear the selection. **Ctrl+A** and **Esc** also work. |
+| **G** / **S** | Move selected keys in time or scale their spacing around the playhead. |
+| **Ctrl+C** / **Ctrl+V** | Copy the selection and paste at the playhead. The **Copy** and **Paste** buttons show the number of keys. |
+| **Delete** or **X** over the timeline | Delete the selected keys. **Ctrl+Z** and **Ctrl+Y** undo and redo edits. |
+| **Bézier / Smooth / Linear / Constant** | Set interpolation after the selected keys and the default for new keys. Bézier uses editable handles. Smooth eases in and out. Constant holds the value until the next key. |
 | **Wheel / middle drag / Home** | Zoom around the pointer, pan, or fit the playback range. Scroll over the channel names to browse rows. Click a disclosure arrow to collapse a node. |
 
-Property diamonds indicate an unkeyed channel (outline), an animated channel between keys (mint), a key at this frame (gold), or a changed value awaiting an update (orange). Clicking a gold diamond removes the key. Unrecorded edits to an animated field are replaced when you scrub.
+### Move and scale selected keys
+
+Select one or more keys, then press **G** or **S** with the pointer over the Timeline or Graph Editor. Move the pointer for a live preview, hold **Shift** for smaller adjustments, or type an amount. **Enter** or a left click confirms the edit. **Esc** or a right click restores the original keys. The status bar shows the active axis and amount.
+
+- In the **Timeline**, **G** moves the selection by whole frames. For example, **G**, **10**, **Enter** moves every selected key ten frames later. **S** scales time around the playhead. With the playhead at frame 10, **S**, **2**, **Enter** moves keys at 20 and 40 to 30 and 70.
+- In the **Graph Editor**, **G** moves keys in time and value. **S** scales around the center of the selected frame and value bounds. Press **X** for time only or **Y** for values only. Press the same axis again to unlock it. A typed move defaults to frames. **S**, **X**, **0.5**, **Enter** halves the time span, and **G**, **Y**, **3**, **Enter** adds three to each selected value.
+- The playhead stays fixed. Selected keys on a track stay on distinct whole frames. Landing on an unselected key on that track replaces it when you confirm. Manual Bézier handles move and scale with the keys. **Ctrl+Z** undoes the entire transform.
+
+### Copy keys between timelines
+
+1. Pick the source in **Edit**, then Shift-click keys or draw a selection box. Selected keys turn gold.
+2. With the pointer over the Timeline or Graph Editor, press **Ctrl+C**. Switch **Edit** to the destination timeline. The viewport eye can stay on the source.
+3. Click the ruler to set the starting frame and press **Ctrl+V**. For example, keys copied at frames 10 and 35 land at 60 and 85 when pasted at frame 60.
+
+The clipboard stays available within the open project. Pasting preserves node and property assignments, timing, values, interpolation and Bézier handles. Missing tracks are created on the destination. A key on the same property and frame is replaced, and other keys stay in place. The pasted keys remain selected. One undo reverses the paste.
+
+Property diamonds follow the **Edit** timeline. They indicate an unkeyed channel (outline), an animated channel between keys (mint), or a key at this frame (gold). When previewing the same timeline, orange indicates a changed value awaiting an update. Clicking a gold diamond removes the key. Press **I** to record the current property value on the **Edit** timeline. Unrecorded edits to an animated field are replaced when you scrub.
 
 Supported channels include transforms and bones (translation, Euler rotation, scale and individual pivot fields), blend shape and bone deformation weights, cube size, tube and knot dimensions, material base color, roughness and metallic, and continuous settings on several modeling nodes. Whole-transform keying covers translation, rotation and scale. Use the individual diamonds to key pivots. For time-driven material graphs, connect **Scene Time** to a shader input.
+
+## Graph Editor
+
+Open **View → Graph Editor** with **Shift+F6**, or use the curve button at the right of a Timeline header. The clock button switches that panel back to the Timeline. You can also choose Graph Editor from any panel picker and dock both views together.
+
+1. Key a Transform property at two or more frames. Select the property in the channel list. The horizontal axis measures frames and the vertical axis shows the property value. The blue playhead follows the project clock.
+2. Select a key diamond. Press **T** and choose **Bézier** to shape the segment that follows it. A handle at the next key controls how the segment ends. Drag either circular endpoint to adjust timing and slope. Dragging a Smooth handle converts that segment to Bézier.
+3. Use **V** or the handle menu to set the tangent type. **Auto Clamped** flattens peaks and valleys, **Automatic** follows neighboring values, and **Vector** points at the neighboring keys. **Aligned** keeps both handles on one line. **Free** lets each side move independently. **Alt-drag** breaks alignment. Changing the handle type converts adjoining segments to Bézier.
+4. For precise edits, choose **Key**, **Left handle** or **Right handle** in the header. Enter a key's frame and value or the handle's X (fractional frame) and Y (value). Scrub between keys to check the pose, then press **Space** to play.
+
+| Control | Action |
+| --- | --- |
+| Click a channel / eye | Focus related curves / show or hide a curve. Alt-click an eye to isolate it. |
+| **Shift-click** / **A** | Toggle individual keys or select all keys on visible curves. **Ctrl+C** and **Ctrl+V** share the Timeline clipboard. A color key includes all three components. |
+| **G** / **S** | Move or scale the selection. Press **X** to constrain time or **Y** to constrain values. |
+| Drag a key / Shift-drag | Move or copy the key in time and value. Dropping on an existing frame replaces its key. Esc cancels a drag. |
+| **Ctrl+click** or double-click empty graph space | Insert at the pointer's frame and value on the active curve. |
+| **I** / **Alt+I** | Insert or remove a key on the active track at the playhead. |
+| **Delete** or **X** | Delete the selected keys. Undo and redo are shared with the Timeline. |
+| Wheel / middle drag / **Home** | Zoom around the pointer, pan or fit visible curves. Shift-wheel zooms time and Alt-wheel zooms values. |
+
+RGB curves share key times and interpolation, with separate handles for red, green and blue. Retiming or deleting a color key affects all three components. Playback respects property limits such as 0–1 for roughness. The .uv file stores keys, interpolation, handles and the panel layout. Zoom and channel visibility are local to each open graph view.
 
 ## Edit parameters
 
@@ -204,6 +289,62 @@ Hold the left mouse button and drag up or down across numeric fields. The select
 - Press **Esc** to cancel. **Ctrl+Z** undoes a grouped node edit in one step.
 
 The same gestures work on grid dimensions, snapping increments and 3D cursor coordinates.
+
+### Link node parameters
+
+Open [Parameter-Links.uv](examples/Parameter-Links.uv) and press **Space** over the Timeline. The **Pulse** controller's Translation X changes the knot's Tube radius, which in turn controls the material's Roughness.
+
+1. Select the destination node and expand **Parameters** in Properties. For a linked animation channel, click the purple link icon beside its value to jump to the link.
+2. Select a field, then open **Link from**. Choose a compatible field on the same node or another node. For example, link **Roughness** on a Material to **Translation X** on a Transform.
+3. Animate the source or change its value. Roughness follows Translation X within its own 0–1 range. Select **Use own value** to remove the link and resume the destination's own animation.
+
+The inspector lets you edit the authored **Base** and shows the **Animated** value from the viewport timeline and the final **Evaluated** value used by geometry and rendering. The timeline open for editing can be different. A link takes precedence over the destination's keys. Auto Key skips linked destinations. **Reset base** restores the property's default without removing its animation or link.
+
+**Copy ID** copies a reference such as `2.translation_x`. Renaming a node keeps its references valid. Duplicating both ends copies their connection. Duplicating only the destination keeps its existing source. Removing the source restores the destination's own value. A circular link is rejected and the previous connection stays in place. Save the project as a `.uv` file to preserve links.
+
+Built-in parameters include transform axes and pivots, geometry and modeling settings, scan operations, deformers, per-target blend and bone weights, and material surface properties. Float and RGB channels support keyframes. Integers, toggles and compatible choices also support direct links. Individual shader-tree sockets, file paths and mesh data are outside this first set of adapters.
+
+## Driver Editor
+
+Open [Driver-Editor.uv](examples/Driver-Editor.uv) and press **Space** with the pointer over the Driver Editor. The knot's Tube radius pulses with time. A second driver reads that radius and adjusts material Roughness.
+
+1. Right-click a keyframe diamond or select a field in **Node Properties → Parameters** and click **Add Driver**. You can also use **View → Driver Editor**, **Shift+F7**, or the editor picker in a panel header.
+2. Select the destination node and parameter in the header. Click **+ Variable**, name the variable, and select the source node and property. Each variable reads its source's final evaluated value. Use `base` or `animated` to read the destination's own values.
+3. Type an expression or start with **Presets**. The plot previews your draft. Select a variable in the **X** menu to inspect the response to that input, or choose **Frame** and drag the plot to scrub time. The plot samples the range, so very brief changes may fall between samples.
+4. Click **Apply Driver** or press **Enter** in the expression field. Applying replaces any direct link on that parameter. **Revert** discards the draft. Apply before switching targets or saving. Click the purple **ƒ** beside a driven channel to reopen it.
+5. **Mute** temporarily restores the destination's animation or base value. **Remove** deletes the driver and keeps existing keys. **Ctrl+Z** and **Ctrl+Y** undo and redo changes. Save a `.uv` project to keep applied drivers and the editor layout.
+
+| Expression | Result |
+|---|---|
+| `animated + 0.1 * sin(tau * time)` | Add a one-second oscillation to the current viewport animation. |
+| `base + 90 * time` | Rotate 90 degrees per second from the base rotation. |
+| `clamp(2 * width, 0, 1)` | Drive a bounded scalar from a variable named `width`. |
+| `1 if frame >= 24 else 0` | Switch on at frame 24. |
+| `255 if channel == 0 else animated` | Set red to full and keep the animated green and blue components. |
+
+`frame` is the project playhead and `time` is `(frame - 1) / fps` in seconds. Drivers use the timeline selected for the viewport. The timeline open for editing can be different. Variable names are case-sensitive identifiers. The **Help** menu lists operators, constants and functions. Trigonometry uses radians.
+
+Drivers support registered floats, integers, toggles and RGB colors. Integers round to the nearest whole number. Nonzero values turn toggles on. RGB uses 0–255 and runs once per component with `channel` set to 0, 1 or 2. **Auto** reads a matching RGB channel for a color destination and red for a scalar destination. You can also choose R, G or B explicitly. Results respect the destination's limits.
+
+The native evaluator supports up to 32 variables and 1,024 bytes per expression, with bounded nesting and operation counts. Expressions cannot execute arbitrary Rust, Python or system commands. Unknown variables, syntax errors and circular references block Apply. If a valid expression encounters a math error during playback, that frame uses the animated value. Red points indicate failed samples. Removing a referenced node removes affected drivers and restores their destinations' own values.
+
+### Rust parameter API
+
+Run `cargo run --example parameters` for sampling and linking two parameters or `cargo run --example drivers` for [two chained drivers](examples/drivers.rs). The library exposes [typed descriptors, values and a registry](src/parameters.rs), a [dependency graph](src/dependency.rs) and [drivers, variables and a frame clock](src/drivers.rs). Both examples run without opening a window.
+
+Use `Driver::new(expression).with_variable(name, source)`, then `Registry::set_driver(&target, Some(driver))`. Set the clock with `set_clock`, call `evaluate` and read `get` and `driver_error`. Pass `None` to remove a driver. The registry compiles drivers when connections change and shares one evaluation order across drivers and direct links.
+
+Register each property with a persistent node ID, a stable key and a typed default. Set its bounds and animation and link permissions on the descriptor. Batch changes with `set_base` and `set_sample`, pass source–destination pairs to `set_links`, then call `evaluate`. Read the three value layers with `get`. Passing `None` to `set_sample` removes the animation sample. The registry validates changes to the complete set of links before replacing its previous evaluation order. Subsequent evaluations visit changed parameters and their dependents.
+
+## Rust add-ons
+
+The [Rust SDK and authoring guide](sdk/README.md) show how to register mesh generators and topology-preserving position modifiers in the vertical Node Editor. Custom nodes use the existing parameter controls, links, drivers and keyframes.
+
+1. Build [Wave Tools](examples/wave-addon/src/lib.rs) with `cargo build --release -p uv3d-wave`.
+2. Choose **File → Add-ons… → Load library…** and select `target/release/uv3d_wave.dll` on Windows.
+3. Open [Wave-Tools.uv](examples/Wave-Tools.uv) and press **Space** over the viewport to play. To build it yourself, press **Tab** over the Node Editor, place **Wave Grid**, then add **Wave Ripple** with the grid selected.
+
+Only load trusted libraries. They run in the uv3D process. Loading applies to this session unless you enable **Load this library at startup**. Projects preserve missing nodes and their settings, and never load executable code from project paths.
 
 ## Project files
 

@@ -9,6 +9,7 @@ use super::{
     snap::Snapping,
     topology::{Step, Strip},
 };
+use crate::keymap::Action as Shortcut;
 use crate::{
     geometry::Mesh,
     graph::{Attribute, AttributeType, Element, Graph, Kind, NodeId, Scene, Transform, Value},
@@ -96,6 +97,8 @@ pub struct Objects {
     tool_scroll: bool,
     #[serde(skip)]
     pub(super) cache: MeshCache,
+    #[serde(skip)]
+    pub(crate) viewer_cache: Option<Box<MeshCache>>,
     #[serde(skip)]
     pub(super) pairs: Option<Box<super::pairs::PairView>>,
     #[serde(skip)]
@@ -333,7 +336,7 @@ impl Objects {
             return Some(preview.hint());
         }
         if self.pie.is_some() {
-            return Some("Choose a mode    •    Click or release Tab over a mode    •    Right click or Esc  Cancel".to_owned());
+            return Some("Choose a mode    •    Click or release the shortcut over a mode    •    Right click or Esc  Cancel".to_owned());
         }
         if self.edit_menu.is_some() {
             return Some("Choose an operation    •    Click or press Enter    •    Right click or Esc  Cancel".to_owned());
@@ -678,7 +681,8 @@ impl Objects {
         selected: &mut Vec<NodeId>,
     ) {
         let op = self.operation.as_mut().unwrap();
-        ctx.input(|i| op.input(&i.events, starting, &mut self.settings.proportional));
+        let keys = crate::keymap::Keymap::current(ctx);
+        ctx.input(|i| op.input(&i.events, starting, &mut self.settings.proportional, &keys));
         let cancel = ctx.input(|i| {
             i.key_pressed(Key::Escape) || i.pointer.button_pressed(PointerButton::Secondary)
         });
@@ -1105,7 +1109,7 @@ impl Objects {
             ctx.request_repaint();
             return true;
         }
-        let shortcuts = can_select && ctx.input(|i| !i.modifiers.any());
+        let shortcuts = can_select;
         if shortcuts && !painting {
             self.selection.shortcuts(ctx, edit.is_some());
         }
@@ -1125,12 +1129,12 @@ impl Objects {
         }
         let tool = if shortcuts && attribute.is_none() {
             [
-                (Key::G, Tool::Move),
-                (Key::R, Tool::Rotate),
-                (Key::S, Tool::Scale),
+                (Shortcut::Move, Tool::Move),
+                (Shortcut::Rotate, Tool::Rotate),
+                (Shortcut::Scale, Tool::Scale),
             ]
             .into_iter()
-            .find(|(k, _)| ctx.input(|i| i.key_pressed(*k)))
+            .find(|(k, _)| k.take(ctx))
             .map(|(_, tool)| tool)
         } else {
             None
@@ -1141,11 +1145,11 @@ impl Objects {
             && let Some(id) = edit
         {
             for (key, to) in [
-                (Key::Num1, Element::Vertex),
-                (Key::Num2, Element::Edge),
-                (Key::Num3, Element::Face),
+                (Shortcut::Vertex, Element::Vertex),
+                (Shortcut::Edge, Element::Edge),
+                (Shortcut::Face, Element::Face),
             ] {
-                if ctx.input(|i| i.key_pressed(key)) {
+                if key.take(ctx) {
                     self.switch(graph, scene, id, to);
                     ctx.request_repaint();
                 }
@@ -1153,13 +1157,13 @@ impl Objects {
             if self.mode(id) == Mode::Paint {
                 let brush = self.brushes.get_mut(&id).unwrap();
                 brush.shortcuts(ctx);
-            } else if ctx.input(|i| i.key_pressed(Key::A)) {
+            } else if Shortcut::SelectAll.take(ctx) {
                 self.bezier = None;
                 Arc::make_mut(self.editing.get_mut(&id).unwrap()).select_all(scene, id);
             } else if let Some(a) = graph.attribute(id)
-                && ctx.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Delete))
+                && (Shortcut::ClearAttribute.pressed(ctx) || Shortcut::AssignAttribute.take(ctx))
             {
-                let value = if ctx.input(|i| i.key_pressed(Key::Delete)) {
+                let value = if Shortcut::ClearAttribute.take(ctx) {
                     a.settings.default_value.clone()
                 } else {
                     self.assignment(id, a)

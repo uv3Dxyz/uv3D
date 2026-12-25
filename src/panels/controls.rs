@@ -148,10 +148,11 @@ impl Controls {
             .on_hover_cursor(CursorIcon::Grab);
         if r.hovered() {
             self.hint = Some(
-                "Drag header  Move panel     •     Right click  Panel menu     •     Drag a corner  Split     •     Ctrl+Space  Maximize",
+                "Drag header  Move panel     •     Right click  Panel menu     •     Drag a corner  Split",
             );
         }
         self.handle_drag(&r, pane, None);
+        r.on_hover_text(Shortcut::Maximize.tooltip(ui.ctx(), "Maximize or restore panel"));
     }
 
     fn picker(&mut self, ui: &Ui, pane: Pane, rect: Rect, single: bool) -> Option<Action> {

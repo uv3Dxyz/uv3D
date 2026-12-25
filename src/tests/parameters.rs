@@ -1,9 +1,56 @@
 use super::*;
 
+#[test]
+fn parameter_inspector_links_live_fields_and_supports_undo() {
+    let (mut h, _) = knot_fields();
+    h.click(h.label("Parameters"));
+    for _ in 0..15 {
+        h.frame(vec![]);
+    }
+    h.click(h.label("Copy ID"));
+    assert_eq!(h.clipboard.as_deref(), Some("1.radius"));
+    h.click(h.label("Use own value"));
+    h.frame(vec![]);
+    let source = h
+        .labels
+        .iter()
+        .find(|(s, _)| s.ends_with(" · Tube radius"))
+        .unwrap()
+        .1;
+    h.click(source);
+    h.frame(vec![]);
+    assert_eq!(h.knot().radius, Tube::KNOT.thickness);
+    h.key(Key::Z, Modifiers::COMMAND);
+    assert_eq!(h.knot(), Tube::KNOT);
+    assert!(h.studio.graph.get(1).unwrap().bindings.is_empty());
+}
+
 fn knot_fields() -> (Harness, [Pos2; 3]) {
     let h = Harness::new(vec2(1440., 920.));
     let fields = ["Radius", "Tube radius", "Depth"].map(|name| pos2(1280., h.label(name).y));
     (h, fields)
+}
+
+#[test]
+fn linked_channel_icon_opens_the_corresponding_parameter() {
+    use uv3d::parameters::ParameterRef;
+    let (mut h, _) = knot_fields();
+    h.studio
+        .graph
+        .bind_parameter(
+            &ParameterRef::new(1, "tube_radius"),
+            Some(ParameterRef::new(3, "roughness")),
+        )
+        .unwrap();
+    h.frame(vec![]);
+    let x = h.size.x * (1. - 0.35 * 0.57) - 13.;
+    h.click(pos2(x, h.label("Tube radius").y));
+    for _ in 0..15 {
+        h.frame(vec![]);
+    }
+    h.click(h.label("Copy ID"));
+    assert_eq!(h.clipboard.as_deref(), Some("1.tube_radius"));
+    assert!(h.studio.graph.get(1).unwrap().tracks.is_empty());
 }
 
 fn backspace(h: &mut Harness, pos: Pos2) {

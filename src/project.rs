@@ -3,6 +3,7 @@
 mod recent;
 mod recovery;
 
+use crate::keymap::Action as Shortcut;
 use crate::{
     Graph, Layouts, Studio, Viewport, Workspace, files,
     nodes::SnapGrid,
@@ -11,6 +12,9 @@ use crate::{
 };
 use eframe::egui::*;
 use recent::Recent;
+pub(crate) fn settings_dir() -> Option<PathBuf> {
+    Recent::settings_dir()
+}
 use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -111,32 +115,24 @@ impl ProjectAction {
         if !ui.is_enabled() || Popup::is_any_open(ui.ctx()) {
             return None;
         }
-        ui.input(|i| {
-            if i.pointer.any_down() {
+        if ui.input(|i| i.pointer.any_down()) {
+            return None;
+        }
+        let typing = ui.ctx().text_edit_focused();
+        [
+            (Shortcut::NewProject, Self::New),
+            (Shortcut::OpenProject, Self::Open),
+            (Shortcut::Save, Self::Save),
+            (Shortcut::SaveAs, Self::SaveAs),
+        ]
+        .into_iter()
+        .find_map(|(shortcut, action)| {
+            // Saving commits an in-progress rename. Keep normal typing and
+            // clipboard shortcuts in the text field after a custom rebind.
+            if typing && !shortcut.default_pressed(ui.ctx()) {
                 return None;
             }
-            i.events.iter().find_map(|e| {
-                let Event::Key {
-                    key,
-                    pressed: true,
-                    repeat: false,
-                    modifiers,
-                    ..
-                } = e
-                else {
-                    return None;
-                };
-                if !(modifiers.command || modifiers.ctrl) || modifiers.alt {
-                    return None;
-                }
-                match (key, modifiers.shift) {
-                    (Key::N, false) => Some(Self::New),
-                    (Key::O, false) => Some(Self::Open),
-                    (Key::S, false) => Some(Self::Save),
-                    (Key::S, true) => Some(Self::SaveAs),
-                    _ => None,
-                }
-            })
+            shortcut.take(ui.ctx()).then_some(action)
         })
     }
 }

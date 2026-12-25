@@ -1,4 +1,5 @@
 use super::*;
+use crate::keymap::Action as Shortcut;
 
 #[derive(Clone, Copy)]
 struct Canvas {
@@ -172,27 +173,29 @@ impl Editor {
             && !ui.ctx().egui_wants_keyboard_input()
             && !Popup::is_any_open(ui.ctx())
         {
+            let ctx = ui.ctx();
+            if Shortcut::UvSelect.take(ctx) {
+                self.all(true);
+            }
+            if Shortcut::UvClear.take(ctx) {
+                self.all(false);
+            }
+            if Shortcut::UvFrame.take(ctx) {
+                self.fit(true);
+            }
+            if Shortcut::UvHome.take(ctx) {
+                self.fit(false);
+            }
+            if Shortcut::UvMove.take(ctx) {
+                self.tool = Tool::Move;
+            }
+            if Shortcut::UvRotate.take(ctx) {
+                self.tool = Tool::Rotate;
+            }
+            if Shortcut::UvScale.take(ctx) {
+                self.tool = Tool::Scale;
+            }
             ui.input(|i| {
-                if !i.modifiers.command {
-                    if i.key_pressed(Key::A) {
-                        self.all(!i.modifiers.alt);
-                    }
-                    if i.key_pressed(Key::F) {
-                        self.fit(true);
-                    }
-                    if i.key_pressed(Key::Home) {
-                        self.fit(false);
-                    }
-                    if i.key_pressed(Key::G) {
-                        self.tool = Tool::Move;
-                    }
-                    if i.key_pressed(Key::R) {
-                        self.tool = Tool::Rotate;
-                    }
-                    if i.key_pressed(Key::S) {
-                        self.tool = Tool::Scale;
-                    }
-                }
                 if let Some(p) = pointer
                     && i.smooth_scroll_delta.y != 0.
                 {

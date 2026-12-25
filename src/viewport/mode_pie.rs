@@ -1,4 +1,5 @@
 use super::*;
+use crate::keymap::Action as Shortcut;
 use std::f32::consts::PI;
 
 impl Mode {
@@ -41,13 +42,9 @@ impl Mode {
     }
 }
 
-pub(super) fn shortcut(ui: &Ui) -> bool {
-    let pressed = ui.input_mut(|i| {
-        [Modifiers::CTRL, Modifiers::COMMAND]
-            .into_iter()
-            .any(|mods| pressed_once(i, Key::Tab, mods) && i.consume_key(mods, Key::Tab))
-    });
-    if pressed {
+pub(super) fn shortcut(ui: &Ui) -> Option<Key> {
+    let pressed = Shortcut::ModePie.take_key(ui.ctx());
+    if pressed.is_some() {
         ui.memory_mut(|m| {
             m.move_focus(FocusDirection::None);
             if let Some(id) = m.focused() {
@@ -62,14 +59,16 @@ pub(super) struct ModePie {
     id: NodeId,
     start: Pos2,
     held: bool,
+    key: Key,
 }
 
 impl ModePie {
-    pub fn new(id: NodeId, start: Pos2) -> Self {
+    pub fn new(id: NodeId, start: Pos2, key: Key) -> Self {
         Self {
             id,
             start,
             held: true,
+            key,
         }
     }
 
@@ -86,7 +85,7 @@ impl ModePie {
         let point = ctx.pointer_interact_pos().unwrap_or(self.start);
         let inner = radius * 0.215;
         let gesture = point - self.start;
-        let released = self.held && ctx.input(|i| i.key_released(Key::Tab));
+        let released = self.held && ctx.input(|i| i.key_released(self.key));
         let flick = released && gesture.length() > inner * 0.8;
         if released {
             self.held = false;

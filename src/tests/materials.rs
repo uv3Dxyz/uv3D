@@ -239,3 +239,30 @@ fn material_properties_share_the_numeric_editor_and_undo() {
     h.key(Key::Z, Modifiers::COMMAND);
     assert_eq!(h.studio.graph, before);
 }
+
+#[test]
+fn node_tools_shader_clipboard_keeps_internal_wires_and_protects_active_output() {
+    let mut h = Harness::new(vec2(1440., 920.));
+    h.studio.open_material(3);
+    h.frame(vec![]);
+    h.frame(vec![]);
+    h.click(material_node(&h, 0).center());
+    h.key(Key::A, Modifiers::NONE);
+    h.key(Key::C, Modifiers::CTRL);
+    let text = h.clipboard.take().unwrap();
+    let before = shader(&h);
+    h.frame(vec![Event::Paste(text.clone())]);
+    assert!(h.studio.placing_nodes());
+    h.key(Key::Escape, Modifiers::NONE);
+    assert_eq!(shader(&h), before);
+    h.frame(vec![Event::Paste(text)]);
+    h.click(h.rect("canvas").center() + vec2(100., 0.));
+    let after = shader(&h);
+    assert_eq!(after["nodes"].as_array().unwrap().len(), 4);
+    assert_eq!(after["links"][1]["from"], 2);
+    assert_eq!(after["links"][1]["to"], 3);
+    assert_ne!(after["nodes"][3]["active"], true);
+    h.studio.graph.validate().unwrap();
+    h.key(Key::Z, Modifiers::CTRL);
+    assert_eq!(shader(&h), before);
+}

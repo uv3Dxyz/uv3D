@@ -1,4 +1,5 @@
 use super::{Parameters, line};
+use crate::keymap::Action as Shortcut;
 use crate::{
     curve::{Curve, Handle, Point},
     ui,
@@ -84,7 +85,7 @@ pub(super) fn editor(ui: &mut Ui, fields: &mut Parameters, id: Id, curve: &mut C
     let mut delete = interior
         && response.hovered()
         && !ui.ctx().egui_wants_keyboard_input()
-        && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Delete));
+        && Shortcut::Delete.take(ui.ctx());
     ui.horizontal(|ui| {
         ui.add_space(12.);
         ui.spacing_mut().item_spacing.x = 3.;

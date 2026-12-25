@@ -6,6 +6,7 @@ use super::{
     pick::View,
     ranges,
 };
+use crate::keymap::Action as Shortcut;
 use crate::{
     geometry::Mesh,
     graph::{Attribute, AttributeType, Element, Graph, Island, Kind, NodeId, Scene, SelectionPart},
@@ -126,33 +127,31 @@ impl Proportional {
         }
     }
 
-    pub(super) fn shortcut(&mut self, event: &Event, edit: bool) {
-        let Event::Key {
-            key: Key::O,
-            modifiers,
-            pressed: true,
-            repeat: false,
-            ..
-        } = event
-        else {
-            return;
-        };
-        if modifiers.matches_exact(Modifiers::NONE) {
+    pub(super) fn shortcut(
+        &mut self,
+        keys: &crate::keymap::Keymap,
+        event: &Event,
+        edit: bool,
+    ) -> bool {
+        if keys.event(Shortcut::Proportional, event) {
             self.toggle(edit);
-        } else if edit && modifiers.matches_exact(Modifiers::ALT) {
+        } else if edit && keys.event(Shortcut::Connected, event) {
             self.distance = if self.distance == Distance::Connected {
                 Distance::Spatial
             } else {
                 Distance::Connected
             };
             self.enabled = true;
-        } else if modifiers.matches_exact(Modifiers::SHIFT) {
+        } else if keys.event(Shortcut::CycleFalloff, event) {
             let current = Falloff::ALL
                 .iter()
                 .position(|&f| f == self.falloff)
                 .unwrap();
             self.falloff = Falloff::ALL[(current + 1) % Falloff::ALL.len()];
+        } else {
+            return false;
         }
+        true
     }
 
     pub(super) fn resize(&mut self, events: &[Event]) {

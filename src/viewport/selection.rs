@@ -6,6 +6,7 @@ use super::{
     pick::Picker,
     topology::Step,
 };
+use crate::keymap::Action as Shortcut;
 use crate::{
     graph::{NodeId, Scene},
     ui::{self, BAR, Icon, PURPLE, TEXT},
@@ -24,19 +25,16 @@ pub enum EditCommand {
 
 impl EditCommand {
     pub fn shortcut(ctx: &Context) -> Option<Self> {
-        ctx.input(|i| {
-            [
-                (Key::L, Modifiers::NONE, Self::LinkedUnderCursor),
-                (Key::L, Modifiers::CTRL, Self::LinkedToSelection),
-                (Key::L, Modifiers::COMMAND, Self::LinkedToSelection),
-                (Key::L, Modifiers::SHIFT, Self::Lasso),
-                (Key::H, Modifiers::NONE, Self::HideSelected),
-                (Key::H, Modifiers::SHIFT, Self::HideUnselected),
-                (Key::H, Modifiers::ALT, Self::Reveal),
-            ]
-            .into_iter()
-            .find_map(|(key, mods, command)| ui::pressed_once(i, key, mods).then_some(command))
-        })
+        [
+            (Shortcut::LinkedHover, Self::LinkedUnderCursor),
+            (Shortcut::Linked, Self::LinkedToSelection),
+            (Shortcut::EditLasso, Self::Lasso),
+            (Shortcut::Hide, Self::HideSelected),
+            (Shortcut::HideOthers, Self::HideUnselected),
+            (Shortcut::Reveal, Self::Reveal),
+        ]
+        .into_iter()
+        .find_map(|(key, command)| key.take(ctx).then_some(command))
     }
 }
 
@@ -44,16 +42,12 @@ impl Step {
     // egui also binds these keys to application zoom at the end of the
     // frame. Consume only the presses claimed by the edited viewport.
     pub fn shortcut(ctx: &Context) -> Option<Self> {
-        ctx.input_mut(|input| {
-            for (key, step) in [(Key::Plus, Self::Grow), (Key::Minus, Self::Shrink)] {
-                if input.consume_key(Modifiers::CTRL, key)
-                    || input.consume_key(Modifiers::COMMAND, key)
-                {
-                    return Some(step);
-                }
-            }
-            None
-        })
+        [
+            (Shortcut::Grow, Self::Grow),
+            (Shortcut::Shrink, Self::Shrink),
+        ]
+        .into_iter()
+        .find_map(|(key, step)| key.take(ctx).then_some(step))
     }
 }
 
@@ -67,25 +61,25 @@ pub enum ViewportTool {
     Lasso,
 }
 
-const TOOLS: [(ViewportTool, Icon, Key, &str); 4] = [
-    (ViewportTool::Tweak, Icon::Tweak, Key::T, "Tweak  (T)"),
+const TOOLS: [(ViewportTool, Icon, Shortcut, &str); 4] = [
+    (ViewportTool::Tweak, Icon::Tweak, Shortcut::Tweak, "Tweak"),
     (
         ViewportTool::Box,
         Icon::SelectBox,
-        Key::B,
-        "Select Box  (B)",
+        Shortcut::Box,
+        "Select Box",
     ),
     (
         ViewportTool::Circle,
         Icon::SelectCircle,
-        Key::C,
-        "Select Circle  (C)",
+        Shortcut::Circle,
+        "Select Circle",
     ),
     (
         ViewportTool::Lasso,
         Icon::SelectLasso,
-        Key::L,
-        "Select Lasso  (L)",
+        Shortcut::Lasso,
+        "Select Lasso",
     ),
 ];
 
@@ -108,17 +102,34 @@ impl Default for SelectionTools {
 }
 
 impl SelectionTools {
+    pub fn status(self, ctx: &Context) -> Option<String> {
+        let text = self.hint()?;
+        let mut result = text.to_owned();
+        if self.active == ViewportTool::Circle {
+            result.push_str(&format!(
+                "    •    {}  {}  Radius",
+                Shortcut::Smaller.hint(ctx),
+                Shortcut::Larger.hint(ctx)
+            ));
+        }
+        let box_key = Shortcut::Box.hint(ctx);
+        if self.active != ViewportTool::Expose && !box_key.is_empty() {
+            result.push_str(&format!("    •    {box_key}  Box"));
+        }
+        Some(result)
+    }
+
     pub fn hint(self) -> Option<&'static str> {
         match self.active {
             ViewportTool::Circle => Some(
-                "Select Circle    •    Drag  Select    •    [  ]  Radius    •    Shift + Drag  Add    •    Ctrl + Drag  Subtract    •    B  Box",
+                "Select Circle    •    Drag  Select    •    Shift + Drag  Add    •    Ctrl + Drag  Subtract",
             ),
             ViewportTool::Lasso => Some(
-                "Select Lasso    •    Drag  Trace outline    •    Shift + Drag  Add    •    Ctrl + Drag  Subtract    •    B  Box",
+                "Select Lasso    •    Drag  Trace outline    •    Shift + Drag  Add    •    Ctrl + Drag  Subtract",
             ),
-            ViewportTool::Tweak => Some(
-                "Tweak    •    Click  Select    •    Shift + Click  Toggle    •    Drag  Move    •    B  Box",
-            ),
+            ViewportTool::Tweak => {
+                Some("Tweak    •    Click  Select    •    Shift + Click  Toggle    •    Drag  Move")
+            }
             ViewportTool::Expose => Some(
                 "Expose Knots    •    Click anywhere on the curve to create a movable corner    •    Esc  Cancel",
             ),
@@ -138,15 +149,14 @@ impl SelectionTools {
             if editing && tool == ViewportTool::Lasso {
                 continue;
             }
-            if ctx.input(|i| ui::pressed_once(i, key, Modifiers::NONE)) {
+            if key.take(ctx) {
                 self.active = tool;
                 ctx.request_repaint();
             }
         }
         if self.active == ViewportTool::Circle {
-            let steps = ctx.input(|i| {
-                i.num_presses(Key::CloseBracket) as f32 - i.num_presses(Key::OpenBracket) as f32
-            });
+            let steps =
+                Shortcut::Larger.presses(ctx) as f32 - Shortcut::Smaller.presses(ctx) as f32;
             self.radius = (self.radius * 1.15_f32.powf(steps)).round().clamp(4., 300.);
         }
     }
@@ -158,14 +168,15 @@ impl SelectionTools {
             7,
             BAR,
         );
-        for (i, (tool, icon, _, name)) in TOOLS.into_iter().enumerate() {
-            let name = if editing && tool == ViewportTool::Lasso {
-                "Select Lasso  (Shift+L)"
+        for (i, (tool, icon, key, name)) in TOOLS.into_iter().enumerate() {
+            let key = if editing && tool == ViewportTool::Lasso {
+                Shortcut::EditLasso
             } else {
-                name
+                key
             };
+            let name = format!("{}  {}", name, key.hint(ui.ctx()));
             let at = start + direction * (i as f32 * 32.);
-            if ui::tool(ui, at, icon, name, self.active == tool).clicked() {
+            if ui::tool(ui, at, icon, &name, self.active == tool).clicked() {
                 self.active = tool;
                 ui.ctx().request_repaint();
             }

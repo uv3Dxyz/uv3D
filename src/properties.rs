@@ -64,6 +64,13 @@ pub fn show(
 ) {
     ui.painter().rect_filled(rect, 0, PANEL);
     let head = header(ui, rect, Icon::Sliders, "Node Properties");
+    if !selected
+        .last()
+        .and_then(|&id| graph.get(id))
+        .is_some_and(|n| matches!(n.kind, Kind::Viewer))
+    {
+        objects.viewer_cache = None;
+    }
     let Some(node) = selected.last().and_then(|&id| graph.get_mut(id)) else {
         ui.painter().text(
             rect.center(),
@@ -93,6 +100,8 @@ pub fn show(
             node.kind,
             Kind::JoinMesh
                 | Kind::JoinCurve
+                | Kind::Viewer
+                | Kind::Reroute
                 | Kind::MeshToCurve
                 | Kind::Mesh(_)
                 | Kind::Curve(_)
@@ -131,6 +140,10 @@ pub fn show(
     ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(&mut child, |ui| {
+            if !graph.containers.is_empty() {
+                eframe::egui::Frame::new().inner_margin(Margin::symmetric(12, 4))
+                    .show(ui, |ui| crate::nodes::container_properties(ui,graph,current));
+            }
             let current_node = graph.get(current).unwrap();
             let mask_warning = if matches!(current_node.kind, Kind::Transform(_)) {
                 graph.transform_mask(current_node).err()
@@ -192,7 +205,9 @@ pub fn show(
                 None
             };
             let mut fields = Parameters::begin(ui);
-            fields.keys=crate::timeline::Buttons::new(current_node,graph.timeline.frame);
+            if !graph.timeline.muted() {
+                fields.keys=crate::timeline::Buttons::new(current_node,graph);
+            }
             if current_node.attribute() {
                 let field = property(ui, "Attribute name");
                 let node = graph.get_mut(current).unwrap();
@@ -210,7 +225,14 @@ pub fn show(
             }
             let node=graph.get_mut(current).unwrap();
             match &mut node.kind {
-                Kind::Timeline => crate::timeline::node_controls(ui,graph),
+                Kind::Addon(instance)=>crate::addons::properties(ui,&mut fields,instance),
+                Kind::Timeline => crate::timeline::node_controls(ui,graph,current),
+                Kind::Reroute => { ui.weak("Passes geometry through unchanged. Drag the output to branch this wire."); }
+                Kind::Viewer => {
+                    let cache = objects.viewer_cache.get_or_insert_default();
+                    eframe::egui::Frame::new().inner_margin(Margin::symmetric(12, 5))
+                        .show(ui, |ui|crate::nodes::viewer(ui,graph,current,cache));
+                },
                 Kind::Mesh(data) => section(ui,"Mesh data",|ui| {
                     let Some(data)=data else {
                         ui.label("Empty mesh");
@@ -561,10 +583,11 @@ pub fn show(
                 }
             }
             if let Some((path,remove))=fields.keys.action.take() && graph.key_node(current,Some(&path),remove) {
-                crate::timeline::request_panel(ui.ctx());
+                crate::timeline::reveal_key(ui.ctx(),current,Some(path),graph.timeline.frame);
             }
             fields.finish(ui);
             embedded_properties(ui,graph,objects,current);
+            crate::parameter::show(ui,graph,current);
             if filter {
                 section(ui, "Result", |ui| match graph.filter_output(current) {
                     Ok(crate::graph::FilterOutput::Constant(value)) => {
@@ -665,7 +688,8 @@ fn conversion_properties(ui: &mut Ui, graph: &mut Graph, id: NodeId, fields: &mu
     let node = graph.get_mut(id).unwrap();
     let connected = node.inputs.get(1).is_some_and(Option::is_some);
     let to_curve = matches!(node.kind, Kind::MeshToCurve);
-    section(ui, node.kind.name(), |ui| {
+    let title = node.kind.name().to_owned();
+    section(ui, &title, |ui| {
         let hint = if let Kind::ExtrudeCurve {
             distance,
             direction,
@@ -1641,7 +1665,7 @@ fn row_rect(ui: &Ui, mut field: Rect) -> Rect {
     field
 }
 
-fn reset_field(ui: &Ui, field: Rect) -> bool {
+pub(crate) fn reset_field(ui: &Ui, field: Rect) -> bool {
     reset_requested(ui, row_rect(ui, field))
 }
 

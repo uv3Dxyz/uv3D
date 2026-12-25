@@ -18,6 +18,8 @@ pub use bone::BoneSpace;
 pub use bone_deform::BoneDeform;
 pub use weights::{TargetMix, WeightField};
 mod cache;
+mod editor;
+pub(crate) use editor::Container;
 mod transforms;
 pub use embedded::{EmbeddedAttribute, MaterialRange, MeshData};
 mod splines;
@@ -348,6 +350,7 @@ pub struct Scene {
 
 #[derive(Clone)]
 enum Layer<'a> {
+    Addon(NodeId, &'a crate::addons::Instance),
     Transform(Transform, Option<Cow<'a, Attribute>>),
     Model(&'a Node, usize, ModelInputs<'a>),
 }
@@ -669,6 +672,9 @@ pub enum FilterOutput<'a> {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Kind {
+    Reroute,
+    Viewer,
+    Addon(Box<crate::addons::Instance>),
     Timeline,
     Source(Primitive),
     Mesh(Option<MeshData>),
@@ -902,7 +908,7 @@ impl Kind {
 
     fn fixed_curve_type(&self) -> Option<bool> {
         match self {
-            Self::Transform(_) | Self::Material(_) => None,
+            Self::Transform(_) | Self::Material(_) | Self::Viewer | Self::Reroute => None,
             Self::Curve(_)
             | Self::Spline(_)
             | Self::CurvePrimitive(_)
@@ -946,9 +952,12 @@ impl Kind {
         })
     }
 
-    pub fn name(&self) -> &'static str {
+    pub fn name(&self) -> &str {
         match self {
+            Self::Addon(instance) => &instance.spec.label,
             Self::Timeline => "Timeline",
+            Self::Viewer => "Geometry Viewer",
+            Self::Reroute => "Reroute",
             Self::Source(Primitive::Obj(_)) => "Load OBJ",
             Self::Mesh(_) => "Mesh",
             Self::SaveObj(_) => "Save OBJ",
@@ -1027,7 +1036,18 @@ impl Kind {
 
     pub fn reset(&self) -> Self {
         match self {
+            Self::Addon(a) => {
+                let mut reset = a.clone();
+                for param in &a.spec.parameters {
+                    reset
+                        .values
+                        .insert(param.key.clone(), param.default.clone());
+                }
+                Self::Addon(reset)
+            }
             Self::Timeline => Self::Timeline,
+            Self::Viewer => Self::Viewer,
+            Self::Reroute => Self::Reroute,
             Self::Source(Primitive::Tube(tube)) => Self::Source(Primitive::Tube(tube.defaults())),
             Self::Source(Primitive::Cube { .. }) => Self::Source(Primitive::CUBE),
             Self::Transform(_) => Self::Transform(Transform::default()),
@@ -1143,8 +1163,20 @@ pub struct Connection {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Node {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub muted: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub thumbnail: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub profile: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) tracks: Vec<crate::timeline::Track>,
+    /// Only the viewport timeline lives in tracks. The editor can work
+    /// directly on any of these other timelines without evaluating them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) timeline_tracks: BTreeMap<NodeId, Arc<Vec<crate::timeline::Track>>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) bindings: BTreeMap<String, crate::parameter::Binding>,
     pub id: NodeId,
     pub name: String,
     pub kind: Kind,
@@ -1182,7 +1214,12 @@ impl Node {
         visible: bool,
     ) -> Self {
         let mut node = Self {
+            muted: false,
+            thumbnail: false,
+            profile: false,
             tracks: Vec::new(),
+            timeline_tracks: BTreeMap::new(),
+            bindings: BTreeMap::new(),
             id,
             name: kind.name().to_owned(),
             kind,
@@ -1354,7 +1391,7 @@ impl Node {
             self.prune_pairs();
             if let Some(mix) = self.kind.target_mix_mut() {
                 mix.retain_targets(&self.inputs[1..]);
-                if !self.tracks.is_empty() {
+                if !self.tracks.is_empty() || !self.timeline_tracks.is_empty() {
                     let inputs = self.inputs[1..].to_vec();
                     self.remap_weight_keys(|id| inputs.contains(&Some(id)).then_some(id));
                 }
@@ -1415,6 +1452,9 @@ impl Node {
 
     // The deformation preserves the third mesh's topology and local axes.
     pub fn primary_input(&self) -> Option<NodeId> {
+        if self.muted && self.group_input() {
+            return self.inputs.iter().flatten().copied().next();
+        }
         let index = if self.kind.deform() { 2 } else { 0 };
         self.inputs.get(index).copied().flatten()
     }
@@ -1460,8 +1500,11 @@ impl Node {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Graph {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) containers: Vec<Container>,
     #[serde(default)]
     pub(crate) timeline: crate::timeline::Timeline,
+    #[serde(serialize_with = "crate::parameter::serialize_nodes")]
     pub nodes: Vec<Node>,
     next_id: NodeId,
     #[serde(skip)]
@@ -1470,11 +1513,14 @@ pub struct Graph {
     splines: cache::SplineCache,
     #[serde(skip)]
     pub(crate) models: ModelCache,
+    #[serde(skip)]
+    pub(crate) parameter_cache: uv3d::parameters::Registry,
 }
 
 impl Default for Graph {
     fn default() -> Self {
         Self {
+            containers: vec![],
             timeline: Default::default(),
             nodes: vec![
                 Node::new(
@@ -1503,6 +1549,7 @@ impl Default for Graph {
             filters: Default::default(),
             splines: Default::default(),
             models: Default::default(),
+            parameter_cache: Default::default(),
         }
     }
 }
@@ -1510,12 +1557,14 @@ impl Default for Graph {
 impl Graph {
     pub fn empty() -> Self {
         Self {
+            containers: vec![],
             timeline: Default::default(),
             nodes: Vec::new(),
             next_id: 1,
             filters: Default::default(),
             splines: Default::default(),
             models: Default::default(),
+            parameter_cache: Default::default(),
         }
     }
 
@@ -1549,7 +1598,11 @@ impl Graph {
                 return false;
             };
             match n.kind {
-                Kind::Transform(_) | Kind::Material(_) | Kind::SplinesToPointPairs(_) => {
+                Kind::Transform(_)
+                | Kind::Material(_)
+                | Kind::Viewer
+                | Kind::Reroute
+                | Kind::SplinesToPointPairs(_) => {
                     if n.inputs
                         .get(if input == 0 { 1 } else { 0 })
                         .copied()
@@ -1641,12 +1694,14 @@ impl Graph {
         {
             return Err("Duplicate or invalid node ID.");
         }
-        let mut consumers = vec![Vec::new(); self.nodes.len()];
-        let mut incoming = vec![0usize; self.nodes.len()];
+        let mut dependencies = uv3d::dependency::DependencyGraph::default();
         for (i, node) in self.nodes.iter().enumerate() {
+            dependencies.add(i);
             let slots = node.inputs.len();
             let valid = match node.kind {
+                Kind::Viewer | Kind::Reroute => slots == 1,
                 Kind::Timeline => slots == 0 && !node.visible,
+                Kind::Addon(ref a) => slots == usize::from(!a.generator()) && a.valid(),
                 Kind::SaveObj(_) => slots == 1 && !node.visible,
                 Kind::Spline(ref s) => slots == 0 && s.valid(),
                 Kind::CurvePrimitive(p) => slots == 0 && p.valid(),
@@ -1800,8 +1855,7 @@ impl Graph {
                 {
                     return Err("Invalid node connection.");
                 }
-                consumers[from].push(i);
-                incoming[i] += 1;
+                dependencies.edge(from, i);
             }
             seen.clear();
             for id in &node.attributes {
@@ -1821,18 +1875,15 @@ impl Graph {
                 {
                     return Err("Invalid attribute group connection.");
                 }
-                consumers[from].push(i);
-                incoming[i] += 1;
+                dependencies.edge(from, i);
             }
         }
         // Check the whole graph, including hidden branches, without evaluating it.
-        let mut ready: Vec<_> = (0..self.nodes.len())
-            .filter(|&i| incoming[i] == 0)
-            .collect();
-        let mut visited = 0;
         let mut types = vec![None; self.nodes.len()];
-        while let Some(i) = ready.pop() {
-            visited += 1;
+        for i in dependencies
+            .schedule()
+            .map_err(|_| "The node graph contains a cycle.")?
+        {
             // Each edge of a Transform or Material carries the same geometry
             // type. Resolve it once in dependency order, including mask inputs.
             let node = &self.nodes[i];
@@ -1846,16 +1897,9 @@ impl Graph {
                 }
             }
             types[i] = node.kind.fixed_curve_type().or(ty);
-            for &next in &consumers[i] {
-                incoming[next] -= 1;
-                if incoming[next] == 0 {
-                    ready.push(next);
-                }
-            }
         }
-        if visited != self.nodes.len() {
-            return Err("The node graph contains a cycle.");
-        }
+        self.validate_parameter_links()?;
+        self.validate_containers()?;
         if self.nodes.iter().any(|node| !node.valid_branches(self)) {
             return Err("Invalid spline branch.");
         }
@@ -1863,6 +1907,7 @@ impl Graph {
     }
 
     pub fn normalize_after_load(&mut self) {
+        self.adopt_legacy_timeline();
         // A legacy save node inherits the domain of its old source. An
         // unloaded legacy file node has no domain information and uses Vertex.
         for node in &mut self.nodes {
@@ -1905,6 +1950,7 @@ impl Graph {
             }
         }
         names::assign(&[], &mut self.nodes);
+        self.seek(self.timeline.frame);
     }
 
     pub fn rename(&mut self, id: NodeId, requested: &str) {
@@ -2223,7 +2269,13 @@ impl Graph {
         let mut base = Quat::IDENTITY;
         let mut source = node.primary_input();
         while let Some(input) = source.and_then(|id| self.get(id)) {
+            if input.muted {
+                source = input.primary_input();
+                continue;
+            }
             match input.kind {
+                Kind::Reroute | Kind::Viewer => {}
+                Kind::Addon(ref a) if !a.generator() => {}
                 Kind::Transform(t) if input.inputs[1].is_none() => layers.push(t),
                 Kind::RigidAlignment(_) => {
                     // This rotation is fitted from geometry. Use the evaluated
@@ -2281,7 +2333,19 @@ impl Graph {
     fn topology(&self, mut id: NodeId) -> Option<NodeId> {
         loop {
             let node = self.get(id)?;
+            if node.muted {
+                id = node.primary_input()?;
+                continue;
+            }
             match node.kind {
+                Kind::Reroute | Kind::Viewer => id = node.primary_input()?,
+                Kind::Addon(ref a) => {
+                    if a.generator() {
+                        return Some(id);
+                    } else {
+                        id = node.primary_input()?;
+                    }
+                }
                 Kind::Source(_)
                 | Kind::Mesh(_)
                 | Kind::Bone(_)
@@ -2510,6 +2574,12 @@ impl Graph {
             let Some(node) = self.get(id) else {
                 continue;
             };
+            if node.muted {
+                if let Some(input) = node.primary_input() {
+                    stack.push((input, material, slots, layers, None));
+                }
+                continue;
+            }
             // Resolve attachments after all the local and connected splines have
             // received their transforms, including masks above this group.
             if !node.branches.is_empty() && matches!(node.kind, Kind::Curve(_) | Kind::JoinCurve) {
@@ -2582,6 +2652,23 @@ impl Graph {
                     continue;
                 }
                 Kind::Mesh(None) | Kind::Source(Primitive::Obj(None)) => continue,
+                Kind::Addon(a) => {
+                    if a.generator() {
+                        if let Some(shape) = a.generate(id, self.timeline) {
+                            let mut part = Part::new(
+                                root,
+                                id,
+                                slots,
+                                shape,
+                                material.map(|m| m.0).unwrap_or_default(),
+                            );
+                            part.shader = material.and_then(|m| m.1).cloned();
+                            self.apply_layers(scene, part, &layers);
+                        }
+                        continue;
+                    }
+                    layers.push((Layer::Addon(id, a), slots.len()));
+                }
                 Kind::Source(shape) => {
                     let mut part = Part::new(
                         root,
@@ -2812,6 +2899,7 @@ impl Graph {
                         layers.push((Layer::Transform(transform, mask), slots.len()));
                     }
                 }
+                Kind::Viewer | Kind::Reroute => {}
                 Kind::Material(m) => {
                     material.get_or_insert((*m, node.shader.as_ref()));
                 }
@@ -2909,6 +2997,7 @@ impl Graph {
                 level = *depth;
             }
             match layer {
+                Layer::Addon(id, a) => a.modify(*id, self.timeline, &mut part),
                 Layer::Transform(transform, mask) => {
                     part.transform(*transform, mask.as_deref(), *depth)
                 }
@@ -3064,6 +3153,7 @@ impl Graph {
         if slot == 0 && previous.is_some() {
             self.prune_branches();
         }
+        self.prune_parameter_links();
         true
     }
 
@@ -3078,6 +3168,7 @@ impl Graph {
                 self.restore_display(previous);
             }
             self.prune_branches();
+            self.prune_parameter_links();
         }
     }
 
@@ -3110,7 +3201,18 @@ impl Graph {
     }
 
     pub fn duplicate(&mut self, ids: &[NodeId]) -> Vec<NodeId> {
-        let mut copies: Vec<_> = ids.iter().filter_map(|&id| self.get(id).cloned()).collect();
+        let copies = ids.iter().filter_map(|&id| self.get(id).cloned()).collect();
+        let containers = self.containers.clone();
+        let (selection, remap) = self.insert_copies(copies, &containers);
+        self.duplicate_timelines(ids, &remap);
+        selection
+    }
+
+    fn insert_copies(
+        &mut self,
+        mut copies: Vec<Node>,
+        containers: &[Container],
+    ) -> (Vec<NodeId>, HashMap<NodeId, NodeId>) {
         let mut remap = HashMap::new();
         for node in &mut copies {
             if node.attribute() && node.attribute_name.is_empty() {
@@ -3142,6 +3244,10 @@ impl Graph {
         // should point to the new nodes, regardless of selection order.
         let mut selection = Vec::with_capacity(copies.len());
         for mut node in copies {
+            if let Kind::Addon(a) = &mut node.kind {
+                a.clear_cache();
+            }
+            node.remap_bindings(&remap);
             node.viewport_transform = false;
             if let Some(attribute) = node.kind.attribute_data_mut() {
                 let remap_key = |mut key: MeshKey| {
@@ -3206,10 +3312,13 @@ impl Graph {
                 self.sync_field_name(id);
             }
         }
-        selection
+        self.copy_containers(containers, &remap);
+        (selection, remap)
     }
 
     pub fn clear(&mut self) {
+        self.reset_timeline_source();
+        self.containers.clear();
         self.nodes.clear();
         self.splines = Default::default();
         self.filters.clear();
@@ -3217,6 +3326,8 @@ impl Graph {
     }
 
     pub fn remove(&mut self, ids: &[NodeId]) {
+        self.trim_containers(ids);
+        self.remove_timelines(ids);
         for &id in ids {
             self.splines.remove(id);
         }
@@ -3283,6 +3394,7 @@ impl Graph {
         }
         self.prune_branches();
         self.rebind_outputs();
+        self.prune_parameter_links();
         // Restore previews at the surviving ends of deleted visible branches.
         // Deleting a duplicate must not unhide an input still used elsewhere.
         let used: HashSet<_> = self.nodes.iter().flat_map(Node::geometry_sources).collect();
@@ -3494,7 +3606,11 @@ impl Graph {
         let meshes;
         let selected = if matches!(
             kind,
-            Kind::Transform(_) | Kind::Material(_) | Kind::CurveAttribute(..)
+            Kind::Transform(_)
+                | Kind::Material(_)
+                | Kind::Viewer
+                | Kind::Reroute
+                | Kind::CurveAttribute(..)
         ) {
             selected
         } else {
@@ -3577,8 +3693,10 @@ impl Graph {
             return self.add_from_selection(kind, selected.as_slice());
         }
         let selected = selected.filter(|&id| {
-            matches!(kind, Kind::Transform(_) | Kind::Material(_))
-                || self.is_curve(id) == matches!(kind, Kind::CurveAttribute(..))
+            matches!(
+                kind,
+                Kind::Transform(_) | Kind::Material(_) | Kind::Viewer | Kind::Reroute
+            ) || self.is_curve(id) == matches!(kind, Kind::CurveAttribute(..))
         });
         if kind.weighted_deform() {
             return self.add_deform(kind, selected.as_slice());
@@ -3682,6 +3800,17 @@ impl Graph {
                     position[0] += COLUMN_STEP;
                 }
             }
+            Kind::Addon(a) if a.generator() => {
+                if let Some(right) = self.nodes.iter().map(|n| n.position[0]).reduce(f32::max) {
+                    position = [
+                        right + COLUMN_STEP,
+                        self.nodes
+                            .iter()
+                            .map(|n| n.position[1])
+                            .fold(f32::INFINITY, f32::min),
+                    ];
+                }
+            }
             Kind::Timeline
             | Kind::Source(_)
             | Kind::Mesh(_)
@@ -3759,7 +3888,10 @@ impl Graph {
                     self.get_mut(source).unwrap().visible = false;
                 }
             }
-            Kind::Transform(_)
+            Kind::Viewer
+            | Kind::Reroute
+            | Kind::Addon(_)
+            | Kind::Transform(_)
             | Kind::Material(_)
             | Kind::Uv(_)
             | Kind::Process(_)
@@ -3831,7 +3963,11 @@ impl Graph {
         }
         let mut node = Node::new(id, kind, position, inputs, visible);
         node.name = self.unique_name(&node.name, None);
+        let timeline = matches!(node.kind, Kind::Timeline);
         self.nodes.push(node);
+        if timeline {
+            self.timeline_added(id);
+        }
         id
     }
 }

@@ -1,14 +1,31 @@
 //! Project clock and per-node animation channels. Seeking writes the same values
 //! the property editor writes, so evaluation, export and all renderers agree.
 mod buttons;
+mod curves;
+mod editor;
 mod panel;
+mod selection;
+use crate::keymap::Action as Shortcut;
+pub(crate) use selection::KeyClipboard;
+use selection::KeySelection;
+mod sources;
+mod transform;
+use sources::Source;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 pub(crate) use buttons::{Buttons, node_controls, request_panel};
+
+pub(crate) fn reveal_key(ctx: &Context, node: NodeId, path: Option<String>, frame: i32) {
+    ctx.data_mut(|d| {
+        d.insert_temp(
+            Id::unique("reveal animation key"),
+            Mark { node, path, frame },
+        )
+    });
+}
 
 use crate::{
     Graph, NodeId, Studio,
-    geometry::Primitive,
     graph::{Kind, Node},
     ui::*,
 };
@@ -24,6 +41,7 @@ const GOLD: Color32 = Color32::from_rgb(255, 202, 92);
 enum Interpolation {
     Constant,
     Linear,
+    Bezier,
     #[default]
     Smooth,
 }
@@ -32,9 +50,12 @@ enum Interpolation {
 #[serde(default)]
 pub(crate) struct Timeline {
     pub frame: i32,
-    start: i32,
-    end: i32,
-    fps: u32,
+    source: Source,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    editor: Option<NodeId>,
+    pub(crate) start: i32,
+    pub(crate) end: i32,
+    pub(crate) fps: u32,
     looping: bool,
     auto_key: bool,
     interpolation: Interpolation,
@@ -46,6 +67,8 @@ impl Default for Timeline {
     fn default() -> Self {
         Self {
             frame: 1,
+            source: Source::Project,
+            editor: None,
             start: 1,
             end: 250,
             fps: 24,
@@ -91,17 +114,43 @@ struct Keyframe {
     frame: i32,
     value: Value,
     interpolation: Interpolation,
+    #[serde(default, skip_serializing_if = "curves::automatic")]
+    handles: [curves::Handles; 3],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ChannelId {
+    node: NodeId,
+    path: String,
+    component: usize,
+}
+
+// Earlier projects stored English labels as identifiers.
+fn read_path<'de, D: serde::Deserializer<'de>>(de: D) -> Result<String, D::Error> {
+    Ok(String::deserialize(de)?
+        .to_ascii_lowercase()
+        .replace(' ', "_"))
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Track {
+    // Older projects only exposed one RGB channel, Material base_color.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rgb: Option<bool>,
+    #[serde(deserialize_with = "read_path")]
     path: String,
     keys: Vec<Keyframe>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rest: Option<Value>,
 }
 
 impl Track {
+    fn rest(&self) -> Value {
+        self.rest.unwrap_or_else(|| self.keys[0].value)
+    }
+
     fn target(&self) -> Option<NodeId> {
-        self.path.strip_prefix("Weight ")?.parse().ok()
+        self.path.strip_prefix("weight_")?.parse().ok()
     }
 
     fn index(&self, frame: i32) -> Result<usize, usize> {
@@ -122,208 +171,161 @@ impl Track {
             Err(i) if i == self.keys.len() => return self.keys[i - 1].value,
             Err(i) => i,
         };
-        let (a, b) = (self.keys[i - 1], self.keys[i]);
-        let t = (frame - a.frame) as f64 / (b.frame - a.frame) as f64;
-        let t = match a.interpolation {
-            Interpolation::Constant => return a.value,
-            Interpolation::Linear => t,
-            Interpolation::Smooth => t * t * (3. - 2. * t),
-        };
-        std::array::from_fn(|j| (a.value[j] as f64 * (1. - t) + b.value[j] as f64 * t) as f32)
+        let mut value = [0.; 3];
+        for (c, v) in value.iter_mut().enumerate().take(self.components()) {
+            *v = self.segment(i - 1, c).value(frame as f64) as f32;
+        }
+        value
     }
 }
 
 struct Channel {
+    linkable: bool,
+    rgb: bool,
     path: String,
+    label: String,
     value: Value,
     range: std::ops::RangeInclusive<f32>,
 }
 
-// One mapping for both immutable reads and mutable sampling. No copies of
-// unrelated meshes, sculpt data or shader trees while recording.
-macro_rules! channels {
-    ($kind:expr, $scalar:ident, $color:ident) => {
-        match $kind {
-            Kind::Transform(t) | Kind::Bone(t) => {
-                for (i, axis) in ["X", "Y", "Z"].iter().enumerate() {
-                    $scalar!(format!("Translation {axis}"), t.translation[i]);
-                    $scalar!(format!("Rotation {axis}"), t.rotation[i]);
-                    $scalar!(format!("Scale {axis}"), t.scale[i]);
-                    $scalar!(format!("Pivot Location {axis}"), t.pivot[i]);
-                    $scalar!(format!("Pivot Rotation {axis}"), t.pivot_rotation[i]);
-                }
-            }
-            Kind::Source(Primitive::Cube { size }) => {
-                $scalar!("Size", *size, f32::from_bits(1)..=f32::MAX)
-            }
-            Kind::Source(Primitive::Tube(t)) => {
-                $scalar!("Radius", t.radius, f32::from_bits(1)..=f32::MAX);
-                $scalar!("Tube radius", t.thickness, f32::from_bits(1)..=f32::MAX);
-                if t.q > 0 {
-                    $scalar!("Depth", t.height);
-                }
-            }
-            Kind::Material(m) => {
-                $color!("Base color", m.color);
-                $scalar!("Metallic", m.metallic, 0.0..=1.);
-                $scalar!("Roughness", m.roughness, 0.0..=1.);
-            }
-            Kind::LoopCut(c) => $scalar!("Slide", c.slide, -0.99..=0.99),
-            Kind::Extrude(e) => $scalar!("Distance", e.distance),
-            Kind::ExtrudeCurve { distance, .. } => $scalar!("Distance", *distance),
-            Kind::Inset(s) => {
-                $scalar!("Thickness", s.thickness, 0.0..=f32::MAX);
-                $scalar!("Depth", s.depth);
-            }
-            Kind::Bevel(b) => $scalar!("Width", b.width, 0.0..=f32::MAX),
-            Kind::Solidify(s) => {
-                $scalar!("Thickness", s.thickness);
-                $scalar!("Offset", s.offset, -1.0..=1.);
-            }
-            Kind::SmoothMesh(s) => $scalar!("Factor", s.factor),
-            Kind::PokeFaces(p) => $scalar!("Offset", p.offset, -1000.0..=1000.),
-            Kind::Merge(m) => $scalar!("Distance", m.distance, 0.0..=f32::MAX),
-            Kind::Dissolve(d) => $scalar!("Max angle", d.angle, 0.0..=180.),
-            Kind::TrisToQuads(q) => {
-                $scalar!("Face Angle", q.face_angle, 0.0..=180.);
-                $scalar!("Shape Angle", q.shape_angle, 0.0..=90.);
-            }
-            _ => {}
-        }
-    };
+fn channels(fields: Vec<crate::parameter::Field>) -> Vec<Channel> {
+    use uv3d::parameters::Value as Param;
+    fields
+        .into_iter()
+        .filter(|f| f.spec.animatable)
+        .filter_map(|f| {
+            let value = match f.value {
+                Param::Float(x) => [x, 0., 0.],
+                Param::Color(rgb) => rgb.map(f32::from),
+                _ => return None,
+            };
+            let [lo, hi] = f.spec.limits?;
+            Some(Channel {
+                linkable: f.spec.linkable,
+                rgb: matches!(f.spec.default, Param::Color(_)),
+                path: f.spec.key,
+                label: f.spec.label,
+                value,
+                range: lo as f32..=hi as f32,
+            })
+        })
+        .collect()
 }
 
 fn properties(kind: &Kind) -> Vec<Channel> {
-    let mut list = Vec::new();
-    macro_rules! scalar {
-        ($name:expr,$v:expr) => {
-            scalar!($name, $v, f32::MIN..=f32::MAX)
-        };
-        ($name:expr,$v:expr,$range:expr) => {
-            list.push(Channel {
-                path: $name.into(),
-                value: [$v, 0., 0.],
-                range: $range,
-            })
-        };
-    }
-    macro_rules! color {
-        ($name:expr,$v:expr) => {
-            list.push(Channel {
-                path: $name.into(),
-                value: $v.map(f32::from),
-                range: 0.0..=255.,
-            })
-        };
-    }
-    channels!(kind, scalar, color);
-    list
+    channels(crate::parameter::settings_fields(kind))
 }
 
 impl Node {
     fn keyable(&self) -> Vec<Channel> {
-        let (mix, default) = match &self.kind {
-            Kind::BoneDeform(s) => (&s.mix, 1.),
-            Kind::BlendShape(s) => (&s.mix, 0.),
-            _ => return properties(&self.kind),
-        };
-        self.inputs
-            .iter()
-            .skip(1)
-            .flatten()
-            .map(|&id| Channel {
-                path: format!("Weight {id}"),
-                value: [mix.weight(id, default), 0., 0.],
-                range: 0.0..=1.,
-            })
-            .collect()
+        channels(self.parameter_fields())
     }
 
     pub(crate) fn remap_weight_keys(&mut self, mut remap: impl FnMut(NodeId) -> Option<NodeId>) {
-        self.tracks.retain_mut(|track| {
-            let Some(target) = track.target() else {
-                return true;
-            };
-            let Some(id) = remap(target) else {
-                return false;
-            };
-            if target != id {
-                track.path = format!("Weight {id}");
-            }
-            true
-        });
+        for tracks in std::iter::once(&mut self.tracks)
+            .chain(self.timeline_tracks.values_mut().map(Arc::make_mut))
+        {
+            tracks.retain_mut(|track| {
+                let Some(target) = track.target() else {
+                    return true;
+                };
+                let Some(id) = remap(target) else {
+                    return false;
+                };
+                if target != id {
+                    track.path = format!("weight_{id}");
+                }
+                true
+            });
+        }
+        self.timeline_tracks.retain(|_, tracks| !tracks.is_empty());
     }
 
     fn sample_keys(&mut self, frame: i32) {
+        self.apply_tracks(Some(frame));
+    }
+
+    pub(crate) fn track_value(
+        &self,
+        spec: &uv3d::parameters::Descriptor,
+        frame: Option<i32>,
+    ) -> Option<uv3d::parameters::Value> {
+        use uv3d::parameters::Value as Param;
+        let track = self.tracks.iter().find(|t| t.path == spec.key)?;
+        let value = frame.map_or_else(|| track.rest(), |f| track.sample(f));
+        spec.constrained(match spec.default {
+            Param::Color(_) => Param::Color(value.map(|x| x.round() as u8)),
+            Param::Float(_) => Param::Float(value[0]),
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn set_track_base(&mut self, key: &str, value: &uv3d::parameters::Value) -> bool {
+        use uv3d::parameters::Value as Param;
+        let Some(track) = self.tracks.iter_mut().find(|t| t.path == key) else {
+            return false;
+        };
+        track.rest = Some(match value {
+            Param::Color(rgb) => rgb.map(f32::from),
+            Param::Float(x) => [*x, 0., 0.],
+            _ => return false,
+        });
+        true
+    }
+
+    pub(crate) fn apply_tracks(&mut self, frame: Option<i32>) {
         if self.tracks.is_empty() {
             return;
         }
-        let default = f32::from(self.bone_deform());
-        if let Some(mix) = self.kind.target_mix_mut() {
-            for track in &self.tracks {
-                if let Some(id) = track.target() {
-                    let value = track.sample(frame)[0];
-                    if value == default {
-                        mix.weights.remove(&id);
-                    } else {
-                        mix.weights.insert(id, value);
-                    }
-                }
-            }
-            return;
-        }
-        let sample = |path: &str| {
-            self.tracks
-                .iter()
-                .find(|t| t.path == path)
-                .map(|t| t.sample(frame))
-        };
-        macro_rules! scalar {
-            ($name:expr,$v:expr $(,$range:expr)?) => {
-                if let Some(value) = sample(&$name) {
-                    $v = value[0];
-                }
-            };
-        }
-        macro_rules! color {
-            ($name:expr,$v:expr) => {
-                if let Some(value) = sample($name) {
-                    $v = value.map(|c| c.round() as u8);
-                }
-            };
-        }
-        let before = if let Kind::Material(m) = self.kind {
-            Some(m)
-        } else {
-            None
-        };
-        channels!(&mut self.kind, scalar, color);
-        if let Kind::Material(m) = self.kind
-            && before != Some(m)
-            && let Some(tree) = &mut self.shader
-        {
-            Arc::make_mut(tree).sync_surface(m);
-        }
+        let values = self
+            .parameter_fields()
+            .into_iter()
+            .filter_map(|f| {
+                let value = self.track_value(&f.spec, frame)?;
+                Some((f.spec.key, value))
+            })
+            .collect();
+        self.apply_parameters(&values);
     }
 
-    fn record(&mut self, channel: Channel, clock: Timeline) {
-        let track = if let Some(track) = self.tracks.iter_mut().find(|t| t.path == channel.path) {
+    fn record(&mut self, channel: Channel, clock: Timeline, initial: Value) {
+        let track = if let Some(track) = self
+            .editor_tracks_mut(clock)
+            .iter_mut()
+            .find(|t| t.path == channel.path)
+        {
             track
         } else {
-            self.tracks.push(Track {
-                path: channel.path,
-                keys: vec![],
-            });
-            self.tracks.last_mut().unwrap()
+            let rest = self
+                .tracks
+                .iter()
+                .chain(
+                    self.timeline_tracks
+                        .values()
+                        .flat_map(|tracks| tracks.iter()),
+                )
+                .find(|t| t.path == channel.path)
+                .map_or(initial, Track::rest);
+            self.add_editor_track(
+                clock,
+                Track {
+                    rgb: (channel.rgb != (channel.path == "base_color")).then_some(channel.rgb),
+                    path: channel.path,
+                    keys: vec![],
+                    rest: Some(rest),
+                },
+            )
         };
-        let interpolation = track
-            .index(clock.frame)
-            .map_or(clock.interpolation, |i| track.keys[i].interpolation);
-        track.set(Keyframe {
-            frame: clock.frame,
-            value: channel.value,
-            interpolation,
-        });
+        if let Ok(i) = track.index(clock.frame) {
+            track.keys[i].value = channel.value;
+        } else {
+            track.set(Keyframe {
+                frame: clock.frame,
+                value: channel.value,
+                interpolation: clock.interpolation,
+                handles: Default::default(),
+            });
+        }
     }
 }
 
@@ -338,29 +340,43 @@ impl Graph {
         {
             return Err("Invalid timeline range or frame rate.");
         }
-        for node in self.nodes.iter().filter(|n| !n.tracks.is_empty()) {
+        self.validate_sources()?;
+        for node in self
+            .nodes
+            .iter()
+            .filter(|n| !n.tracks.is_empty() || !n.timeline_tracks.is_empty())
+        {
             let channels = node.keyable();
-            for (i, track) in node.tracks.iter().enumerate() {
-                let Some(c) = channels.iter().find(|c| c.path == track.path) else {
-                    return Err("Unknown animation property.");
-                };
-                if track.keys.is_empty()
-                    || node.tracks[..i].iter().any(|t| t.path == track.path)
-                    || track.keys.windows(2).any(|p| p[0].frame >= p[1].frame)
-                    || track.keys.iter().any(|key| {
-                        !(MIN..=MAX).contains(&key.frame)
-                            || !c.range.contains(&key.value[0])
-                            || !key.value.iter().all(|v| v.is_finite())
-                            || if track.path == "Base color" {
-                                key.value
+            for tracks in
+                std::iter::once(&node.tracks).chain(node.timeline_tracks.values().map(Arc::as_ref))
+            {
+                for (i, track) in tracks.iter().enumerate() {
+                    let Some(c) = channels.iter().find(|c| c.path == track.path) else {
+                        return Err("Unknown animation property.");
+                    };
+                    let invalid = |value: Value| {
+                        !c.range.contains(&value[0])
+                            || if c.rgb {
+                                value
                                     .iter()
                                     .any(|v| !c.range.contains(v) || v.fract() != 0.)
                             } else {
-                                key.value[1..] != [0., 0.]
+                                value[1..] != [0., 0.]
                             }
-                    })
-                {
-                    return Err("Invalid animation keys.");
+                    };
+                    if track.keys.is_empty()
+                        || (track.components() == 3) != c.rgb
+                        || track.rest.is_some_and(invalid)
+                        || tracks[..i].iter().any(|t| t.path == track.path)
+                        || track.keys.windows(2).any(|p| p[0].frame >= p[1].frame)
+                        || track.keys.iter().any(|key| {
+                            !(MIN..=MAX).contains(&key.frame)
+                                || !key.handles.iter().all(curves::Handles::valid)
+                                || invalid(key.value)
+                        })
+                    {
+                        return Err("Invalid animation keys.");
+                    }
                 }
             }
         }
@@ -373,6 +389,7 @@ impl Graph {
         for node in &mut self.nodes {
             node.sample_keys(self.timeline.frame);
         }
+        self.refresh_parameters();
     }
 
     // Undo snapshots and the saved-project check ignore only the playhead
@@ -386,8 +403,16 @@ impl Graph {
             ..a
         }) != b
             || self.nodes.len() != other.nodes.len()
+            || self.containers != other.containers
         {
             return false;
+        }
+        if a.frame != b.frame && self.nodes.iter().any(|n| !n.bindings.is_empty()) {
+            let mut left = self.clone();
+            let mut right = other.clone();
+            left.seek(b.frame);
+            right.seek(a.frame);
+            return left.nodes == other.nodes && right.nodes == self.nodes;
         }
         let matches_at = |node: &Node, target: &Node, frame| {
             let mut n = node.clone();
@@ -406,28 +431,40 @@ impl Graph {
 
     pub(crate) fn key_node(&mut self, id: NodeId, path: Option<&str>, remove: bool) -> bool {
         let clock = self.timeline;
+        if clock.muted() && !remove {
+            return false;
+        }
         let Some(node) = self.get_mut(id) else {
             return false;
         };
         let mut changed = false;
         if remove {
-            for track in &mut node.tracks {
-                if path.is_none_or(|p| p == track.path)
-                    && let Ok(i) = track.index(clock.frame)
+            for track in node.editor_tracks_mut(clock) {
+                if path.is_none_or(|p| {
+                    p == track.path || p.to_ascii_lowercase().replace(' ', "_") == track.path
+                }) && let Ok(i) = track.index(clock.frame)
                 {
                     track.keys.remove(i);
                     changed = true;
                 }
             }
             if changed {
-                node.tracks.retain(|t| !t.keys.is_empty());
-                node.sample_keys(clock.frame);
+                node.prune_editor_tracks(clock);
+                if clock.editing_id() == clock.active_id() {
+                    node.sample_keys(clock.frame);
+                }
                 self.timeline.revision = self.timeline.revision.wrapping_add(1);
             }
         } else {
             for channel in node.keyable() {
-                if path.map_or(!channel.path.starts_with("Pivot "), |p| p == channel.path) {
-                    node.record(channel, clock);
+                if !node.bindings.contains_key(&channel.path)
+                    && path.map_or(
+                        !channel.path.starts_with("pivot_") || matches!(node.kind, Kind::Addon(_)),
+                        |p| p == channel.path || p == channel.label,
+                    )
+                {
+                    let initial = channel.value;
+                    node.record(channel, clock, initial);
                     changed = true;
                 }
             }
@@ -439,7 +476,7 @@ impl Graph {
         let frame = self.timeline.frame;
         self.nodes
             .iter()
-            .flat_map(|n| &n.tracks)
+            .flat_map(|n| n.editor_tracks(self.timeline))
             .filter_map(|t| {
                 let i = t.keys.partition_point(|k| {
                     if forward {
@@ -458,13 +495,23 @@ impl Graph {
 
 #[derive(Default)]
 pub(crate) struct Playback {
+    transform: Option<transform::KeyTransform>,
+    graphs: std::collections::HashMap<u32, editor::View>,
     reverse: bool,
     started: Option<(f64, i32, u32)>,
-    selection: Option<Mark>,
+    selection: KeySelection,
     drag: Option<Drag>,
 }
 
-#[derive(Clone, PartialEq)]
+impl Playback {
+    pub(crate) fn clear_editor_selection(&mut self) {
+        self.graphs.clear();
+        self.selection.clear();
+        self.drag = None;
+    }
+}
+
+#[derive(Clone, PartialEq, Default)]
 struct Mark {
     node: NodeId,
     path: Option<String>,
@@ -482,35 +529,6 @@ struct Drag {
     copy: bool,
 }
 
-impl Graph {
-    fn edit_mark(&mut self, mark: &Mark, to: Option<i32>, copy: bool) -> bool {
-        let Some(node) = self.get_mut(mark.node) else {
-            return false;
-        };
-        let mut changed = false;
-        for track in &mut node.tracks {
-            if mark.includes(track) {
-                let i = track.index(mark.frame).unwrap();
-                let mut key = if copy {
-                    track.keys[i]
-                } else {
-                    track.keys.remove(i)
-                };
-                if let Some(frame) = to {
-                    key.frame = frame.clamp(MIN, MAX);
-                    track.set(key);
-                }
-                changed = true;
-            }
-        }
-        node.tracks.retain(|t| !t.keys.is_empty());
-        if changed {
-            self.seek(to.unwrap_or(self.timeline.frame));
-        }
-        changed
-    }
-}
-
 pub(crate) struct Snapshot {
     revision: u64,
     transforming: bool,
@@ -518,7 +536,7 @@ pub(crate) struct Snapshot {
 }
 
 impl Studio {
-    fn jump(&mut self, frame: i32) {
+    pub(crate) fn jump(&mut self, frame: i32) {
         self.playback.started = None;
         self.graph.seek(frame);
     }
@@ -584,70 +602,69 @@ impl Studio {
 
     pub(crate) fn time_shortcuts(&mut self, ctx: &Context, over: bool) {
         let t = self.graph.timeline;
-        if ctx.input(|i| pressed_once(i, Key::Space, Modifiers::NONE)) {
+        if Shortcut::Play.take(ctx) {
             self.toggle_play(ctx);
-        } else if ctx.input(|i| pressed_once(i, Key::Space, Modifiers::SHIFT)) {
+        } else if Shortcut::Reverse.take(ctx) {
             self.play(ctx, true);
         }
-        let jump = ctx.input(|i| {
-            if i.modifiers.shift_only() {
-                if i.key_pressed(Key::ArrowLeft) {
-                    return Some(t.start);
-                }
-                if i.key_pressed(Key::ArrowRight) {
-                    return Some(t.end);
-                }
-            }
-            if i.modifiers.is_none() {
-                if i.key_pressed(Key::ArrowLeft) {
-                    return Some(t.frame - 1);
-                }
-                if i.key_pressed(Key::ArrowRight) {
-                    return Some(t.frame + 1);
-                }
-                if i.key_pressed(Key::ArrowUp) {
-                    return self.graph.adjacent_key(true);
-                }
-                if i.key_pressed(Key::ArrowDown) {
-                    return self.graph.adjacent_key(false);
-                }
-            }
+        let jump = if Shortcut::FirstFrame.presses(ctx) > 0 {
+            Some(t.start)
+        } else if Shortcut::LastFrame.presses(ctx) > 0 {
+            Some(t.end)
+        } else if Shortcut::PrevFrame.presses(ctx) > 0 {
+            Some(t.frame - 1)
+        } else if Shortcut::NextFrame.presses(ctx) > 0 {
+            Some(t.frame + 1)
+        } else if Shortcut::NextKey.presses(ctx) > 0 {
+            self.graph.adjacent_key(true)
+        } else if Shortcut::PrevKey.presses(ctx) > 0 {
+            self.graph.adjacent_key(false)
+        } else {
             None
-        });
+        };
         if let Some(frame) = jump {
             self.jump(frame);
         }
-        if over
-            && ctx.input(|i| i.key_pressed(Key::Delete) || pressed_once(i, Key::X, Modifiers::NONE))
-            && let Some(mark) = self.playback.selection.take()
-        {
-            self.playback.started = None;
-            self.graph.edit_mark(&mark, None, false);
+        if over {
+            self.key_selection_shortcuts(ctx);
         }
     }
 
     pub(crate) fn before_keys(&self) -> Option<Snapshot> {
-        (self.graph.timeline.auto_key && self.playback.started.is_none() && !self.placing_nodes())
-            .then(|| Snapshot {
-                revision: self.graph.timeline.revision,
-                transforming: self.objects.busy(),
-                values: self
-                    .graph
-                    .nodes
-                    .iter()
-                    .map(|n| (n.id, n.keyable()))
-                    .collect(),
-            })
+        (self.graph.timeline.auto_key
+            && !self.graph.timeline.muted()
+            && self.playback.started.is_none()
+            && !self.placing_nodes())
+        .then(|| Snapshot {
+            revision: self.graph.timeline.revision,
+            transforming: self.objects.busy(),
+            values: self
+                .graph
+                .nodes
+                .iter()
+                .map(|n| {
+                    (
+                        n.id,
+                        n.keyable()
+                            .into_iter()
+                            .filter(|c| !n.bindings.contains_key(&c.path))
+                            .collect(),
+                    )
+                })
+                .collect(),
+        })
     }
 
     // Viewport transforms may live downstream of the active source. Use
     // the same target as G/R/S and make the initial pose keyable, too.
     pub(crate) fn key_viewport(&mut self, ctx: &Context) {
+        if self.graph.timeline.muted() {
+            return;
+        }
         let Some(remove) = buttons::key_shortcut(ctx) else {
             return;
         };
         self.playback.started = None;
-        let mut keyed = false;
         for &id in &self.selected {
             let Some(n) = self.graph.get(id) else {
                 continue;
@@ -663,10 +680,9 @@ impl Studio {
             } else {
                 continue;
             };
-            keyed |= self.graph.key_node(target, None, remove);
-        }
-        if keyed {
-            request_panel(ctx);
+            if self.graph.key_node(target, None, remove) {
+                reveal_key(ctx, target, None, self.graph.timeline.frame);
+            }
         }
     }
 
@@ -682,6 +698,7 @@ impl Studio {
     pub(crate) fn finish_keys(&mut self, ctx: &Context, before: Option<Snapshot>, allow_key: bool) {
         let clock = self.graph.timeline;
         if clock.auto_key
+            && !clock.muted()
             && let Some(snapshot) = before
             && snapshot.revision == clock.revision
         {
@@ -701,8 +718,13 @@ impl Studio {
                     continue;
                 }
                 for c in node.keyable() {
-                    if old.iter().any(|o| o.path == c.path && o.value != c.value) {
-                        node.record(c, clock);
+                    if node.bindings.contains_key(&c.path) {
+                        continue;
+                    }
+                    if let Some(previous) =
+                        old.iter().find(|o| o.path == c.path && o.value != c.value)
+                    {
+                        node.record(c, clock, previous.value);
                     }
                 }
             }
@@ -710,8 +732,22 @@ impl Studio {
         if allow_key
             && let Some(remove) = buttons::key_shortcut(ctx)
             && self.key_selected(remove)
+            && let Some(&node) = self.selected.last()
         {
-            request_panel(ctx);
+            reveal_key(ctx, node, None, clock.frame);
+        }
+        if let Some(mark) =
+            ctx.data_mut(|d| d.remove_temp::<Mark>(Id::unique("reveal animation key")))
+        {
+            if self.has_panel(crate::Editor::Curves) {
+                self.select_key(Some(mark));
+                for view in self.playback.graphs.values_mut() {
+                    view.fit();
+                }
+            } else {
+                self.show_timeline();
+            }
+            ctx.request_repaint();
         }
         if buttons::take_panel(ctx) {
             self.show_timeline();
@@ -729,13 +765,6 @@ impl Studio {
         {
             self.playback.started = None;
         }
-        if self.playback.selection.as_ref().is_some_and(|mark| {
-            !self
-                .graph
-                .get(mark.node)
-                .is_some_and(|n| n.tracks.iter().any(|t| mark.includes(t)))
-        }) {
-            self.playback.selection = None;
-        }
+        self.playback.selection.retain_valid(&self.graph);
     }
 }

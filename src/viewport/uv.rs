@@ -1,6 +1,7 @@
 //! Editing is confined to the active UV node. A drag updates a temporary
 //! atlas and the checker together, then commits one graph edit on release.
 use super::*;
+use crate::keymap::Action as Shortcut;
 use crate::{
     geometry::Mesh,
     modeling::uv::{Atlas, Uv},
@@ -400,7 +401,7 @@ impl Editor {
         row.separator();
         if row
             .button("Fit")
-            .on_hover_text("Frame selection or all UVs (F)")
+            .on_hover_text(Shortcut::UvFrame.tooltip(ui.ctx(), "Frame selection or all UVs"))
             .clicked()
         {
             self.fit(true);
@@ -421,7 +422,7 @@ impl Editor {
         if self.frame
             || (r.hovered()
                 && !ui.ctx().egui_wants_keyboard_input()
-                && ui.input(|i| i.key_pressed(Key::F)))
+                && Shortcut::UvFrame.take(ui.ctx()))
         {
             let world = |v: &crate::geometry::Vertex| {
                 scene.parts[v.part as usize]

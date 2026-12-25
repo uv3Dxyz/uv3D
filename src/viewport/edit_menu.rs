@@ -1,4 +1,5 @@
 use super::*;
+use crate::keymap::Action as Shortcut;
 use crate::modeling::{Delete, Dissolve, DissolveMode, Merge, MergeMode};
 
 #[derive(Clone, Copy)]
@@ -17,14 +18,12 @@ pub(super) enum Action {
 }
 
 impl Action {
-    pub(super) fn shortcut(i: &InputState) -> Option<Self> {
-        if pressed_once(i, Key::F, Modifiers::NONE) {
+    pub(super) fn shortcut(ctx: &Context) -> Option<Self> {
+        if Shortcut::Fill.take(ctx) {
             Some(Self::Fill)
-        } else if pressed_once(i, Key::T, Modifiers::CTRL)
-            || pressed_once(i, Key::T, Modifiers::COMMAND)
-        {
+        } else if Shortcut::Triangulate.take(ctx) {
             Some(Self::TriangulateFaces)
-        } else if pressed_once(i, Key::J, Modifiers::ALT) {
+        } else if Shortcut::Quads.take(ctx) {
             Some(Self::TrisToQuads)
         } else {
             None
@@ -191,68 +190,61 @@ pub(super) struct EditMenu {
 impl EditMenu {
     pub fn shortcut(ui: &Ui, id: NodeId, domain: Element) -> Option<Self> {
         let start = ui.ctx().pointer_interact_pos()?;
-        let (actions, index) = ui.input(|i| {
-            if pressed_once(i, Key::F, Modifiers::CTRL)
-                || pressed_once(i, Key::F, Modifiers::COMMAND)
-            {
-                let other = if domain == Element::Face {
-                    Action::Dissolve(DissolveMode::Faces)
-                } else {
-                    Action::Fill
-                };
-                Some((
-                    vec![
-                        Action::GridFill,
-                        other,
-                        Action::TriangulateFaces,
-                        Action::TrisToQuads,
-                        Action::PokeFaces,
-                        Action::Solidify,
-                        Action::Subset,
-                    ],
-                    0,
-                ))
-            } else if pressed_once(i, Key::E, Modifiers::CTRL)
-                || pressed_once(i, Key::E, Modifiers::COMMAND)
-            {
-                let mut actions = vec![Action::Bridge];
-                if domain == Element::Edge {
-                    actions.extend([Action::Fill, Action::Dissolve(DissolveMode::Edges)]);
-                }
-                Some((actions, 0))
-            } else if pressed_once(i, Key::X, Modifiers::NONE) {
-                let actions = Delete::OPTIONS
-                    .into_iter()
-                    .skip(1)
-                    .map(Action::Delete)
-                    .chain(
-                        DissolveMode::OPTIONS
-                            .into_iter()
-                            .skip(1)
-                            .map(Action::Dissolve),
-                    )
-                    .collect();
-                Some((
-                    actions,
-                    match domain {
-                        Element::Vertex => 0,
-                        Element::Edge => 1,
-                        Element::Face => 2,
-                    },
-                ))
-            } else if pressed_once(i, Key::M, Modifiers::NONE) {
-                let actions = MergeMode::OPTIONS
-                    .into_iter()
-                    .filter(|m| {
-                        domain == Element::Vertex
-                            || !matches!(m, MergeMode::First | MergeMode::Last)
-                    })
-                    .map(Action::Merge)
-                    .collect();
-                Some((actions, 0))
+        let (actions, index) = (if Shortcut::Faces.take(ui.ctx()) {
+            let other = if domain == Element::Face {
+                Action::Dissolve(DissolveMode::Faces)
             } else {
-                None
+                Action::Fill
+            };
+            Some((
+                vec![
+                    Action::GridFill,
+                    other,
+                    Action::TriangulateFaces,
+                    Action::TrisToQuads,
+                    Action::PokeFaces,
+                    Action::Solidify,
+                    Action::Subset,
+                ],
+                0,
+            ))
+        } else if Shortcut::Edges.take(ui.ctx()) {
+            let mut actions = vec![Action::Bridge];
+            if domain == Element::Edge {
+                actions.extend([Action::Fill, Action::Dissolve(DissolveMode::Edges)]);
             }
+            Some((actions, 0))
+        } else if Shortcut::Dissolve.take(ui.ctx()) {
+            let actions = Delete::OPTIONS
+                .into_iter()
+                .skip(1)
+                .map(Action::Delete)
+                .chain(
+                    DissolveMode::OPTIONS
+                        .into_iter()
+                        .skip(1)
+                        .map(Action::Dissolve),
+                )
+                .collect();
+            Some((
+                actions,
+                match domain {
+                    Element::Vertex => 0,
+                    Element::Edge => 1,
+                    Element::Face => 2,
+                },
+            ))
+        } else if Shortcut::Merge.take(ui.ctx()) {
+            let actions = MergeMode::OPTIONS
+                .into_iter()
+                .filter(|m| {
+                    domain == Element::Vertex || !matches!(m, MergeMode::First | MergeMode::Last)
+                })
+                .map(Action::Merge)
+                .collect();
+            Some((actions, 0))
+        } else {
+            None
         })?;
         Some(Self {
             id,
@@ -402,16 +394,16 @@ impl EditMenu {
                 if enabled { TEXT } else { MUTED },
             );
             let shortcut = match action {
-                Action::TriangulateFaces => Some("Ctrl+T"),
-                Action::TrisToQuads => Some("Alt+J"),
-                Action::Fill => Some("F"),
+                Action::TriangulateFaces => Some(Shortcut::Triangulate),
+                Action::TrisToQuads => Some(Shortcut::Quads),
+                Action::Fill => Some(Shortcut::Fill),
                 _ => None,
             };
             if let Some(keys) = shortcut {
                 right(
                     &p,
                     r.right_center() - vec2(35., 0.),
-                    keys,
+                    keys.hint(ctx),
                     12.,
                     if active { TEXT } else { MUTED },
                 );

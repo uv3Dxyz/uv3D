@@ -15,7 +15,7 @@ pub(super) struct Recent {
 }
 
 impl Recent {
-    pub fn desktop() -> Self {
+    pub(crate) fn settings_dir() -> Option<PathBuf> {
         let dir = if cfg!(windows) {
             env::var_os("APPDATA")
                 .or_else(|| env::var_os("LOCALAPPDATA"))
@@ -25,7 +25,12 @@ impl Recent {
                 .map(PathBuf::from)
                 .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
         };
-        dir.map(|d| Self::read(d.join("uv3D").join("recent.json")))
+        dir.map(|d| d.join("uv3D"))
+    }
+
+    pub fn desktop() -> Self {
+        Self::settings_dir()
+            .map(|d| Self::read(d.join("recent.json")))
             .unwrap_or_default()
     }
 
