@@ -1,3 +1,4 @@
+mod adaptive;
 mod bezier;
 mod controls;
 mod cut;
@@ -815,11 +816,37 @@ impl Viewport {
             )
         };
         if !rendered {
+            let moving = response.dragged_by(PointerButton::Middle)
+                || (response.hovered() && ui.input(|i| i.smooth_scroll_delta.y.abs() > 0.01));
+            let mut display_mesh = mesh;
+            if !trace
+                && !painting
+                && edit.is_none()
+                && sculpt.is_none()
+                && preview.is_none()
+                && !self.wire
+                && !xray
+                && !loop_cut
+                && !display_mesh.uv_preview
+                && scene.parts.len() == 1
+                && self.workbench.lighting != renderer::workbench::Lighting::Wireframe
+                && scene.parts[0].spline.is_none()
+                && scene.parts[0].material_ranges.is_empty()
+                && display_mesh.loose.is_empty()
+                && display_mesh.point_clouds.is_empty()
+                && let Some(proxy) = objects.adaptive.draw(ui.ctx(), &display_mesh, moving)
+            {
+                material_status = Some(format!(
+                    "Navigation preview · {} triangles",
+                    proxy.indices.len() / 3
+                ));
+                display_mesh = proxy;
+            }
             renderer::paint_live(
                 &p,
                 body,
                 &scene,
-                mesh,
+                display_mesh,
                 renderer::Display {
                     workbench: self.workbench,
                     view_proj: view.vp,

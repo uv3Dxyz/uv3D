@@ -11,10 +11,12 @@ mod keymap;
 mod material;
 mod mesh_tools;
 mod modeling;
+mod modifiers;
 mod nodes;
 mod obj;
 mod panels;
 mod parameter;
+mod performance;
 mod project;
 #[cfg(windows)]
 mod project_files;
@@ -78,6 +80,7 @@ fn main() -> eframe::Result {
             keymap::startup(&cc.egui_ctx);
             addons::startup(&cc.egui_ctx);
             let mut studio = Studio {
+                performance: performance::Performance::desktop(),
                 project: ProjectSession::desktop(),
                 gpu: gpu.name,
                 selected: vec![1],
@@ -101,6 +104,8 @@ enum Workspace {
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct Studio {
+    #[serde(skip)]
+    performance: performance::Performance,
     #[serde(skip)]
     driver_editors: std::collections::BTreeMap<u32, driver_editor::View>,
     #[serde(skip)]
@@ -268,6 +273,14 @@ impl Studio {
                 action = Some(copy);
                 ui.close();
             }
+            if let Some(cmd) = self.version_menu(ui) {
+                action = Some(cmd);
+                ui.close();
+            }
+            if ui.button("Missing Assets…").clicked() {
+                self.open_assets();
+                ui.close();
+            }
             self.exchange_menu(ui);
             if Shortcut::Addons.menu(ui, Button::new("Add-ons…"), true) {
                 addons::open(ui.ctx());
@@ -344,6 +357,10 @@ impl Studio {
             }
         });
         menu(292., 50., "View").show(|ui| {
+            if ui.selectable_label(self.has_panel(Editor::Profiler), "Performance Profiler").clicked() {
+                self.toggle_animation_panel(Editor::Profiler);
+                ui.close();
+            }
             for (panel, name, key) in [
                 (Editor::Drivers, "Driver Editor", Shortcut::ShowDrivers),
                 (Editor::Curves, "Graph Editor", Shortcut::ShowGraph),
@@ -630,6 +647,8 @@ impl eframe::App for Studio {
 
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        let frame_start = std::time::Instant::now();
+        self.performance_begin(&ctx, frame);
         let full = ui.max_rect();
         ui.painter().rect_filled(full, 0, BORDER);
         if keymap::show(&ctx) {
@@ -777,7 +796,9 @@ impl eframe::App for Studio {
         self.objects.retain(&self.graph);
         self.objects.consume_tool_scroll(&ctx);
         let before = if key_modal { None } else { self.before_keys() };
+        let panel_timer = std::time::Instant::now();
         let panel_hint = self.panels(ui, panels);
+        let panels_ms = panel_timer.elapsed().as_secs_f32() * 1000.;
         self.open_requested_driver(&ctx);
         if timeline.editing_id() != self.graph.timeline.editing_id() {
             self.playback.clear_editor_selection();
@@ -805,11 +826,23 @@ impl eframe::App for Studio {
         }
         let progress = self.graph.models.finish_previews().map(|name| {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
-            format!("Computing {name}…   Showing the input mesh until the preview is ready.")
+            format!(
+                "Computing {name}…   Showing input mesh   ·   View / Performance Profiler to cancel"
+            )
         });
-        self.status(ui, status, progress.as_deref().or(panel_hint));
+        let bake_status = self.performance.bake_status();
+        self.status(
+            ui,
+            status,
+            bake_status
+                .as_deref()
+                .or(progress.as_deref())
+                .or(panel_hint),
+        );
+        self.performance_end(frame_start, panels_ms);
         self.draw_key_transform(ui, status);
         self.save_prompt(&ctx);
+        self.asset_window(&ctx);
         addons::window(&ctx);
 
         Window::new("uv3D controls")

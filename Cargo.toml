@@ -16,6 +16,7 @@ cycles = []
 [dependencies]
 uv3d-addon = { path = "sdk" }
 ahash = "0.8"
+crc32fast = "1"
 bytemuck = { version = "1.25", features = ["derive"] }
 eframe = { version = "0.38", default-features = false, features = ["clipboard", "default_fonts", "wgpu_no_default_features", "x11", "wayland"] }
 glam = { version = "0.30", features = ["serde"] }

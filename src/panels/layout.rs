@@ -17,16 +17,18 @@ pub(crate) enum Editor {
     Curves,
     #[serde(rename = "DriverEditor")]
     Drivers,
+    Profiler,
 }
 
 impl Editor {
-    pub(super) const ALL: [Self; 6] = [
+    pub(super) const ALL: [Self; 7] = [
         Self::Viewport,
         Self::Nodes,
         Self::Properties,
         Self::Timeline,
         Self::Curves,
         Self::Drivers,
+        Self::Profiler,
     ];
 
     pub(super) fn title(self) -> &'static str {
@@ -37,6 +39,7 @@ impl Editor {
             Self::Timeline => "Timeline",
             Self::Curves => "Graph Editor",
             Self::Drivers => "Driver Editor",
+            Self::Profiler => "Performance Profiler",
         }
     }
 
@@ -48,6 +51,7 @@ impl Editor {
             Self::Timeline => Icon::Timeline,
             Self::Curves => Icon::Curves,
             Self::Drivers => Icon::Math,
+            Self::Profiler => Icon::Curves,
         }
     }
 
@@ -58,6 +62,7 @@ impl Editor {
             Self::Timeline => vec2(310., 126.),
             Self::Curves => vec2(380., 205.),
             Self::Drivers => vec2(390., 214.),
+            Self::Profiler => vec2(360., 210.),
         }
     }
 }
@@ -176,7 +181,11 @@ impl Layouts {
         if copies.iter().any(|p| {
             !matches!(
                 p.editor,
-                Editor::Properties | Editor::Timeline | Editor::Curves | Editor::Drivers
+                Editor::Properties
+                    | Editor::Timeline
+                    | Editor::Curves
+                    | Editor::Drivers
+                    | Editor::Profiler
             )
         }) {
             return Err("Missing panel view.");

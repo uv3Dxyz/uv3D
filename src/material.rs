@@ -280,6 +280,30 @@ impl<'de> Deserialize<'de> for Tree {
 }
 
 impl Tree {
+    pub(crate) fn asset_paths(&self, out: &mut Vec<PathBuf>) {
+        for n in &self.nodes {
+            if let Some(path) = &n.image {
+                out.push(path.clone());
+            }
+            if let Some(child) = &n.group {
+                child.asset_paths(out);
+            }
+        }
+    }
+
+    pub(crate) fn relink_assets(&mut self, links: &std::collections::BTreeMap<PathBuf, PathBuf>) {
+        for n in &mut self.nodes {
+            if let Some(path) = &mut n.image
+                && let Some(new) = links.get(path)
+            {
+                path.clone_from(new);
+            }
+            if let Some(child) = &mut n.group {
+                child.relink_assets(links);
+            }
+        }
+    }
+
     pub(crate) fn uses_time(&self) -> bool {
         self.nodes.iter().any(|n| {
             matches!(

@@ -139,3 +139,36 @@ fn scheduler_deduplicates_wires_and_checks_disconnected_components() {
     g.edge(7, 8);
     assert_eq!(g.schedule(), Err(vec![7, 8]));
 }
+
+#[test]
+fn parallel_levels_commit_before_dependents_and_keep_scheduler_order() {
+    let mut registry = Registry::default();
+    let mut ids = vec![];
+    for i in 1..=288 {
+        ids.push(
+            registry
+                .register(
+                    i,
+                    Descriptor::new("x", "X", Float(0.)).linkable(),
+                    Float(i as f32),
+                )
+                .unwrap(),
+        );
+    }
+    registry
+        .set_links((0..192).map(|i| (ids[i].clone(), ids[i + 96].clone())))
+        .unwrap();
+    assert_eq!(registry.evaluate(), ids);
+    for i in 0..96 {
+        assert_eq!(
+            registry.get(&ids[i + 192]).unwrap().evaluated,
+            Float((i + 1) as f32)
+        );
+    }
+    registry.set_base(&ids[5], Float(-77.)).unwrap();
+    assert_eq!(
+        registry.evaluate(),
+        [ids[5].clone(), ids[101].clone(), ids[197].clone()]
+    );
+    assert_eq!(registry.get(&ids[197]).unwrap().evaluated, Float(-77.));
+}

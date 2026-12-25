@@ -179,6 +179,25 @@ Use **Expose parameter…** in a group's properties to choose controls. Editing 
 
 The **Paste nodes** menu item and custom paste bindings use the last local copy. The default **Ctrl+V** also accepts the system clipboard from another uv3D window. Geometry and shader graphs each accept their own node types. Configure shortcuts under **Edit → Keymap… → Node Editor**.
 
+## Performance and stability
+
+Open **View → Performance Profiler** or choose it from any panel's editor menu. [Performance.uv](examples/Performance.uv) opens with the profiler and a live Geometry Cache on a torus knot animated over 24 frames.
+
+- **Record** tracks the last 120 UI frames. Check the last and peak modifier times, call counts and estimated buffer sizes. Click a modifier's name to locate it in the Node Editor. **Pause history** freezes the chart while you inspect it.
+- **Background previews** shows running jobs, with a percentage for operations that report progress and an elapsed time otherwise. **Cancel** displays the input until you choose **Resume** or change the request. Cancellation is cooperative. An operation inside a library call may finish that call before stopping. Exports still request the complete result.
+- **Cache limits and acceleration** controls retained CPU and viewport GPU data. Defaults are 2,048 MiB RAM and 1,024 MiB VRAM. The scene being drawn, active worker results, undo, rendering and driver allocations can use additional memory. **Clear caches** releases reusable buffers. **Save preferences** keeps the settings across restarts in `%APPDATA%\uv3D\performance.json` on Windows.
+- **Vulkan modifiers** accelerates eligible dense Smooth Mesh operations and weighted vertex transforms on the viewport device. Small operations, unsupported configurations and jobs outside the GPU buffer budget use the CPU. Independent parameter links and drivers can run in parallel. Separate visible branches can run up to two background previews at a time.
+- **Adaptive navigation geometry** targets 250,000 triangles by default. Orbit, pan or zoom over an eligible single solid mesh in Workbench or Eevee to draw a lighter mesh once ready. The full mesh returns at rest. Picking, edits, sculpting, Cycles and exports keep full resolution.
+
+### Bake geometry and animation to disk
+
+1. Select a connected **Geometry Cache** node with live input. In the profiler, open **Geometry and animation on disk**.
+2. Choose **Bake frame…** or **Bake timeline…** and select a parent folder. A background worker creates a separate `uv3D-cache-*` directory. **Cancel bake** discards unfinished work.
+3. Scrub the timeline. The completed cache attaches automatically if the graph still matches. Check its frame count, hits and status in the profiler. Missing, damaged or out-of-range frames and graph changes fall back to live evaluation.
+4. Choose **Resume live evaluation** to detach. To reuse a cache after reopening the project, choose **Attach disk cache…** and select the directory containing `index.json`. One cache can be attached per session at a time. The project keeps its original graph. The disk files remain separate and can be removed after detaching.
+
+See [Performance measurements](PERFORMANCE.md) for profiling scope and test commands.
+
 ## Arrange panels
 
 Each workspace tab (**Layout**, **Viewport** and **Nodes**) keeps its own arrangement in the project. Click the icon at the left of a panel header or right-click its title to open the panel menu.
@@ -356,12 +375,18 @@ You can open a project directly with `uv3d "path to model.uv"`. To register the 
 | Open Project… | **Ctrl+O** | Open a `.uv` project or an older `.uv3d` file. |
 | Open Recent | | Choose from the last ten successfully opened or saved projects. Hover for the full path. **Clear Recent** keeps the files on disk. |
 | Recover Autosave | | Open a recovery snapshot as an unsaved copy. Save it under a new name to keep the original file. |
+| Version History | | Start an incremental project or open an earlier revision as an unsaved copy. |
+| Missing Assets… | | Search for and relink moved textures, meshes and attribute sources. |
 | Save | **Ctrl+S** | Choose a `.uv` file the first time, then update the current file. Saving a legacy project asks for a new `.uv` destination. |
 | Save As… | **Ctrl+Shift+S** | Choose a new file. Subsequent saves go to that file. |
 
 An asterisk in the title bar marks unsaved edits to the graph, camera, layout or tool settings. Finish or cancel active transforms, brush strokes and node placement before saving. Creating a project, opening another one or closing the app with unsaved edits brings up **Save**, **Don't Save** and **Cancel**. A failed or cancelled save leaves your work open.
 
-Project files use versioned JSON. They store the graph, node positions, connections, names, visibility, parameters and all attribute values, including inactive resolutions and edits to loaded masks. You can reopen a project without the original attribute files. **Reload** still uses the path recorded on the corresponding Load node.
+Ordinary project files use versioned JSON. They store the graph, node positions, connections, names, visibility, parameters and all attribute values, including inactive resolutions and edits to loaded masks. You can reopen a project without the original attribute files. **Reload** still uses the path recorded on the corresponding Load node.
+
+**File → Version History → Save incremental project as…** starts a new, self-contained `.uv` file. **Ctrl+S** appends the changed nodes, their order and the workspace state. Each revision has a checksum. The file grows as you save. Use **Save As…** with a different filename to write a compact snapshot compatible with the ordinary format. Earlier releases cannot read the incremental format. If the last write was interrupted, uv3D opens the last complete revision and asks you to save to a new file.
+
+**File → Missing Assets…** checks linked material images including nested groups, viewport textures, OBJ sources and loaded attributes. For UDIM sets it checks the linked tile. Choose **Search folder…** to search subfolders by filename. Review the unique matches, use **Locate…** for duplicates or unmatched paths and **Skip** to remove a proposal. **Relink** updates the paths in one batch while keeping embedded mesh and attribute data. Save the project to keep your changes.
 
 The project also restores the panel layout, camera, editor pan and zoom, grid, snapping, overlays, modes, selections and paint settings. Opening a project starts a fresh undo history. An invalid file leaves the current project in place.
 

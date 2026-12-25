@@ -1,5 +1,22 @@
 # Performance measurements
 
+## Using the profiler
+
+Open [Performance.uv](examples/Performance.uv) and play the animation. The example runs Smooth Mesh before a Geometry Cache. Compare playback with live input and after **Bake timeline…**. Watch the hit count and the modifier call counts to see which work a cache hit skips. A cold read includes file access and decoding. The most recent frame stays in memory if it fits the budget.
+
+**CPU frame** measures application UI work from the start of an update through cache trimming. **Panels** measures panel preparation. Neither includes presentation or asynchronous GPU drawing. A modifier's time includes synchronous waits, such as GPU readback, and cache lookups. Worker progress is reported separately. Use the same camera, resolution and frame range when comparing runs and clear the history after warming up.
+
+The RAM estimate covers modeled geometry outputs, attribute filters, the last disk frame, navigation geometry and node previews. The VRAM estimate covers retained view buffers, textures and render targets. Shared storage may be counted more than once. The limits govern reusable data between frames. The visible scene, temporary allocations, undo, render jobs and the graphics driver can consume additional memory.
+
+Run the focused checks from the repository root. The final command requires a Vulkan device and creates the example and profiler screenshot in `target`.
+
+```sh
+cargo test --locked --workspace performance_
+cargo test --locked --test parameters parallel_levels
+cargo test --locked --bin uv3d history_recovers
+cargo test --locked --bin uv3d performance_ -- --ignored --test-threads=1
+```
+
 ## Scan processing in v0.3.0
 
 The Windows release build processed a synthetic rippled grid of 2,102,500 vertices and 4,199,202 triangles. Each first evaluation below is one CPU wall-clock measurement on this machine. The cached column averages 100 consecutive graph evaluations with unchanged inputs. It measures lookup and shared output reuse, excluding viewport preparation and drawing.

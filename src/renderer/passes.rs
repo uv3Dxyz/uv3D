@@ -205,6 +205,10 @@ pub(super) struct Targets {
 }
 
 impl Targets {
+    pub(super) fn bytes(&self) -> u64 {
+        // RG32Uint normals and IDs, Depth32Float surface and shadow depth.
+        self.size[0] as u64 * self.size[1] as u64 * 12 + (self.shadow_size as u64).pow(2) * 4
+    }
     fn new(device: &Device, passes: &Passes, size: [u32; 2], shadow_size: u32) -> Self {
         // Disabled inputs use a single texel to keep the solid pipeline shared.
         let make = |label, format, [width, height]: [u32; 2]| {

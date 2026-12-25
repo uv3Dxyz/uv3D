@@ -20,9 +20,7 @@ pub(super) fn extra_height(n: &Node) -> f32 {
 
 fn memory(mesh: &crate::geometry::Mesh) -> usize {
     // Logical buffer sizes, independent of allocator capacity and sharing.
-    std::mem::size_of_val(mesh.vertices.as_slice())
-        + std::mem::size_of_val(mesh.indices.as_slice())
-        + std::mem::size_of_val(mesh.edges.as_slice())
+    mesh.buffer_bytes() as usize
 }
 
 fn bytes(n: usize) -> String {
@@ -43,7 +41,7 @@ pub(super) fn draw(
 ) {
     let start = Instant::now();
     if node.attribute() {
-        let result = graph.evaluated_attribute(node.id);
+        let result = graph.models.preview(|| graph.evaluated_attribute(node.id));
         let duration = timing(start.elapsed());
         let summary = result
             .map(|a| bytes(a.buffer_bytes()))
@@ -57,7 +55,7 @@ pub(super) fn draw(
         );
         return;
     }
-    let scene = graph.evaluate_node(node.id);
+    let scene = graph.models.preview(|| graph.evaluate_node(node.id));
     let elapsed = start.elapsed();
     let mesh = cache.update(&scene, None);
     if node.profile {
@@ -95,7 +93,7 @@ pub(crate) fn viewer(ui: &mut Ui, graph: &Graph, current: NodeId, cache: &mut Me
         ui.weak("Connect geometry to inspect its evaluated output.");
         return;
     };
-    let scene = graph.evaluate_node(current);
+    let scene = graph.models.preview(|| graph.evaluate_node(current));
     let mesh = cache.update(&scene, None);
     ui.strong(graph.source_label(source));
     ui.label(format!(
@@ -165,7 +163,7 @@ pub(crate) fn viewer(ui: &mut Ui, graph: &Graph, current: NodeId, cache: &mut Me
             let name = graph.source_label(id);
             if let Some((_, field)) = graph.embedded_field(id) {
                 values(ui, &field.name, &field.data);
-            } else if let Ok(a) = graph.evaluated_attribute(id) {
+            } else if let Ok(a) = graph.models.preview(|| graph.evaluated_attribute(id)) {
                 values(ui, &name, &a);
             } else {
                 ui.weak(name);

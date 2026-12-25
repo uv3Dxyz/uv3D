@@ -37,6 +37,20 @@ impl Entry {
 }
 
 impl FilterCache {
+    pub(crate) fn trim(&mut self, limit: u64) -> u64 {
+        let entries = self.0.get_mut();
+        let bytes = |e: &Entry| {
+            e.weights
+                .values()
+                .map(|a| a.buffer_bytes() as u64)
+                .sum::<u64>()
+        };
+        let mut used = entries.iter().map(bytes).sum::<u64>();
+        while used > limit {
+            used -= bytes(&entries.remove(0));
+        }
+        used
+    }
     pub fn get(&self, graph: &Graph, root: NodeId) -> Option<Attribute> {
         self.get_member(graph, root, root)
     }

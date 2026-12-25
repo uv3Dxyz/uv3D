@@ -290,6 +290,26 @@ impl Deformation {
             }
             return;
         }
+        // Repeated indices require applying the transform in sequence.
+        if self.vertices.len() >= crate::modifiers::MIN_WORK
+            && self.vertices.is_sorted_by(|a, b| a < b)
+            && let Some(output) =
+                crate::modifiers::transform(self.matrix, self.vertices.len(), || {
+                    self.vertices
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &id)| {
+                            let [x, y, z] = *position(&mut vertices[id as usize]);
+                            [x, y, z, self.weights.get(i).copied().unwrap_or(1.)]
+                        })
+                        .collect()
+                })
+        {
+            for (&id, p) in self.vertices.iter().zip(output) {
+                *position(&mut vertices[id as usize]) = p;
+            }
+            return;
+        }
         for (i, &id) in self.vertices.iter().enumerate() {
             let p = position(&mut vertices[id as usize]);
             let start = Vec3::from(*p);
@@ -1555,6 +1575,12 @@ impl Default for Graph {
 }
 
 impl Graph {
+    pub(crate) fn trim_caches(&mut self, limit: u64) -> (u64, usize) {
+        let fields = self.filters.trim(limit);
+        let (models, evicted) = self.models.trim(limit - fields);
+        (fields + models, evicted)
+    }
+
     pub fn empty() -> Self {
         Self {
             containers: vec![],
@@ -2255,7 +2281,9 @@ impl Graph {
             }
             _ => {
                 for node in self.nodes.iter().filter(|n| n.visible) {
-                    self.append(node.id, &mut scene, Evaluation::Full(preview));
+                    self.models.preview_root(|| {
+                        self.append(node.id, &mut scene, Evaluation::Full(preview))
+                    });
                 }
             }
         }
@@ -2716,6 +2744,15 @@ impl Graph {
                         _ => 1,
                     };
                     if finish.is_none() {
+                        if matches!(
+                            node.kind,
+                            Kind::Process(crate::modeling::Process::Cache { frozen: None })
+                        ) && matches!(evaluation, Evaluation::Full([]))
+                            && let Some(part) = crate::modeling::disk::sample(self, id, root)
+                        {
+                            self.append_parts(scene, [part], &slots, material, &layers);
+                            continue;
+                        }
                         if let Some(parts) = applied.get(&id) {
                             self.append_parts(
                                 scene,
@@ -2748,6 +2785,7 @@ impl Graph {
                     let first = starts[0];
                     let mut parts = scene.parts.split_off(first);
                     let upstream_shader = parts.first().and_then(|p| p.shader.clone());
+                    let timer = std::time::Instant::now();
                     match node.kind {
                         Kind::BlendShape(_) => {
                             starts.push(first + parts.len());
@@ -2879,6 +2917,7 @@ impl Graph {
                     if inputs > 1 && !node.kind.converts_geometry() {
                         applied.insert(id, parts.clone());
                     }
+                    self.models.measured(id, 0, timer, &parts);
                     self.append_parts(scene, parts, &slots, material, &layers);
                     continue;
                 }
@@ -3002,6 +3041,7 @@ impl Graph {
                     part.transform(*transform, mask.as_deref(), *depth)
                 }
                 Layer::Model(modifier, first, fields) => {
+                    let timer = std::time::Instant::now();
                     let subset = matches!(modifier.kind, Kind::Subset);
                     if let Ok(Some(data)) = self.models.evaluate(
                         modifier,
@@ -3023,6 +3063,12 @@ impl Graph {
                         // Unselected parts of a join don't belong to the extracted mesh.
                         return;
                     }
+                    self.models.measured(
+                        modifier.id,
+                        scene.parts.len() - first,
+                        timer,
+                        std::slice::from_ref(&part),
+                    );
                 }
             }
         }

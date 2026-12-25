@@ -9,6 +9,29 @@ use crate::{
 use std::{io::Write, time::Instant};
 
 #[test]
+fn performance_menu_opens_profiler_asset_review_and_history() {
+    let mut h = Harness::new(vec2(1440., 920.));
+    h.click(h.label("View"));
+    h.click(h.label("Performance Profiler"));
+    assert!(h.studio.has_panel(Editor::Profiler));
+    h.click(h.label("Cache limits and acceleration"));
+    for _ in 0..8 {
+        h.frame(vec![]);
+    }
+    h.label("Vulkan modifiers");
+    h.click(h.label("View"));
+    h.click(h.label("Performance Profiler"));
+    assert!(!h.studio.has_panel(Editor::Profiler));
+    h.click(h.label("File"));
+    h.label("Version History");
+    h.click(h.label("Missing Assets…"));
+    for _ in 0..3 {
+        h.frame(vec![]);
+    }
+    h.label("Rescan project");
+}
+
+#[test]
 #[ignore = "dense mesh processing benchmark, needs several GB of RAM"]
 fn benchmark_processing_millions() {
     use crate::modeling::Process;

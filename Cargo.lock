@@ -3681,6 +3681,7 @@ version = "0.3.0"
 dependencies = [
  "ahash",
  "bytemuck",
+ "crc32fast",
  "eframe",
  "find-msvc-tools",
  "glam",

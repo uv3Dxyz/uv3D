@@ -112,6 +112,7 @@ pub struct Registry {
     errors: BTreeMap<ParameterRef, String>,
     graph: DependencyGraph<ParameterRef>,
     order: Vec<ParameterRef>,
+    levels: Vec<Vec<ParameterRef>>,
     dirty: BTreeSet<ParameterRef>,
 }
 
@@ -149,6 +150,10 @@ impl Registry {
         );
         self.graph.add(id.clone());
         self.order.push(id.clone());
+        if self.levels.is_empty() {
+            self.levels.push(Vec::new());
+        }
+        self.levels[0].push(id.clone());
         self.dirty.insert(id.clone());
         Ok(id)
     }
@@ -288,6 +293,25 @@ impl Registry {
             }
         }
         let order = graph.schedule().map_err(Error::Cycle)?;
+        // Keep the public ordering stable. Only run independent vertices
+        // together, with a commit barrier between dependency levels.
+        let mut depth = BTreeMap::new();
+        let mut levels: Vec<Vec<ParameterRef>> = vec![];
+        for id in &order {
+            let level = inputs
+                .get(id)
+                .into_iter()
+                .flat_map(Input::sources)
+                .map(|src| depth[src] + 1usize)
+                .max()
+                .unwrap_or(0);
+            if level == levels.len() {
+                levels.push(vec![]);
+            }
+            levels[level].push(id.clone());
+            depth.insert(id, level);
+        }
+        self.levels = levels;
         self.dirty.extend(
             self.inputs
                 .keys()
@@ -308,32 +332,56 @@ impl Registry {
             return vec![];
         }
         let dirty = self.graph.affected(std::mem::take(&mut self.dirty));
-        let mut changed = Vec::with_capacity(dirty.len());
-        for id in self.order.iter().filter(|id| dirty.contains(*id)) {
-            let p = &self.parameters[id];
-            let animated = p.sample.as_ref().unwrap_or(&p.base).clone();
-            self.errors.remove(id);
-            let result = if let Some(program) = self.programs.get(id) {
-                match program.evaluate(self.clock, &p.base, &animated, |src| {
-                    Some(&self.parameters[src].evaluated)
-                }) {
-                    Ok(v) => p.descriptor.constrained(v),
-                    Err(message) => {
-                        self.errors.insert(id.clone(), message);
-                        None
+        use rayon::prelude::*;
+        // Reuse storage across levels, particularly for long driver chains.
+        let mut jobs = Vec::new();
+        let mut results = Vec::new();
+        for level in &self.levels {
+            let compute = |id: &ParameterRef| {
+                let p = &self.parameters[id];
+                let animated = p.sample.as_ref().unwrap_or(&p.base).clone();
+                let mut error = None;
+                let result = if let Some(program) = self.programs.get(id) {
+                    match program.evaluate(self.clock, &p.base, &animated, |src| {
+                        Some(&self.parameters[src].evaluated)
+                    }) {
+                        Ok(v) => p.descriptor.constrained(v),
+                        Err(message) => {
+                            error = Some(message);
+                            None
+                        }
                     }
-                }
-            } else {
-                self.source(id).and_then(|src| {
-                    p.descriptor
-                        .constrained(self.parameters[src].evaluated.clone())
-                })
+                } else {
+                    self.source(id).and_then(|src| {
+                        p.descriptor
+                            .constrained(self.parameters[src].evaluated.clone())
+                    })
+                };
+                (animated, result, error)
             };
-            let p = self.parameters.get_mut(id).unwrap();
-            p.evaluated = result.unwrap_or_else(|| animated.clone());
-            p.animated = animated;
-            changed.push(id.clone());
+            jobs.extend(level.iter().filter(|id| dirty.contains(*id)));
+            if jobs.len() >= 64 {
+                jobs.par_iter()
+                    .map(|id| compute(id))
+                    .collect_into_vec(&mut results);
+            } else {
+                results.extend(jobs.iter().map(|id| compute(id)));
+            }
+            for (id, (animated, result, error)) in jobs.drain(..).zip(results.drain(..)) {
+                if let Some(message) = error {
+                    self.errors.insert(id.clone(), message);
+                } else {
+                    self.errors.remove(id);
+                }
+                let p = self.parameters.get_mut(id).unwrap();
+                p.evaluated = result.unwrap_or_else(|| animated.clone());
+                p.animated = animated;
+            }
         }
-        changed
+        self.order
+            .iter()
+            .filter(|id| dirty.contains(*id))
+            .cloned()
+            .collect()
     }
 }

@@ -4,6 +4,8 @@ mod alignment;
 pub(crate) use alignment::*;
 mod automatic_weights;
 mod background;
+mod budget;
+pub(crate) mod disk;
 pub(crate) mod process;
 pub(crate) mod surface_map;
 use background::Outcome;
@@ -377,6 +379,8 @@ pub(crate) fn same_geometry(a: &[Part], b: &[Part]) -> bool {
 // Keep its generated geometry out of undo snapshots and project files.
 #[derive(Debug, Default)]
 pub struct ModelCache {
+    budget: RefCell<budget::Tracker>,
+    pub(crate) disk: RefCell<Option<disk::Attached>>,
     processing: RefCell<HashMap<NodeId, process::ResultCache>>,
     background: background::Scheduler,
     conversions: RefCell<HashMap<NodeId, conversion::Cache>>,
@@ -398,6 +402,10 @@ pub struct ModelCache {
 
 impl ModelCache {
     pub fn clear(&mut self) {
+        *self.budget.get_mut() = Default::default();
+        if let Some(cache) = self.disk.get_mut() {
+            cache.release();
+        }
         self.processing.get_mut().clear();
         self.background = Default::default();
         self.blends.get_mut().clear();

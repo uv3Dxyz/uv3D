@@ -21,6 +21,18 @@ pub(super) struct Bindings {
     images: Vec<Option<(Arc<texture::Image>, TextureView)>>,
 }
 
+impl Bindings {
+    pub(super) fn bytes(&self) -> u64 {
+        self.data.size()
+            + self
+                .images
+                .iter()
+                .flatten()
+                .map(|(img, _)| img.bytes())
+                .sum::<u64>()
+    }
+}
+
 impl Pipelines {
     pub fn new(
         device: &Device,

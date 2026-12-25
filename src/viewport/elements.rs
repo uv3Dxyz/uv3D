@@ -602,6 +602,21 @@ struct Preview {
 }
 
 impl MeshCache {
+    pub(crate) fn retained_bytes(&self) -> u64 {
+        let mut meshes = vec![&self.base, &self.mesh];
+        if let Some((_, m)) = &self.textured {
+            meshes.push(m);
+        }
+        if let Some((_, m)) = &self.visible {
+            meshes.push(m);
+        }
+        if let Some(preview) = &self.preview {
+            meshes.push(&preview.mesh);
+        }
+        meshes.sort_unstable_by_key(|arc| Arc::as_ptr(arc));
+        meshes.dedup_by(|a, b| Arc::ptr_eq(a, b));
+        meshes.into_iter().map(|m| m.buffer_bytes()).sum()
+    }
     // Keep the original geometric vertex numbers for selection, handles,
     // wires and picking. Only the triangle draw needs duplicates at seams.
     pub(crate) fn textured(

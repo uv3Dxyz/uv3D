@@ -361,6 +361,9 @@ impl Registration<'_> {
             settings.adaptive_stiffness && graph.is_none() && !project,
         );
         for step in 0..steps + detail {
+            background::progress(
+                (level as f32 + step as f32 / (steps + detail) as f32) / levels as f32,
+            );
             if background::cancelled() {
                 return Err("Registration cancelled.");
             }

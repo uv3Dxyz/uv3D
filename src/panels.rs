@@ -218,7 +218,11 @@ impl Studio {
                     material.split_view(from.slot, pane.slot);
                 }
             }
-            Editor::Properties | Editor::Timeline | Editor::Curves | Editor::Drivers => (),
+            Editor::Properties
+            | Editor::Timeline
+            | Editor::Curves
+            | Editor::Drivers
+            | Editor::Profiler => (),
         }
     }
 
@@ -253,7 +257,7 @@ impl Studio {
                     self.editor.grid = grid;
                 }
             }
-            Editor::Properties | Editor::Timeline | Editor::Curves => (),
+            Editor::Properties | Editor::Timeline | Editor::Curves | Editor::Profiler => (),
             Editor::Drivers => {
                 if let Some(view) = self.driver_editors.remove(&removed.slot)
                     && pane.slot == 0
@@ -372,9 +376,11 @@ impl Studio {
                                 .unwrap_or(&self.editor)
                                 .placing()
                     }
-                    Editor::Properties | Editor::Timeline | Editor::Curves | Editor::Drivers => {
-                        false
-                    }
+                    Editor::Properties
+                    | Editor::Timeline
+                    | Editor::Curves
+                    | Editor::Drivers
+                    | Editor::Profiler => false,
                 }
         }) {
             geometry = Tile::Leaf(owner).geometry(area, legacy);
@@ -417,6 +423,7 @@ impl Studio {
             Editor::Nodes,
             Editor::Properties,
             Editor::Viewport,
+            Editor::Profiler,
         ] {
             if kind == Editor::Viewport {
                 self.graph.refresh_parameters();
@@ -448,6 +455,7 @@ impl Studio {
                     Editor::Timeline => self.timeline_panel(&mut child, rect, pane.slot),
                     Editor::Curves => self.graph_editor(&mut child, rect, pane.slot),
                     Editor::Drivers => self.driver_editor(&mut child, rect, pane.slot),
+                    Editor::Profiler => self.profile_panel(&mut child, rect, pane.slot),
                     Editor::Nodes if self.material_editor.is_some() => {
                         self.material_panel(&mut child, rect, pane, !has_props);
                     }

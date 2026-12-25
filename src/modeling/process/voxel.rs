@@ -88,6 +88,7 @@ impl Grid {
             plane + row + 1,
         ];
         for z in 0..nz - 1 {
+            background::progress(0.5 + 0.35 * z as f32 / nz as f32);
             if background::cancelled() {
                 return Err("Remeshing cancelled.");
             }
@@ -164,6 +165,9 @@ pub(super) fn remesh(
         values: vec![0; dims.iter().product()],
     };
     for (i, t) in mesh.indices.as_chunks::<3>().0.iter().enumerate() {
+        if i % 16384 == 0 {
+            background::progress(0.1 + 1.2 * i as f32 / mesh.indices.len() as f32);
+        }
         if i % 16384 == 0 && background::cancelled() {
             return Err("Remeshing cancelled.");
         }
@@ -179,6 +183,10 @@ pub(super) fn remesh(
     drop(grid);
     let mut acc = vec![glam::Vec4::ZERO; pts.len()];
     for pass in 0..smooth {
+        if background::cancelled() {
+            return Err("Remeshing cancelled.");
+        }
+        background::progress(0.85 + 0.14 * pass as f32 / smooth as f32);
         acc.fill(glam::Vec4::ZERO);
         for f in &faces {
             for j in 0..4 {

@@ -151,3 +151,28 @@ fn symmetry_and_morph_chain_waits_for_upstream_completion() {
     assert_ne!(completed, surface::positions(&g, a));
     assert_eq!(g.models.finish_previews(), None);
 }
+
+#[test]
+fn performance_independent_branches_run_and_cancel_separately() {
+    let (mut g, _, b) = setup();
+    let cache = || Kind::Process(crate::modeling::Process::Cache { frozen: None });
+    let left = g.add(cache(), Some(b));
+    let right = g.duplicate(&[left])[0];
+    g.models.preview(|| g.evaluate());
+    assert_eq!(g.models.jobs().len(), 2);
+    g.models.pause_job(left, true);
+    g.models.preview(|| g.evaluate_node(left));
+    assert!(g.models.jobs().iter().any(|j| j.0 == left && j.4));
+    let _ = finish(&g, right);
+    assert!(g.models.jobs().iter().any(|j| j.0 == left && j.4));
+    g.models.pause_job(left, false);
+    let _ = finish(&g, left);
+    assert!(g.models.jobs().is_empty());
+    // Even when other caches exhaust the entire budget there's no
+    // frame-by-frame restart of the current asynchronous output.
+    g.trim_caches(0);
+    assert!(!preview(&g, left).1);
+    g.trim_caches(0);
+    assert!(g.trim_caches(0).1 > 0);
+    assert!(preview(&g, left).1);
+}

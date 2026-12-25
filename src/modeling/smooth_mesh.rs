@@ -125,8 +125,26 @@ impl Input {
             }
             // Stage a complete pass before committing it. Fixed vertices
             // remain neighbors, even when the mask covers only one vertex.
-            let mut next = Vec::with_capacity(ids.len());
-            for pass in 1..=settings.iterations {
+            let accelerated = if parts.len() == 1 {
+                crate::modifiers::smooth(
+                    &points,
+                    &self.offsets,
+                    &self.neighbors,
+                    &ids,
+                    &rates,
+                    settings.axes,
+                    settings.iterations,
+                )
+            } else {
+                None
+            };
+            let mut next = accelerated.unwrap_or_else(|| Vec::with_capacity(ids.len()));
+            let passes = if next.is_empty() {
+                settings.iterations
+            } else {
+                0
+            };
+            for pass in 1..=passes {
                 next.clear();
                 let mut changed = false;
                 for (&id, &rate) in ids.iter().zip(&rates) {

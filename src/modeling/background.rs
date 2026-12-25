@@ -4,7 +4,7 @@
 use super::*;
 use std::cell::Cell;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU32, Ordering},
     mpsc::{self, Receiver, TryRecvError},
 };
 
@@ -42,10 +42,22 @@ pub(super) enum Outcome {
 
 thread_local! {
     static STOP: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+    static PROGRESS: RefCell<Option<Arc<AtomicU32>>> = const { RefCell::new(None) };
+}
+
+pub(super) fn progress(fraction: f32) {
+    PROGRESS.with_borrow(|slot| {
+        if let Some(value) = slot {
+            value.store((fraction.clamp(0., 1.) * 1000.) as u32, Ordering::Relaxed);
+        }
+    });
 }
 
 pub(super) fn cancelled() -> bool {
     STOP.with_borrow(|flag| flag.as_ref().is_some_and(|f| f.load(Ordering::Relaxed)))
+}
+pub(super) fn set_cancellation(flag: Arc<AtomicBool>) {
+    STOP.with_borrow_mut(|f| *f = Some(flag));
 }
 pub(super) fn cancellation() -> impl Fn() -> bool + Sync {
     let stop = STOP.with_borrow(Clone::clone);
@@ -53,6 +65,8 @@ pub(super) fn cancellation() -> impl Fn() -> bool + Sync {
 }
 
 struct Task {
+    started: std::time::Instant,
+    progress: Arc<AtomicU32>,
     request: Arc<Snapshot>,
     cancel: Arc<AtomicBool>,
     receiver: Receiver<Outcome>,
@@ -66,6 +80,7 @@ impl Drop for Task {
 
 #[derive(Default)]
 pub(super) struct Scheduler {
+    paused: RefCell<HashMap<NodeId, Arc<Snapshot>>>,
     tasks: RefCell<HashMap<NodeId, Task>>,
     preview: Cell<bool>,
     waiting: Cell<bool>,
@@ -80,6 +95,56 @@ impl std::fmt::Debug for Scheduler {
 }
 
 impl ModelCache {
+    pub(super) fn in_preview(&self) -> bool {
+        self.background.preview.get()
+    }
+
+    // One staged output blocks its consumers, not a separate visible branch.
+    pub(crate) fn preview_root(&self, run: impl FnOnce()) {
+        let s = &self.background;
+        let earlier = s.waiting.replace(false);
+        run();
+        s.waiting.set(earlier || s.waiting.get());
+    }
+
+    pub(crate) fn jobs(&self) -> Vec<(NodeId, String, f32, u32, bool)> {
+        let s = &self.background;
+        let mut rows: Vec<_> = s
+            .tasks
+            .borrow()
+            .iter()
+            .map(|(&id, t)| {
+                (
+                    id,
+                    t.request.kind.name().to_owned(),
+                    t.started.elapsed().as_secs_f32(),
+                    t.progress.load(Ordering::Relaxed),
+                    false,
+                )
+            })
+            .collect();
+        rows.extend(
+            s.paused
+                .borrow()
+                .iter()
+                .map(|(&id, req)| (id, req.kind.name().to_owned(), 0., 0, true)),
+        );
+        rows.sort_by_key(|r| r.0);
+        rows
+    }
+
+    pub(crate) fn pause_job(&self, id: NodeId, paused: bool) {
+        let s = &self.background;
+        if paused {
+            if let Some(task) = s.tasks.borrow_mut().remove(&id) {
+                task.cancel.store(true, Ordering::Relaxed);
+                s.paused.borrow_mut().insert(id, task.request.clone());
+            }
+        } else {
+            s.paused.borrow_mut().remove(&id);
+        }
+        s.finished.set(true);
+    }
     pub(crate) fn preview<T>(&self, f: impl FnOnce() -> T) -> T {
         let s = &self.background;
         if s.preview.replace(true) {
@@ -144,6 +209,17 @@ impl Scheduler {
         if self.waiting.get() {
             return Outcome::Pending;
         }
+        {
+            let mut paused = self.paused.borrow_mut();
+            if paused
+                .get(&id)
+                .is_some_and(|req| req.matches(kind, inputs, pairs))
+            {
+                self.waiting.set(true);
+                return Outcome::Pending;
+            }
+            paused.remove(&id);
+        }
         if let Some(task) = tasks.get_mut(&id) {
             task.used = true;
             let current =
@@ -181,11 +257,14 @@ impl Scheduler {
             let work = request.clone();
             let cancel = Arc::new(AtomicBool::new(false));
             let flag = cancel.clone();
+            let progress = Arc::new(AtomicU32::new(0));
+            let fraction = progress.clone();
             let (sender, receiver) = mpsc::channel();
             let worker = std::thread::Builder::new()
                 .name(format!("Preview {}", kind.name()))
                 .spawn(move || {
                     STOP.with_borrow_mut(|f| *f = Some(flag));
+                    PROGRESS.with_borrow_mut(|f| *f = Some(fraction));
                     if !cancelled() {
                         let result = compute(&work);
                         if !cancelled() {
@@ -199,6 +278,8 @@ impl Scheduler {
             tasks.insert(
                 id,
                 Task {
+                    started: std::time::Instant::now(),
+                    progress,
                     request,
                     cancel,
                     receiver,

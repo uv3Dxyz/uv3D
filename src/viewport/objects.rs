@@ -41,6 +41,8 @@ impl Mode {
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct Objects {
+    #[serde(skip)]
+    pub(crate) adaptive: super::adaptive::Adaptive,
     // Modal tools continue to use their starting view even across a divider.
     #[serde(skip)]
     pub tool_view: u32,

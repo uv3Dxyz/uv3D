@@ -8,8 +8,8 @@ mod voxel;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Frozen {
-    mesh: MeshData,
-    colors: PaintField<[u8; 4]>,
+    pub(super) mesh: MeshData,
+    pub(super) colors: PaintField<[u8; 4]>,
 }
 
 impl Frozen {
@@ -192,7 +192,9 @@ impl ResultCache {
         let Kind::Process(s) = kind else {
             unreachable!()
         };
+        background::progress(0.02);
         let result = run(id, s, a, b);
+        background::progress(1.);
         Self {
             settings: s.clone(),
             inputs: [a.to_vec(), b.to_vec()],
@@ -306,6 +308,10 @@ fn run(id: NodeId, s: &Process, a: &[Part], b: &[Part]) -> Output {
         ));
     }
     let (mesh, points) = evaluated(a)?;
+    background::progress(0.1);
+    if background::cancelled() {
+        return Err("Processing cancelled.");
+    }
     let mut paint = PaintField::default();
     let (obj, report) = match *s {
         Process::Analysis => return clean::analysis(a, &mesh, &points),
@@ -645,6 +651,7 @@ fn register(
     let mut report = String::new();
     let mut prev = f32::INFINITY;
     for it in 1..=iterations {
+        background::progress(0.1 + 0.9 * it as f32 / iterations as f32);
         if background::cancelled() {
             return Err("Registration cancelled.");
         }
@@ -769,6 +776,7 @@ pub(crate) fn properties(ui: &mut eframe::egui::Ui, graph: &mut Graph, id: NodeI
             ui.small("Overflow islands use additional UDIM tiles.");
         }
         Process::Cache { frozen } => {
+            ui.weak("To bake a frame or timeline to disk, select this node and open Performance Profiler in the View menu.");
             if frozen.is_some() {
                 ui.label("Frozen · upstream evaluation bypassed");
                 if ui.button("Resume live input").clicked() {

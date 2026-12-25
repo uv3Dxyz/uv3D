@@ -1,7 +1,9 @@
 //! A project embeds the editable graph and workspace. Runtime caches, in-flight
 //! tools, the undo stack and the destination path belong to the current session.
+mod assets;
 mod recent;
 mod recovery;
+mod versions;
 
 use crate::keymap::Action as Shortcut;
 use crate::{
@@ -35,6 +37,8 @@ struct Project<T> {
 
 #[derive(Default)]
 pub struct ProjectSession {
+    assets: assets::Browser,
+    versions: versions::History,
     pub path: Option<PathBuf>,
     saved: Graph,
     camera: Viewport,
@@ -99,6 +103,8 @@ pub enum ProjectAction {
     Open,
     OpenPath(PathBuf),
     Recover(PathBuf),
+    Revision(PathBuf, usize),
+    Incremental,
     Save,
     SaveAs,
 }
@@ -178,16 +184,28 @@ impl Studio {
     }
 
     pub fn save_project(&mut self, path: &Path) -> Result<(), String> {
-        self.write_project_copy(path)?;
+        if self.project.path.as_deref() == Some(path) && self.project.versions.enabled() {
+            self.save_revision(path, false)?;
+        } else {
+            self.write_project_copy(path)?;
+            self.project.versions = Default::default();
+        }
+        self.saved_at(path);
+        Ok(())
+    }
+
+    fn saved_at(&mut self, path: &Path) {
         self.project.path = Some(path.to_owned());
         self.project.recovered = false;
         self.mark_saved();
         self.project.recent.remember(path);
-        Ok(())
     }
 
     pub(crate) fn read_project(path: &Path) -> Result<Self, String> {
         let bytes = fs::read(path).map_err(|e| e.to_string())?;
+        if bytes.starts_with(versions::MAGIC) {
+            return versions::decode(&bytes, None);
+        }
         let file: Project<Studio> =
             serde_json::from_slice(&bytes).map_err(|e| format!("Invalid uv3D project. {e}"))?;
         if file.format != FORMAT || file.version != VERSION {
@@ -207,6 +225,7 @@ impl Studio {
     }
 
     fn replace_project(&mut self, mut loaded: Studio, path: Option<&Path>) {
+        loaded.performance.inherit(&self.performance);
         loaded.project.recent = std::mem::take(&mut self.project.recent);
         if let Some(path) = path {
             loaded.project.path = Some(path.to_owned());
@@ -285,7 +304,11 @@ impl Studio {
         if self.project.pending.is_some() {
             return;
         }
-        if !matches!(action, ProjectAction::Save | ProjectAction::SaveAs) && self.dirty() {
+        if !matches!(
+            action,
+            ProjectAction::Save | ProjectAction::SaveAs | ProjectAction::Incremental
+        ) && self.dirty()
+        {
             Popup::close_all(ctx);
             self.project.pending = Some(action);
             self.project.message = None;
@@ -326,6 +349,14 @@ impl Studio {
             }
             ProjectAction::OpenPath(path) => self.load_project(&path).map(|_| "Opened"),
             ProjectAction::Recover(path) => self.recover_copy(&path).map(|_| "Recovered"),
+            ProjectAction::Revision(path, number) => {
+                self.restore_revision(&path, number).map(|_| "Restored")
+            }
+            ProjectAction::Incremental => match self.start_history() {
+                Ok(false) => return,
+                Ok(true) => Ok("Saved"),
+                Err(e) => Err(e),
+            },
             ProjectAction::Save | ProjectAction::SaveAs => {
                 match self.save_dialog(action == ProjectAction::SaveAs) {
                     Ok(false) => return,
@@ -335,6 +366,11 @@ impl Studio {
             }
         };
         let (text, color, duration) = match result {
+            Ok(_) if self.project.versions.interrupted() => (
+                "Recovered the last complete revision. Use Save As to save to a new file.".into(),
+                PINK,
+                12.,
+            ),
             Ok(verb) => (format!("{verb} {}", self.project.name()), MINT, 3.),
             Err(error) => (format!("Project error  ·  {error}"), PINK, 10.),
         };

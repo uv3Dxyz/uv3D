@@ -247,6 +247,14 @@ pub struct Mesh {
     pub hidden: Hidden,
 }
 
+impl Mesh {
+    pub(crate) fn buffer_bytes(&self) -> u64 {
+        (std::mem::size_of_val(self.vertices.as_slice())
+            + std::mem::size_of_val(self.indices.as_slice())
+            + std::mem::size_of_val(self.edges.as_slice())) as u64
+    }
+}
+
 pub fn element_center(indices: &[usize], point: impl Fn(usize) -> Vec3) -> Vec3 {
     indices.iter().map(|&i| point(i)).sum::<Vec3>() / indices.len() as f32
 }

@@ -727,6 +727,42 @@ fn vertex_layout(step_mode: VertexStepMode) -> VertexBufferLayout<'static> {
     }
 }
 
+impl ViewBuffers {
+    fn bytes(&self) -> u64 {
+        self.uniforms.size()
+            + self.parts.size()
+            + self.image.as_ref().map_or(0, |(i, _)| i.bytes())
+            + self.targets.as_ref().map_or(0, passes::Targets::bytes)
+            + self.nodes.as_ref().map_or(0, nodes::Bindings::bytes)
+            + self.mesh.as_ref().map_or(0, |m| {
+                m.vertices.size()
+                    + m.triangles.size()
+                    + m.edges.size()
+                    + m.highlight.as_ref().map_or(0, Buffer::size)
+                    + m.face_dots.as_ref().map_or(0, Buffer::size)
+                    + m.curves.as_ref().map_or(0, |(b, _)| b.size())
+            })
+    }
+}
+
+/// Between submissions the driver owns outstanding draws. Never drop
+/// resources between egui's preparation and paint callbacks.
+pub(crate) fn trim_views(state: &RenderState, limit: u64) -> (u64, usize) {
+    let mut lock = state.renderer.write();
+    let Some(renderer) = lock.callback_resources.get_mut::<Renderer>() else {
+        return (0, 0);
+    };
+    let mut bytes = renderer.views.iter().map(ViewBuffers::bytes).sum::<u64>();
+    let count = renderer.views.len();
+    while bytes > limit && renderer.prepared == 0 {
+        let Some(view) = renderer.views.pop() else {
+            break;
+        };
+        bytes -= view.bytes();
+    }
+    (bytes, count - renderer.views.len())
+}
+
 pub fn install(state: &RenderState) {
     let _ = CORNER_BUFFER.set(state.device.limits().max_buffer_size.min(CORNER_LIMIT));
     let device = &state.device;

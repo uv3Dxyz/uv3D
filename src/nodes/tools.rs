@@ -310,6 +310,16 @@ enum Command {
 }
 
 impl NodeEditor {
+    pub(crate) fn trim_previews(&mut self, remaining: &mut u64) {
+        self.tools.caches.retain(|_, cache| {
+            let bytes = cache.retained_bytes();
+            if bytes > *remaining {
+                return false;
+            }
+            *remaining -= bytes;
+            true
+        });
+    }
     fn execute(
         &mut self,
         ctx: &Context,

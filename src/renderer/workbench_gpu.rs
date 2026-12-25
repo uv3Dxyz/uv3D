@@ -1367,3 +1367,115 @@ fn graph_editor_capture() {
     assert!(!app.transforming_keys());
     assert_eq!(saved.graph, app.graph);
 }
+
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn performance_compute_matches_cpu() {
+    use crate::modifiers;
+    let state = setup();
+    modifiers::setup(Some(&state), true, 128 * 1024 * 1024);
+    assert!(modifiers::available());
+    let count = 131072usize;
+    let matrix = Mat4::from_translation(Vec3::new(1., 2., -3.));
+    let out = modifiers::transform(matrix, count, || vec![[1., 1., 1., 0.25]; count]).unwrap();
+    assert_eq!(out[count - 1], [1.25, 1.5, 0.25]);
+    let points: Vec<_> = (0..count).map(|i| Vec3::splat((i % 2) as f32)).collect();
+    let ids: Vec<_> = (0..count as u32).collect();
+    let offsets: Vec<_> = (0..=count).collect();
+    let edges: Vec<_> = ids.iter().map(|&i| i ^ 1).collect();
+    let out = modifiers::smooth(
+        &points,
+        &offsets,
+        &edges,
+        &ids,
+        &vec![0.25; count],
+        [true, false, true],
+        2,
+    )
+    .unwrap();
+    assert_eq!(out[0], [0.375, 0., 0.375]);
+    assert_eq!(out[count - 1], [0.625, 1., 0.625]);
+    assert_eq!(modifiers::setup(Some(&state), true, 1024), 2);
+    assert!(modifiers::transform(matrix, count, || unreachable!()).is_none());
+    modifiers::setup(None, false, 0);
+}
+
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn performance_capture() {
+    use crate::{
+        Editor, Studio,
+        graph::Kind,
+        modeling::{Process, SmoothMesh},
+    };
+    use eframe::App;
+    let state = setup();
+    let ctx = egui::Context::default();
+    crate::ui::style(&ctx);
+    let mut app = Studio {
+        gpu: state.adapter.get_info().name,
+        ..Default::default()
+    };
+    app.toggle_animation_panel(Editor::Profiler);
+    let smooth = app.graph.add(
+        Kind::SmoothMesh(SmoothMesh {
+            iterations: 18,
+            ..Default::default()
+        }),
+        Some(2),
+    );
+    let cache = app
+        .graph
+        .add(Kind::Process(Process::Cache { frozen: None }), Some(3));
+    app.selected = vec![cache];
+    app.graph.timeline.start = 1;
+    app.graph.timeline.end = 24;
+    app.graph.seek(1);
+    assert!(app.graph.key_node(1, Some("radius"), false));
+    app.graph.seek(24);
+    if let Kind::Source(crate::geometry::Primitive::Tube(t)) =
+        &mut app.graph.get_mut(1).unwrap().kind
+    {
+        t.radius = 2.1;
+    }
+    assert!(app.graph.key_node(1, Some("radius"), false));
+    app.graph.seek(1);
+    app.camera.select_engine(workbench::Engine::Eevee);
+    crate::modifiers::setup(Some(&state), true, 1024 * 1024 * 1024);
+    for pass in 0..52 {
+        app.performance.measure_views(&state);
+        app.graph.seek(1 + pass % 24);
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(WIDTH as f32, HEIGHT as f32),
+                )),
+                ..Default::default()
+            },
+            |ui| app.ui(ui, &mut eframe::Frame::_new_kittest()),
+        );
+        let img = readback(&state, &ctx, output);
+        if pass == 51 {
+            img.save("target/Performance.png").unwrap();
+        }
+    }
+    app.graph.seek(1);
+    assert!(
+        app.graph
+            .models
+            .profile()
+            .iter()
+            .any(|r| r.0 == smooth && r.1 > 0)
+    );
+    assert!(crate::modifiers::setup(Some(&state), true, 1024 * 1024 * 1024) > 0);
+    let (used, _) = trim_views(&state, u64::MAX);
+    assert!(used > 0);
+    assert!(trim_views(&state, 0).1 > 0);
+    crate::modifiers::setup(None, false, 0);
+    let path = std::path::Path::new("target/Performance.uv");
+    app.write_project_copy(path).unwrap();
+    let saved = Studio::read_project(path).unwrap();
+    assert!(saved.has_panel(Editor::Profiler));
+    assert_eq!(saved.graph, app.graph);
+}

@@ -234,6 +234,19 @@ impl Preview {
 }
 
 impl Viewport {
+    pub(crate) fn linked_texture(&self) -> Option<&PathBuf> {
+        self.texture.path.as_ref()
+    }
+    pub(crate) fn relink_texture(&mut self, links: &std::collections::BTreeMap<PathBuf, PathBuf>) {
+        if let Some(new) = self.texture.path.as_ref().and_then(|path| links.get(path)) {
+            self.texture.path = Some(new.clone());
+            self.texture.pending = None;
+            self.texture.image = None;
+            self.texture.error = None;
+            self.cycles = Default::default();
+        }
+    }
+
     pub(crate) fn preview_bake(&mut self, path: PathBuf, target: NodeId, tile: u32, map: Map) {
         self.texture = Preview {
             tiled: tile_number(&path) == Some(tile),

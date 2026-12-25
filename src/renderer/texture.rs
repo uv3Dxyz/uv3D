@@ -87,6 +87,13 @@ pub(crate) struct Image {
 }
 
 impl Image {
+    pub(super) fn bytes(&self) -> u64 {
+        self.layers
+            .iter()
+            .flatten()
+            .map(|img| img.as_raw().len() as u64)
+            .sum()
+    }
     fn reader(path: &Path) -> Result<image::ImageReader<std::io::BufReader<fs::File>>, String> {
         let file = fs::File::open(path).map_err(|e| e.to_string())?;
         let mut reader =
