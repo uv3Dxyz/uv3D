@@ -1,5 +1,7 @@
 //! Project clock and per-node animation channels. Seeking writes the same values
 //! the property editor writes, so evaluation, export and all renderers agree.
+mod bake;
+pub(crate) use bake::request_fk_bake;
 mod buttons;
 mod curves;
 mod editor;
@@ -631,6 +633,7 @@ impl Graph {
 
 #[derive(Default)]
 pub(crate) struct Playback {
+    bake: Option<bake::Dialog>,
     transform: Option<transform::KeyTransform>,
     graphs: std::collections::HashMap<u32, editor::View>,
     reverse: bool,

@@ -245,7 +245,10 @@ impl BendPlane {
 
 // Pick the equivalent XYZ representation nearest the authored channels so
 // crossing a wrap boundary doesn't introduce a full turn into the curves.
-fn nearest_angles(original: [f32; 3], solved: [f32; 3]) -> [f32; 3] {
+pub(in crate::graph::constraints) fn nearest_angles(
+    original: [f32; 3],
+    solved: [f32; 3],
+) -> [f32; 3] {
     let [x, y, z] = solved;
     let base = Vec3::from(original);
     let near = |angles: [f32; 3]| {

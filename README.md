@@ -1164,6 +1164,18 @@ Use one IK constraint per chain. If a link, driver, joint constraint or animatio
 
 Open [IK-FK.uv](examples/IK-FK.uv) to see the arm switch to FK at frame **25**, bend at the elbow and return to IK at frame **49**.
 
+#### Baking constraints to FK
+
+Open [Baked-FK.uv](examples/Baked-FK.uv) and scrub through frames **25–73**. The arm uses editable rotation keys in that interval and follows the IK target outside it. Switch the viewport eye to **Original** to compare the live rig.
+
+1. Select one or more constraints, constrained Bones or Transforms, or joints in an IK chain. Click **Bake to FK…** in Node Properties or the Timeline header.
+2. Choose **Selected nodes** or **All constraints**. Check the names in the dialog. Baking includes the entire stack and every joint in the IK chain. Shared constraints include their other owners too.
+3. Enter **Start** and **End**, or click **Playback range** or **Selected keys**. The latter uses the earliest and latest selected keys in the Timeline or Graph Editor. **Step** defaults to one frame. Larger steps produce fewer keys with linear interpolation between samples. Both endpoints are included.
+4. By default, uv3D samples and replaces the affected channels on the timeline chosen under **Edit**. If the viewport is showing a different timeline, it stays on that timeline. Choose **New FK timeline** to copy the viewport animation and activate the baked copy. A merged preview always bakes the selected range to a new timeline in project time, preserving the original layers, weights and retiming.
+5. Click **Bake FK keyframes**. uv3D compares every sampled pose with the original before applying the bake. You can cancel while it runs or press **Ctrl+Z** afterward to undo the whole bake.
+
+The baked channels appear in the Timeline and Graph Editor. Constraint **Influence** is keyed to zero in the range so the constraints do not apply twice. Boundary keys immediately before and after the range restore the surrounding animation. The nodes, targets and bone rest poses stay connected. A driver controlling Influence or preventing an FK channel from matching will stop the bake and leave the project unchanged.
+
 ### Automatic Weights
 
 1. Position the bones inside the mesh in **Edit Mode**. Each bone runs one unit along its local Y axis from its pivot. Custom display meshes only affect how the bones look.

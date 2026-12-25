@@ -591,3 +591,41 @@ fn constraint_ik_menu_shows_pole_and_chain_settings_for_an_end_bone() {
     h.key(Key::Z, Modifiers::CTRL);
     close(tail(&h.studio.graph, tip), Vec3::Y * 2.);
 }
+
+#[test]
+fn constraint_bake_dialog_cancel_and_undo_apply_as_one_edit() {
+    let mut h = Harness::new(vec2(1550., 1100.));
+    let g = &mut h.studio.graph;
+    let a = joint(g, None);
+    let b = joint(g, Some(a));
+    let goal = control(g, Vec3::new(1., 1., 0.));
+    let ik = add(g, Ik, &[goal, b]);
+    g.timeline.start = 5;
+    g.timeline.end = 12;
+    g.seek(7);
+    h.studio.selected = vec![ik];
+    let before = g.clone();
+    for _ in 0..3 {
+        h.frame(vec![]);
+    }
+    h.click(h.label("Bake to FK…"));
+    h.label("8 samples");
+    h.click(h.label("Cancel"));
+    assert_eq!(h.studio.graph, before);
+    h.click(h.label("Bake to FK…"));
+    h.click(h.label("Bake FK keyframes"));
+    for _ in 0..60 {
+        h.frame(vec![]);
+        if !h.studio.playback.baking_fk() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(!h.studio.playback.baking_fk());
+    assert_eq!(h.studio.graph.timeline.frame, 7);
+    assert_eq!(settings(&mut h.studio.graph, ik).influence, 0.);
+    close(tail(&h.studio.graph, b), Vec3::new(1., 1., 0.));
+    h.frame(vec![Event::PointerMoved(pos2(285., 318.))]);
+    h.key(Key::Z, Modifiers::CTRL);
+    assert_eq!(h.studio.graph, before);
+}

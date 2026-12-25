@@ -662,7 +662,7 @@ impl eframe::App for Studio {
             return;
         }
         let timeline = self.graph.timeline;
-        let key_modal = self.update_key_transform(&ctx);
+        let key_modal = self.playback.baking_fk() || self.update_key_transform(&ctx);
         self.advance_timeline(&ctx);
         let mut allow_key = false;
         if !key_modal
@@ -806,6 +806,7 @@ impl eframe::App for Studio {
         }
         self.graph.refresh_parameters();
         self.finish_keys(&ctx, before, allow_key);
+        self.fk_bake_dialog(&ctx);
         if let Some(target) = material::take_request(&ctx) {
             self.open_material(target);
             ctx.request_repaint();
@@ -870,6 +871,7 @@ impl eframe::App for Studio {
                 ui.label("Shift-click keys or drag a box in the Timeline. A selects all. Drag selected keys to move them, Shift-drag to duplicate.");
                 ui.label("G moves selected keys. S scales time around the playhead. Move the mouse or type a number. Enter confirms and Esc cancels.");
                 ui.label("Ctrl+C copies keys. Choose another Edit timeline, set the playhead and press Ctrl+V. Delete removes selected keys.");
+                ui.label("Bake to FK samples constraint stacks and IK chains over a frame range. Use Selected keys to take the range from a key selection.");
                 ui.strong("Graph Editor");
                 ui.label("G moves keys in time and value. S scales around the selection center. Press X for time or Y for value.");
                 ui.label("Shift+F6 opens the Graph Editor. Choose a channel, select a key and choose Bézier to edit its handles.");

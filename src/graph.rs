@@ -7,7 +7,7 @@ mod blend_shape;
 mod bone;
 mod bone_deform;
 mod constraints;
-pub(crate) use constraints::{Constraint, ConstraintKind, SnapMode, TrackAxis};
+pub(crate) use constraints::{BakePlan, Constraint, ConstraintKind, SnapMode, TrackAxis};
 mod branches;
 pub use branches::{BranchPosition, SplineBranch, SplineRef};
 mod embedded;

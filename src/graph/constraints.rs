@@ -2,6 +2,8 @@
 //! constraint, slot one is the pose target and IK uses slot two for a pole.
 //! Owners consume a stack on their third socket, keeping their authored transform.
 use super::*;
+mod bake;
+pub(crate) use bake::BakePlan;
 mod ik;
 pub(super) use ik::PoseContext;
 pub(crate) use ik::SnapMode;

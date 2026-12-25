@@ -1770,7 +1770,7 @@ fn ik_constraint_capture() {
     }
 }
 
-fn save_constraint_example(mut app: crate::Studio, name: &str) -> crate::Studio {
+pub(crate) fn save_constraint_example(mut app: crate::Studio, name: &str) -> crate::Studio {
     use eframe::App;
     let state = setup();
     let ctx = egui::Context::default();

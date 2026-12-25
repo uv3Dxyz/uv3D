@@ -27,7 +27,7 @@ mod passes;
 pub(crate) mod texture;
 pub(crate) mod workbench;
 #[cfg(test)]
-mod workbench_gpu;
+pub(crate) mod workbench_gpu;
 pub use workbench::Workbench;
 
 #[derive(Clone, Default)]

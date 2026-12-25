@@ -4,6 +4,7 @@ use super::*;
 use std::cell::OnceCell;
 mod snap;
 pub(crate) use snap::SnapMode;
+pub(super) use snap::nearest_angles;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Settings {
@@ -112,7 +113,7 @@ fn schedule(jobs: &[Job<'_>]) -> Result<Vec<usize>, Vec<usize>> {
 }
 
 impl Graph {
-    fn ik_chain(&self, tip: NodeId, count: u32) -> Vec<&Node> {
+    pub(super) fn ik_chain(&self, tip: NodeId, count: u32) -> Vec<&Node> {
         let mut bones = Vec::new();
         let mut current = Some(tip);
         while let Some(node) = current.and_then(|id| self.get(id)) {

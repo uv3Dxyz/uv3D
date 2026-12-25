@@ -130,6 +130,9 @@ pub(super) fn stack(ui: &mut Ui, graph: &mut Graph, id: NodeId, selected: &mut V
                         }
                     });
                 }
+                if head.is_some() {
+                    crate::timeline::request_fk_bake(ui);
+                }
                 ui.menu_button("+ Add constraint", |ui| {
                     for kind in ConstraintKind::ALL {
                         if kind == ConstraintKind::Ik && !graph.get(id).unwrap().bone() {
@@ -191,6 +194,7 @@ pub(super) fn show(
                     }
                 }
                 if !connected { ui.colored_label(PINK, if node.ik() { "Connect the purple output to the last bone" } else { "Connect the purple output to a Bone or Transform" }); }
+                if connected { crate::timeline::request_fk_bake(ui); }
             });
             if !c.kind.limit() {
                 let picker = |ui: &mut Ui, title: &'static str, value: &mut Option<NodeId>, other, empty: &'static str| {

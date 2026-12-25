@@ -92,22 +92,37 @@ impl Segment {
             Interpolation::Bezier => {
                 // Both time controls stay in the segment. This makes x(t)
                 // monotone even with vertical tangents or crossing handles.
-                let times = self.points.map(|p| p[0]);
-                let (mut lo, mut hi) = (0., 1.);
-                for _ in 0..40 {
-                    let mid = (lo + hi) * 0.5;
-                    let x = cubic(times, mid);
-                    if x == frame {
-                        lo = mid;
-                        hi = mid;
-                        break;
-                    }
-                    if x < frame { lo = mid } else { hi = mid }
-                }
-                return cubic(self.points.map(|p| p[1]), (lo + hi) * 0.5);
+                return cubic(self.points.map(|p| p[1]), self.parameter(frame));
             }
         };
         a[1] * (1. - t) + b[1] * t
+    }
+
+    fn parameter(&self, frame: f64) -> f64 {
+        let times = self.points.map(|p| p[0]);
+        let (mut lo, mut hi) = (0., 1.);
+        for _ in 0..40 {
+            let mid = (lo + hi) * 0.5;
+            let x = cubic(times, mid);
+            if x == frame {
+                return mid;
+            }
+            if x < frame { lo = mid } else { hi = mid }
+        }
+        (lo + hi) * 0.5
+    }
+
+    // Split in time, retaining the control points of the unbaked side.
+    fn split_handles(&self, frame: i32, left: bool) -> [Point; 2] {
+        let t = self.parameter(f64::from(frame));
+        let mix = |a: Point, b: Point| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+        let [a, b, c, d] = self.points;
+        let (ab, bc, cd) = (mix(a, b), mix(b, c), mix(c, d));
+        if left {
+            [ab, mix(ab, bc)]
+        } else {
+            [mix(bc, cd), cd]
+        }
     }
 }
 
@@ -118,6 +133,85 @@ impl Keyframe {
 }
 
 impl Track {
+    // Copy an exterior section of a scalar curve, including one boundary
+    // key. Freeze only the adjacent handles that would acquire new neighbors.
+    pub(super) fn bake_exterior(&self, frame: i32, left: bool, boundary: Value) -> Vec<Keyframe> {
+        let i = self.keys.partition_point(|k| k.frame < frame);
+        let exact = self.keys.get(i).is_some_and(|k| k.frame == frame);
+        let split = i + usize::from(exact && left);
+        let mut keys = if left {
+            self.keys[..split].to_vec()
+        } else {
+            self.keys[i..].to_vec()
+        };
+        let neighbor = if left {
+            keys.last_mut()
+        } else {
+            keys.first_mut()
+        };
+        let mut guard = Keyframe {
+            frame,
+            value: boundary,
+            interpolation: Interpolation::Constant,
+            handles: Default::default(),
+        };
+        if let Some(key) = neighbor {
+            let j = if left { split - 1 } else { i };
+            let outer_bezier = if left {
+                j > 0 && self.keys[j - 1].interpolation == Interpolation::Bezier
+            } else {
+                key.interpolation == Interpolation::Bezier && j + 1 < self.keys.len()
+            };
+            let crosses = !exact && i > 0 && i < self.keys.len();
+            let curved = crosses
+                && matches!(
+                    self.keys[i - 1].interpolation,
+                    Interpolation::Bezier | Interpolation::Smooth
+                );
+            if outer_bezier || curved {
+                key.handles[0] = Handles {
+                    mode: Mode::Free,
+                    offsets: [self.offset(j, 0, 0), self.offset(j, 0, 1)],
+                };
+            }
+            if !exact {
+                let (a, b) = if left {
+                    (key, &mut guard)
+                } else {
+                    (&mut guard, key)
+                };
+                a.interpolation = if crosses {
+                    self.keys[i - 1].interpolation
+                } else {
+                    Interpolation::Constant
+                };
+                if curved {
+                    let [right, incoming] = self.segment(i - 1, 0).split_handles(frame, left);
+                    a.interpolation = Interpolation::Bezier;
+                    a.handles[0].mode = Mode::Free;
+                    b.handles[0].mode = Mode::Free;
+                    a.handles[0].offsets[1] =
+                        [right[0] - a.frame as f64, right[1] - a.value[0] as f64];
+                    b.handles[0].offsets[0] = [
+                        incoming[0] - b.frame as f64,
+                        incoming[1] - b.value[0] as f64,
+                    ];
+                }
+            }
+        }
+        if !exact {
+            if left {
+                keys.push(guard)
+            } else {
+                keys.insert(0, guard)
+            }
+        }
+        if left {
+            keys.last_mut().unwrap().interpolation = Interpolation::Constant;
+        }
+        keys
+    }
+
     pub(super) fn components(&self) -> usize {
         if self.rgb.unwrap_or(self.path == "base_color") {
             3

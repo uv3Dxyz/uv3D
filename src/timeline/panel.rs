@@ -299,6 +299,9 @@ impl Studio {
                 ui.separator();
                 let _ = self.interpolation_control(ui);
                 self.key_clipboard_controls(ui);
+                if self.graph.nodes.iter().any(Node::constraint) {
+                    request_fk_bake(ui);
+                }
                 let (_, r) = ui.allocate_space(vec2(32., 28.));
                 if tool(
                     ui,
