@@ -105,7 +105,17 @@ fn channels(g: &Graph) -> Vec<ChannelRow> {
                         [RED, GREEN, SKY][c],
                     )
                 } else if let Some(target) = t.target().and_then(|id| g.get(id)) {
-                    (format!("Weight · {}", target.name), MINT)
+                    let tint = if node.is_merge() {
+                        let slot = node
+                            .inputs
+                            .iter()
+                            .position(|&i| i == Some(target.id))
+                            .unwrap_or_default();
+                        [MINT, PURPLE, SKY, PINK][slot % 4]
+                    } else {
+                        MINT
+                    };
+                    (format!("Weight · {}", target.name), tint)
                 } else {
                     let tint = match ch.label.rsplit(' ').next() {
                         Some("X") => RED,

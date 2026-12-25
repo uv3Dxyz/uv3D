@@ -1550,4 +1550,40 @@ fn merge_timeline_capture() {
     let saved = Studio::read_project(path).unwrap();
     assert_eq!(saved.graph, app.graph);
     assert_eq!(saved.graph.timeline.editing_id(), Some(sway));
+
+    // Keep the original static merge example, and demonstrate a complete
+    // crossfade on the same pair of source animations.
+    for (frame, a, b) in [(1, 1., 0.), (61, 0., 1.), (121, 1., 0.)] {
+        app.graph.seek(frame);
+        let Kind::MergeTimeline(layers) = &mut app.graph.get_mut(merge).unwrap().kind else {
+            unreachable!()
+        };
+        layers[0].weight = a;
+        layers[1].weight = b;
+        assert!(app.graph.key_node(merge, None, false));
+    }
+    app.graph.seek(31);
+    let Kind::Transform(t) = &app.graph.get(2).unwrap().kind else {
+        unreachable!()
+    };
+    assert_eq!(t.rotation, [20., 0., 51.]);
+    for pass in 0..3 {
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(WIDTH as f32, HEIGHT as f32),
+                )),
+                ..Default::default()
+            },
+            |ui| app.ui(ui, &mut eframe::Frame::_new_kittest()),
+        );
+        let img = readback(&state, &ctx, output);
+        if pass == 2 {
+            img.save("target/Timeline-Crossfade.png").unwrap();
+        }
+    }
+    let path = std::path::Path::new("target/Timeline-Crossfade.uv");
+    app.write_project_copy(path).unwrap();
+    assert_eq!(Studio::read_project(path).unwrap().graph, app.graph);
 }

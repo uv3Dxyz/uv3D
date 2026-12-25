@@ -56,7 +56,7 @@ impl Buttons {
     pub(crate) fn new(node: &Node, graph: &Graph) -> Self {
         let clock = graph.timeline;
         let frame = clock.frame;
-        let separate = clock.editing_id() != clock.active_id();
+        let separate = !node.is_merge() && clock.editing_id() != clock.active_id();
         let states = node
             .keyable()
             .into_iter()
@@ -94,10 +94,14 @@ impl Buttons {
         Self {
             node: node.id,
             states,
-            destination: clock
-                .editing_id()
-                .and_then(|id| graph.get(id))
-                .map(|n| n.name.clone()),
+            destination: if node.is_merge() {
+                Some(node.name.clone())
+            } else {
+                clock
+                    .editing_id()
+                    .and_then(|id| graph.get(id))
+                    .map(|n| n.name.clone())
+            },
             ..Default::default()
         }
     }

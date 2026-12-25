@@ -1199,8 +1199,8 @@ pub struct Node {
     /// Runtime weights and the pose to restore when leaving a merged preview.
     #[serde(skip)]
     pub(crate) mix: Option<Box<crate::timeline::Mix>>,
-    /// Only the viewport timeline lives in tracks. The editor can work
-    /// directly on any of these other timelines without evaluating them.
+    /// Ordinary nodes keep inactive takes here. Merge Timeline nodes
+    /// always keep their own weight curves in tracks.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) timeline_tracks: BTreeMap<NodeId, Arc<Vec<crate::timeline::Track>>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -1423,6 +1423,10 @@ impl Node {
                 self.inputs.push(None);
             }
             layers.resize(self.inputs.len(), Default::default());
+            if !self.tracks.is_empty() {
+                let inputs = self.inputs.clone();
+                self.remap_weight_keys(|id| inputs.contains(&Some(id)).then_some(id));
+            }
         }
         if self.second_group() {
             let mut first = true;
@@ -3173,7 +3177,11 @@ impl Graph {
                 return false;
             }
             let target = self.get_mut(to).unwrap();
-            target.inputs[socket] = Some(from);
+            // Replacing a layer's source keeps its envelope. Explicitly
+            // disconnecting a layer removes its curve in update_sockets.
+            if let Some(old) = target.inputs[socket].replace(from) {
+                target.remap_weight_keys(|id| Some(if id == old { from } else { id }));
+            }
             target.update_sockets();
             self.refresh_merge(to);
             return true;
@@ -3365,8 +3373,13 @@ impl Graph {
             if let Kind::Sculpt(sculpt) = &mut node.kind {
                 sculpt.remap(&remap);
             }
-            if let Some(mix) = node.kind.target_mix_mut() {
+            let remap_weights = if let Some(mix) = node.kind.target_mix_mut() {
                 mix.remap_targets(&remap);
+                true
+            } else {
+                node.is_merge()
+            };
+            if remap_weights {
                 node.remap_weight_keys(|id| Some(remap.get(&id).copied().unwrap_or(id)));
             }
             for input in node.inputs.iter_mut().flatten().chain(&mut node.attributes) {

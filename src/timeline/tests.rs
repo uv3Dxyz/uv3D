@@ -936,3 +936,150 @@ fn merge_timeline_duplicate_preserves_sources_and_retargets_copied_layers() {
     assert_eq!(position(&g), 6.);
     g.validate().unwrap();
 }
+
+fn animate_weight(g: &mut Graph, merge: NodeId, source: NodeId, value: f32) {
+    let node = g.get_mut(merge).unwrap();
+    let index = node.inputs.iter().position(|&i| i == Some(source)).unwrap();
+    let Kind::MergeTimeline(layers) = &mut node.kind else {
+        unreachable!()
+    };
+    layers[index].weight = value;
+    assert!(g.key_node(merge, Some(&format!("weight_{source}")), false));
+}
+
+#[test]
+fn merge_timeline_crossfade_samples_before_motion_and_survives_source_switching() {
+    let (mut g, a, b, merge) = layered();
+    let original = g.get(2).unwrap().timeline_tracks.clone();
+    g.timeline.interpolation = Interpolation::Linear;
+    for (frame, x, y) in [(21, 1., 0.), (41, 0., 1.)] {
+        g.seek(frame);
+        animate_weight(&mut g, merge, a, x);
+        g.select_editor_timeline(a);
+        animate_weight(&mut g, merge, b, y);
+    }
+    let before = g.clone();
+    let node = g.get(2).unwrap();
+    let descriptor = node
+        .parameter_fields()
+        .into_iter()
+        .find(|f| f.spec.key == "translation_x")
+        .unwrap()
+        .spec;
+    let weights = g.mix_weights_at(Some(26)).unwrap();
+    assert_eq!(
+        node.track_value_with_weights(&descriptor, Some(26), Some(&weights)),
+        Some(uv3d::parameters::Value::Float(7.))
+    );
+    for (frame, x) in [(21, 8.), (26, 7.), (31, 6.), (36, 5.), (41, 4.)] {
+        g.seek(frame);
+        assert_eq!(position(&g), x);
+        assert_eq!(g.get(merge).unwrap().editor_tracks(g.timeline).len(), 2);
+        assert!(g.same_animation_state(&before));
+    }
+    assert_eq!(g.get(2).unwrap().timeline_tracks, original);
+    g.seek(31);
+    g.activate_timeline(Some(a));
+    assert_eq!(position(&g), 8.);
+    g.activate_timeline(Some(b));
+    assert_eq!(position(&g), 4.);
+    g.activate_timeline(None);
+    g.validate().unwrap();
+    assert_eq!(position(&g), 0.);
+    g.activate_timeline(Some(merge));
+    assert_eq!(position(&g), 6.);
+    assert_eq!(g.get(merge).unwrap().tracks.len(), 2);
+    assert!(g.get(merge).unwrap().timeline_tracks.is_empty());
+    assert_eq!(g.get(2).unwrap().timeline_tracks, original);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("blend.uv");
+    let app = Studio {
+        graph: g,
+        ..Default::default()
+    };
+    app.write_project_copy(&path).unwrap();
+    let mut loaded = Studio::read_project(&path).unwrap();
+    assert_eq!(loaded.graph, app.graph);
+    loaded.graph.seek(36);
+    assert_eq!(position(&loaded.graph), 5.);
+}
+
+#[test]
+fn merge_timeline_weight_handles_mute_solo_and_key_removal() {
+    let (mut g, a, b, merge) = layered();
+    for (frame, w) in [(21, 0.), (41, 1.)] {
+        g.seek(frame);
+        animate_weight(&mut g, merge, a, w);
+    }
+    let t = &mut g.get_mut(merge).unwrap().tracks[0];
+    t.move_handle(0, 0, 1, [26., 1.], true);
+    t.move_handle(1, 0, 0, [36., 1.], true);
+    g.seek(31);
+    assert!((position(&g) - 11.).abs() < 1e-4);
+    set_layer(&mut g, merge, 0, 0., true, false);
+    assert_eq!(position(&g), 4.);
+    set_layer(&mut g, merge, 0, 0., false, true);
+    assert!((position(&g) - 7.).abs() < 1e-4);
+    assert_eq!(g.timeline.editing_id(), Some(b));
+    g.seek(41);
+    assert!(g.key_node(merge, Some(&format!("weight_{a}")), true));
+    assert_eq!(position(&g), 0.);
+    g.validate().unwrap();
+}
+
+#[test]
+fn merge_timeline_weight_edits_remap_on_copy_and_prune_on_unwire() {
+    let (mut g, a, b, merge) = layered();
+    g.seek(21);
+    animate_weight(&mut g, merge, a, 0.5);
+    animate_weight(&mut g, merge, b, -0.5);
+    assert_eq!(position(&g), 2.);
+    let fragment = g.fragment(&[1, 2, 3, a, b, merge]).unwrap();
+    let mut other = Graph::default();
+    let pasted = other.paste(fragment).unwrap();
+    let copy = *pasted.last().unwrap();
+    other.seek(21);
+    assert_eq!(other.get(copy).unwrap().tracks[0].target(), Some(pasted[3]));
+    assert_eq!(other.get(copy).unwrap().tracks.len(), 2);
+    other.validate().unwrap();
+    let copies = g.duplicate(&[a, b, merge]);
+    let c = copies[2];
+    assert_eq!(position(&g), 2.);
+    assert_eq!(g.get(c).unwrap().tracks[0].target(), Some(copies[0]));
+    assert!(g.connect(a, c, 0));
+    assert_eq!(g.get(c).unwrap().tracks[0].target(), Some(a));
+    g.disconnect(c, 0);
+    assert_eq!(g.get(c).unwrap().tracks.len(), 1);
+    assert_eq!(position(&g), -2.);
+    g.remove(&[copies[1]]);
+    assert!(g.get(c).unwrap().tracks.is_empty());
+    assert_eq!(g.get(merge).unwrap().tracks.len(), 2);
+    g.validate().unwrap();
+}
+
+#[test]
+fn merge_timeline_weight_auto_key_does_not_record_mixed_motion() {
+    let (graph, a, _, merge) = layered();
+    let mut app = Studio {
+        graph,
+        ..Default::default()
+    };
+    app.graph.timeline.auto_key = true;
+    let original = app.graph.get(2).unwrap().timeline_tracks.clone();
+    for (frame, weight) in [(21, 1.), (41, 0.), (21, 0.5)] {
+        app.jump(frame);
+        let before = app.before_keys();
+        let Kind::MergeTimeline(layers) = &mut app.graph.get_mut(merge).unwrap().kind else {
+            unreachable!()
+        };
+        layers[0].weight = weight;
+        app.finish_keys(&Context::default(), before, false);
+    }
+    let t = &app.graph.get(merge).unwrap().tracks[0];
+    assert_eq!(t.target(), Some(a));
+    assert_eq!(t.keys.len(), 2);
+    app.jump(31);
+    assert_eq!(position(&app.graph), 6.);
+    assert_eq!(app.graph.get(2).unwrap().timeline_tracks, original);
+    app.graph.validate().unwrap();
+}

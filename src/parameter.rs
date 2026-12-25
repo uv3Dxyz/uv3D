@@ -1204,6 +1204,26 @@ pub(crate) fn settings_fields(kind: &Kind) -> Vec<Field> {
 impl Node {
     pub(crate) fn parameter_fields(&self) -> Vec<Field> {
         let (mix, default) = match &self.kind {
+            Kind::MergeTimeline(layers) => {
+                return self
+                    .inputs
+                    .iter()
+                    .zip(layers)
+                    .filter_map(|(&input, layer)| {
+                        let id = input?;
+                        let mut field = Field::new(
+                            format!("weight_{id}"),
+                            format!("Weight {id}"),
+                            Value::Float(layer.weight),
+                            Value::Float(1.),
+                        );
+                        // The weights are sampled before the scene's drivers.
+                        field.spec.linkable = false;
+                        field.scalar(-2., 2.);
+                        Some(field)
+                    })
+                    .collect();
+            }
             Kind::Addon(a) => return a.fields(),
             Kind::BoneDeform(s) => (&s.mix, 1.),
             Kind::BlendShape(s) => (&s.mix, 0.),
@@ -1229,6 +1249,16 @@ impl Node {
     /// The caller validates a whole batch before writing any property.
     pub(crate) fn apply_parameters(&mut self, values: &std::collections::BTreeMap<String, Value>) {
         if values.is_empty() {
+            return;
+        }
+        if let Kind::MergeTimeline(layers) = &mut self.kind {
+            for (&input, layer) in self.inputs.iter().zip(layers) {
+                if let Some(id) = input
+                    && let Some(Value::Float(weight)) = values.get(&format!("weight_{id}"))
+                {
+                    layer.weight = *weight;
+                }
+            }
             return;
         }
         if let Kind::Addon(a) = &mut self.kind {

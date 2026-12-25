@@ -323,3 +323,50 @@ fn merge_timeline_graph_edits_update_the_composite_only() {
     assert_eq!(h.studio.graph.timeline.active_id(), Some(merge));
     assert_eq!(h.studio.graph.get(2).unwrap().timeline_tracks[&a], original);
 }
+
+#[test]
+fn merge_timeline_weight_diamonds_slider_and_shortcuts() {
+    let mut h = Harness::new(vec2(1536., 960.));
+    let g = &mut h.studio.graph;
+    let a = g.add(Kind::Timeline, None);
+    g.rename(a, "Orbit");
+    let b = g.add(Kind::Timeline, None);
+    g.rename(b, "Sway");
+    let merge = g.add_from_selection(Kind::MergeTimeline(vec![]), &[a, b]);
+    h.studio.selected = vec![merge];
+    h.studio.show_timeline();
+    for _ in 0..3 {
+        h.frame(vec![]);
+    }
+    let count = |h: &Harness| h.studio.graph.get(merge).unwrap().tracks.len();
+    let diamond = |h: &Harness| h.label("Solo") + vec2(35., 0.);
+    h.click(diamond(&h));
+    assert_eq!(count(&h), 1);
+    h.label("Weight · Sway");
+    h.studio.jump(21);
+    h.frame(vec![]);
+    let at = diamond(&h);
+    h.click(at + vec2(57., 0.));
+    let weight = |h: &Harness| {
+        let Kind::MergeTimeline(layers) = &h.studio.graph.get(merge).unwrap().kind else {
+            unreachable!()
+        };
+        layers[1].weight
+    };
+    assert!(weight(&h).abs() < 0.1);
+    h.frame(vec![Event::PointerMoved(h.label("Weight"))]);
+    h.key(Key::I, Modifiers::NONE);
+    assert_eq!(count(&h), 1);
+    h.studio.jump(11);
+    assert!((weight(&h) - 0.5).abs() < 0.06);
+    h.studio.jump(21);
+    h.frame(vec![]);
+    h.click(diamond(&h));
+    assert_eq!(count(&h), 1);
+    assert_eq!(weight(&h), 1.);
+    h.studio.jump(1);
+    h.frame(vec![]);
+    h.click(diamond(&h));
+    assert_eq!(count(&h), 0);
+    h.studio.graph.validate().unwrap();
+}

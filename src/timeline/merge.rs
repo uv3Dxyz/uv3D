@@ -1,11 +1,11 @@
-//! A merge has no curves of its own. Inputs refer to ordinary timelines and
-//! editor operations continue to address those timelines by their stable IDs.
+//! Each merge owns its weight curves on the shared project clock. The
+//! source timelines retain their own motion and can be edited independently.
 use super::*;
 use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Layer {
-    pub(super) weight: f32,
+    pub(crate) weight: f32,
     pub(super) mute: bool,
     pub(super) solo: bool,
 }
@@ -43,13 +43,19 @@ pub(crate) struct Mix {
 impl Mix {
     // All takes are absolute. Subtract the common unanimated value once per
     // contribution. Use a wide accumulator and clamp only the final result.
-    pub(super) fn value(&self, n: &Node, path: &str, frame: Option<i32>) -> Option<Value> {
+    pub(super) fn value(
+        &self,
+        n: &Node,
+        path: &str,
+        frame: Option<i32>,
+        weights: Option<&[(NodeId, f32)]>,
+    ) -> Option<Value> {
         let base = *self.base.get(path)?;
         let Some(frame) = frame else {
             return Some(base);
         };
         let mut sum = base.map(f64::from);
-        for &(id, weight) in self.weights.iter() {
+        for &(id, weight) in weights.unwrap_or(&self.weights) {
             if weight == 0. {
                 continue;
             }
@@ -69,6 +75,10 @@ impl Mix {
 }
 
 impl Node {
+    pub(crate) fn is_merge(&self) -> bool {
+        matches!(self.kind, Kind::MergeTimeline(_))
+    }
+
     pub(crate) fn has_output_port(&self) -> bool {
         matches!(self.kind, Kind::Timeline) || (!self.kind.sink() && !self.automatic_weights())
     }
@@ -137,7 +147,7 @@ impl Node {
             return;
         }
         let mix = self.mix.as_ref().unwrap();
-        let Some(total) = mix.value(self, &channel.path, Some(clock.frame)) else {
+        let Some(total) = mix.value(self, &channel.path, Some(clock.frame), None) else {
             return;
         };
         let current = self
@@ -178,6 +188,12 @@ impl Graph {
     }
 
     pub(super) fn mix_weights(&self) -> Option<Weights> {
+        self.mix_weights_at(None)
+    }
+
+    // The driver plot samples other frames without moving the playhead.
+    // Use materialized values (including unkeyed slider edits) for live draws.
+    pub(crate) fn mix_weights_at(&self, frame: Option<i32>) -> Option<Weights> {
         let n = self.active_merge()?;
         let Kind::MergeTimeline(layers) = &n.kind else {
             return None;
@@ -197,6 +213,10 @@ impl Graph {
                         id,
                         if layer.mute || (solo && !layer.solo) {
                             0.
+                        } else if let Some(frame) = frame
+                            && let Some(track) = n.tracks.iter().find(|t| t.target() == Some(id))
+                        {
+                            track.sample(frame)[0].clamp(-2., 2.)
                         } else {
                             layer.weight
                         },
@@ -213,19 +233,22 @@ impl Graph {
     }
 }
 
-fn controls(ui: &mut Ui, layer: &mut Layer) {
+fn controls(ui: &mut Ui, layer: &mut Layer, source: NodeId, keys: &mut Buttons) {
     ui.toggle_value(&mut layer.mute, "Mute")
         .on_hover_text("Exclude this layer from the preview");
     ui.toggle_value(&mut layer.solo, "Solo")
         .on_hover_text("Preview the solo layers together");
-    ui.add(
+    ui.add_space(21.);
+    ui.spacing_mut().slider_width = 88.;
+    let response = ui.add(
         Slider::new(&mut layer.weight, -2.0..=2.0)
             .fixed_decimals(2)
             .text("Weight"),
     );
+    keys.field(ui, &format!("Weight {source}"), response.rect);
 }
 
-pub(crate) fn merge_controls(ui: &mut Ui, graph: &mut Graph, id: NodeId) {
+pub(crate) fn merge_controls(ui: &mut Ui, graph: &mut Graph, id: NodeId, keys: &mut Buttons) {
     crate::properties::section(ui, "Additive layers", |ui| {
         let n = graph.get(id).unwrap();
         let Kind::MergeTimeline(layers) = &n.kind else {
@@ -263,10 +286,10 @@ pub(crate) fn merge_controls(ui: &mut Ui, graph: &mut Graph, id: NodeId) {
                             let title = input
                                 .and_then(|key| graph.get(key))
                                 .map_or("Choose timeline…", |n| n.name.as_str());
-                            let width = ui.available_width() - if wide { 368. } else { 85. };
+                            let width = ui.available_width() - if wide { 388. } else { 85. };
                             ComboBox::from_id_salt("source")
                                 .selected_text(title)
-                                .width(width.clamp(105., 250.))
+                                .width(width.clamp(95., 250.))
                                 .truncate()
                                 .show_ui(ui, |ui| {
                                     ui.selectable_value(&mut selected, None, "Disconnected");
@@ -293,22 +316,33 @@ pub(crate) fn merge_controls(ui: &mut Ui, graph: &mut Graph, id: NodeId) {
                                     edit = Some(key);
                                 }
                                 if wide {
-                                    controls(ui, layer);
+                                    controls(ui, layer, key, keys);
                                 }
                             }
                         });
                         if selected != input {
                             wire = Some((slot, selected));
                         }
-                        if !wide && input.is_some() {
-                            ui.horizontal_wrapped(|ui| controls(ui, layer));
+                        if !wide && let Some(source) = input {
+                            ui.horizontal_wrapped(|ui| controls(ui, layer, source, keys));
                         }
                     });
                 }
             });
         if settings != *layers {
+            let weight_changed = settings
+                .iter()
+                .zip(layers)
+                .any(|(a, b)| a.weight != b.weight);
             graph.get_mut(id).unwrap().kind = Kind::MergeTimeline(settings);
-            graph.refresh_merge(id);
+            if weight_changed {
+                // Auto Key must see the edited slider before its downstream
+                // pose changes. A full seek would also undo a manual edit.
+                ui.data_mut(|d| d.insert_temp(Id::unique("edited merge weight"), id));
+            } else {
+                graph.refresh_merge(id);
+            }
+            ui.ctx().request_repaint();
         }
         if let Some((slot, source)) = wire {
             if let Some(src) = source {

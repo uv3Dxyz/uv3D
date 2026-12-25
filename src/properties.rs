@@ -228,7 +228,7 @@ pub fn show(
             match &mut node.kind {
                 Kind::Addon(instance)=>crate::addons::properties(ui,&mut fields,instance),
                 Kind::Timeline => crate::timeline::node_controls(ui,graph,current),
-                Kind::MergeTimeline(_) => crate::timeline::merge_controls(ui, graph, current),
+                Kind::MergeTimeline(_) => crate::timeline::merge_controls(ui, graph, current, &mut fields.keys),
                 Kind::Reroute => { ui.weak("Passes geometry through unchanged. Drag the output to branch this wire."); }
                 Kind::Viewer => {
                     let cache = objects.viewer_cache.get_or_insert_default();

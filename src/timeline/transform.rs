@@ -320,7 +320,11 @@ impl KeyTransform {
                 node.sample_keys(clock.frame);
             }
         }
-        app.graph.refresh_parameters();
+        if self.original.iter().any(|src| src.node.is_merge()) {
+            app.graph.seek(clock.frame);
+        } else {
+            app.graph.refresh_parameters();
+        }
         app.playback.selection = if change == Change::IDENTITY {
             self.selection.clone()
         } else {
@@ -329,10 +333,14 @@ impl KeyTransform {
     }
 
     fn cancel(self, app: &mut Studio) {
+        let restore_mix = self.original.iter().any(|src| src.node.is_merge());
         for src in self.original {
             if let Some(node) = app.graph.get_mut(src.node.id) {
                 *node = src.node;
             }
+        }
+        if restore_mix {
+            app.graph.seek(app.graph.timeline.frame);
         }
         app.playback.selection = self.selection;
     }
@@ -526,6 +534,51 @@ mod tests {
             [p.x as f64, -p.y as f64]
         })
         .unwrap()
+    }
+
+    #[test]
+    fn merge_timeline_weights_transform_and_cancel_update_the_entire_pose() {
+        let mut app = Studio {
+            graph: crate::timeline::tests::animated(),
+            ..Default::default()
+        };
+        let a = app.graph.add(Kind::Timeline, None);
+        let merge = app
+            .graph
+            .add_from_selection(Kind::MergeTimeline(vec![]), &[a]);
+        for (frame, value) in [(1, 0.), (21, 1.)] {
+            app.jump(frame);
+            let Kind::MergeTimeline(layers) = &mut app.graph.get_mut(merge).unwrap().kind else {
+                unreachable!()
+            };
+            layers[0].weight = value;
+            assert!(app.graph.key_node(merge, None, false));
+            app.playback.selection.add(
+                &app.graph,
+                Mark {
+                    node: merge,
+                    frame,
+                    path: None,
+                },
+                false,
+            );
+        }
+        let before = app.graph.clone();
+        let position = |app: &Studio| app.graph.evaluate().parts[0].model.w_axis.x;
+        assert_eq!(position(&app), 8.);
+        let mut op = scale_operation(&app);
+        op.preview(
+            &mut app,
+            Change {
+                scale: [1., -1.],
+                ..Change::IDENTITY
+            },
+        );
+        // The helper animation uses the first recorded value (20) as its rest pose.
+        assert_eq!(position(&app), 20.);
+        op.cancel(&mut app);
+        assert_eq!(position(&app), 8.);
+        assert_eq!(app.graph, before);
     }
 
     #[test]

@@ -281,6 +281,16 @@ Select two or more **Timeline** nodes, then choose **Add → Merge Timeline** in
 
 Try [Merge-Timeline.uv](examples/Merge-Timeline.uv). At frame 31, **Orbit** contributes 90° of Z rotation and **Sway** adds 12°. Mute Sway to see the difference, then adjust its weight while playing.
 
+#### Animate a crossfade
+
+Open [Timeline-Crossfade.uv](examples/Timeline-Crossfade.uv) to see **Orbit** fade into **Sway** and back again. To set up your own blend, select the Merge Timeline node and enable its eye.
+
+1. At frame 1, set the first layer's **Weight** to **1** and the second to **0**. Click the diamond beside each slider or hover over it and press **I**.
+2. At frame 61, set the first weight to **0** and the second to **1**. Key both values again. With matching interpolation the two layers contribute equally at frame 31.
+3. Play or scrub the animation. In the Timeline or Graph Editor, expand **Merge Timeline** to edit the **Weight · Orbit** and **Weight · Sway** curves. Use **Linear** for a constant fade rate or adjust Bézier handles to shape the transition.
+
+The merge owns these curves, so they stay visible alongside the source take you choose under **Edit**. Auto Key records changes to the slider. Clicking a filled gold diamond removes the key at that frame. Muting or soloing a layer leaves its keys intact. Choosing a replacement source in the same slot keeps its weight curve. Disconnecting the layer removes its curve and can be undone.
+
 ## Graph Editor
 
 Open **View → Graph Editor** with **Shift+F6**, or use the curve button at the right of a Timeline header. The clock button switches that panel back to the Timeline. You can also choose Graph Editor from any panel picker and dock both views together.

@@ -107,6 +107,10 @@ impl Graph {
         } else if !keyed {
             node.apply_parameters(&BTreeMap::from([(id.key.clone(), value)]));
         }
+        if node.is_merge() {
+            self.refresh_merge(id.node);
+            return Ok(());
+        }
         if keyed && node.mix.is_some() {
             self.seek(self.timeline.frame);
             return Ok(());

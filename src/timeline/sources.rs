@@ -27,23 +27,25 @@ impl Timeline {
     pub(crate) fn editing_id(self) -> Option<NodeId> {
         self.editor.or(self.active_id())
     }
-
-    // The viewport uses Node::tracks. All other timelines live in the map.
-    fn parked_editor(self) -> Option<NodeId> {
-        self.editing_id().filter(|&id| Some(id) != self.active_id())
-    }
 }
 
 impl Node {
+    // Merge weights stay on the merge itself, alongside whichever take is
+    // open in the editors. They never enter a source timeline's track map.
+    fn parked_editor(&self, t: Timeline) -> Option<NodeId> {
+        t.editing_id()
+            .filter(|&id| !self.is_merge() && Some(id) != t.active_id())
+    }
+
     pub(crate) fn editor_tracks(&self, t: Timeline) -> &[Track] {
-        match t.parked_editor() {
+        match self.parked_editor(t) {
             Some(id) => self.timeline_tracks.get(&id).map_or(&[], |v| v.as_slice()),
             None => &self.tracks,
         }
     }
 
     pub(super) fn editor_tracks_mut(&mut self, t: Timeline) -> &mut [Track] {
-        match t.parked_editor() {
+        match self.parked_editor(t) {
             Some(id) => self
                 .timeline_tracks
                 .get_mut(&id)
@@ -53,7 +55,7 @@ impl Node {
     }
 
     pub(super) fn add_editor_track(&mut self, t: Timeline, track: Track) -> &mut Track {
-        let tracks = match t.parked_editor() {
+        let tracks = match self.parked_editor(t) {
             Some(id) => Arc::make_mut(self.timeline_tracks.entry(id).or_default()),
             None => &mut self.tracks,
         };
@@ -62,7 +64,7 @@ impl Node {
     }
 
     pub(super) fn prune_editor_tracks(&mut self, t: Timeline) {
-        if let Some(id) = t.parked_editor() {
+        if let Some(id) = self.parked_editor(t) {
             if let Some(tracks) = self.timeline_tracks.get_mut(&id) {
                 Arc::make_mut(tracks).retain(|t| !t.keys.is_empty());
                 if tracks.is_empty() {
@@ -105,6 +107,9 @@ impl Graph {
         }
         let previous = self.timeline.active_id();
         for node in &mut self.nodes {
+            if node.is_merge() {
+                continue;
+            }
             node.clear_mix();
             node.restore_bindings();
             // Restore outgoing properties before sampling. The new timeline
@@ -181,6 +186,9 @@ impl Graph {
             let copy = remap[&id];
             last = Some(copy);
             for node in &mut self.nodes {
+                if node.is_merge() {
+                    continue;
+                }
                 let tracks = if self.timeline.active_id() == Some(id) {
                     (!node.tracks.is_empty()).then(|| Arc::new(node.tracks.clone()))
                 } else {
@@ -269,6 +277,9 @@ impl Graph {
             || self.timeline.editor.is_some_and(|id| !ids.contains(&id))
             || (self.timeline.muted() && ids.is_empty())
             || self.nodes.iter().any(|node| {
+                if node.is_merge() {
+                    return !node.timeline_tracks.is_empty();
+                }
                 ((self.timeline.muted() || merged) && !node.tracks.is_empty())
                     || node.timeline_tracks.iter().any(|(id, tracks)| {
                         self.timeline.source == Source::Project

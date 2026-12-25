@@ -53,8 +53,10 @@ fn over_time(
     let samples = frames
         .into_iter()
         .map(|frame| {
+            let weights = g.mix_weights_at(Some(frame));
             for (node, id, spec) in &tracks {
-                let _ = registry.set_sample(id, node.track_value(spec, Some(frame)));
+                let value = node.track_value_with_weights(spec, Some(frame), weights.as_deref());
+                let _ = registry.set_sample(id, value);
             }
             registry.set_clock(Clock {
                 frame,

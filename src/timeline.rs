@@ -252,9 +252,18 @@ impl Node {
         spec: &uv3d::parameters::Descriptor,
         frame: Option<i32>,
     ) -> Option<uv3d::parameters::Value> {
+        self.track_value_with_weights(spec, frame, None)
+    }
+
+    pub(crate) fn track_value_with_weights(
+        &self,
+        spec: &uv3d::parameters::Descriptor,
+        frame: Option<i32>,
+        weights: Option<&[(NodeId, f32)]>,
+    ) -> Option<uv3d::parameters::Value> {
         use uv3d::parameters::Value as Param;
         let value = if let Some(mix) = &self.mix {
-            mix.value(self, &spec.key, frame)?
+            mix.value(self, &spec.key, frame, weights)?
         } else {
             let track = self.tracks.iter().find(|t| t.path == spec.key)?;
             frame.map_or_else(|| track.rest(), |f| track.sample(f))
@@ -305,7 +314,9 @@ impl Node {
         initial: Value,
         weights: Option<&merge::Weights>,
     ) {
-        self.unmix_key(&mut channel, clock, initial, weights);
+        if !self.is_merge() {
+            self.unmix_key(&mut channel, clock, initial, weights);
+        }
         let track = if let Some(track) = self
             .editor_tracks_mut(clock)
             .iter_mut()
@@ -403,8 +414,17 @@ impl Graph {
     pub(crate) fn seek(&mut self, frame: i32) {
         self.timeline.frame = frame.clamp(MIN, MAX);
         self.timeline.revision = self.timeline.revision.wrapping_add(1);
+        // A merge can appear after its animated objects in the node list.
+        // Materialize its weights before evaluating any of the source poses.
+        for node in self.nodes.iter_mut().filter(|n| n.is_merge()) {
+            node.sample_keys(self.timeline.frame);
+        }
+        self.sample_pose();
+    }
+
+    fn sample_pose(&mut self) {
         let weights = self.mix_weights();
-        for node in &mut self.nodes {
+        for node in self.nodes.iter_mut().filter(|n| !n.is_merge()) {
             node.prepare_mix(weights.as_ref());
             node.sample_keys(self.timeline.frame);
         }
@@ -426,7 +446,12 @@ impl Graph {
         {
             return false;
         }
-        if a.frame != b.frame && self.nodes.iter().any(|n| !n.bindings.is_empty()) {
+        if a.frame != b.frame
+            && self
+                .nodes
+                .iter()
+                .any(|n| !n.bindings.is_empty() || (n.is_merge() && !n.tracks.is_empty()))
+        {
             let mut left = self.clone();
             let mut right = other.clone();
             left.seek(b.frame);
@@ -457,6 +482,7 @@ impl Graph {
         let Some(node) = self.get_mut(id) else {
             return false;
         };
+        let is_merge = node.is_merge();
         let mut changed = false;
         if remove {
             for track in node.editor_tracks_mut(clock) {
@@ -470,10 +496,9 @@ impl Graph {
             }
             if changed {
                 node.prune_editor_tracks(clock);
-                if clock.editing_id() == clock.active_id() {
+                if is_merge || clock.editing_id() == clock.active_id() {
                     node.sample_keys(clock.frame);
                 }
-                self.timeline.revision = self.timeline.revision.wrapping_add(1);
             }
         } else {
             for channel in node.keyable() {
@@ -489,7 +514,14 @@ impl Graph {
                 }
             }
         }
-        if changed && self.active_merge().is_some() {
+        if changed && (remove || is_merge) {
+            self.timeline.revision = self.timeline.revision.wrapping_add(1);
+        }
+        if changed && is_merge {
+            if clock.active_id() == Some(id) {
+                self.sample_pose();
+            }
+        } else if changed && self.active_merge().is_some() {
             self.seek(clock.frame);
         }
         changed
@@ -764,6 +796,12 @@ impl Studio {
             && let Some(&node) = self.selected.last()
         {
             reveal_key(ctx, node, None, clock.frame);
+        }
+        if let Some(id) =
+            ctx.data_mut(|d| d.remove_temp::<NodeId>(Id::unique("edited merge weight")))
+            && self.graph.timeline.active_id() == Some(id)
+        {
+            self.graph.sample_pose();
         }
         if let Some(mark) =
             ctx.data_mut(|d| d.remove_temp::<Mark>(Id::unique("reveal animation key")))

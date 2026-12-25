@@ -277,6 +277,9 @@ impl Graph {
         let (ids, remap) = next.insert_copies(source.nodes, &source.containers);
         let incoming = active.and_then(|id| remap.get(&id).copied());
         for n in &mut next.nodes[first..] {
+            if n.is_merge() {
+                continue;
+            }
             n.timeline_tracks = std::mem::take(&mut n.timeline_tracks)
                 .into_iter()
                 .filter_map(|(id, tracks)| Some((*remap.get(&id)?, tracks)))
