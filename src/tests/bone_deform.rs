@@ -307,6 +307,43 @@ fn shared_vertices_use_normalized_weights_from_one_input_pose() {
 }
 
 #[test]
+fn constraint_drives_deformation_and_preview_without_changing_the_rest_pose() {
+    use crate::graph::{Constraint, ConstraintKind};
+    let mut g = Graph::empty();
+    let mesh = g.add(Kind::Source(Primitive::CUBE), None);
+    let bone = bone(&mut g, "Hand", [0.; 3]);
+    let field = weights(&mut g, mesh, "Hand", &[(0, 1.)]);
+    let id = g.add_from_selection(modifier(), &[mesh, bone, field]);
+    g.pair_by_name(id);
+    g.get_mut(bone).unwrap().visible = false;
+    let base = points(&g.evaluate_node(mesh));
+    let t = Transform {
+        translation: [1., 0., 0.],
+        ..Default::default()
+    };
+    let control = g.add(Kind::Transform(t), None);
+    let copy = g.add_from_selection(
+        Kind::Constraint(Constraint::new(ConstraintKind::CopyLocation)),
+        &[control, bone],
+    );
+    let posed = points(&g.evaluate_node(id));
+    close(posed[0], base[0] + Vec3::X);
+    assert_eq!(posed[1..], base[1..]);
+    let preview = Transform {
+        translation: [0., 0., 2.],
+        ..t
+    };
+    close(
+        points(&g.viewport_scene(None, &[(control, preview)]))[0],
+        base[0] + Vec3::Z * 2.,
+    );
+    assert_eq!(points(&g.evaluate_node(id)), posed);
+    g.toggle_mute(&[copy]);
+    assert_eq!(points(&g.evaluate_node(id)), base);
+    g.validate().unwrap();
+}
+
+#[test]
 fn pivot_and_unpaired_parent_are_evaluated_in_rest_pose_and_modal_preview() {
     let mut g = Graph::empty();
     let mesh = g.add(Kind::Source(Primitive::CUBE), None);
@@ -570,4 +607,45 @@ fn duplicate_names_are_ambiguous_and_pair_ids_survive_rename_and_duplication() {
         },
     );
     assert!(restored.validate().is_err());
+}
+
+#[test]
+fn constraint_ik_hidden_end_bone_moves_mesh_weighted_only_to_the_parent() {
+    use crate::graph::{Constraint, ConstraintKind};
+    let mut g = Graph::empty();
+    let mesh = g.add(Kind::Source(Primitive::CUBE), None);
+    let upper = bone(&mut g, "Upper", [0.; 3]);
+    let tip = g.add(
+        Kind::Bone(Transform {
+            pivot: [0., 1., 0.],
+            ..Default::default()
+        }),
+        Some(upper),
+    );
+    let field = weights(&mut g, mesh, "Upper", &[(0, 1.)]);
+    let skin = g.add_from_selection(modifier(), &[mesh, upper, field]);
+    g.pair_by_name(skin);
+    let goal = g.add(
+        Kind::Transform(Transform {
+            translation: [2., 0., 0.],
+            ..Default::default()
+        }),
+        None,
+    );
+    let ik = g.add_from_selection(
+        Kind::Constraint(Constraint::new(ConstraintKind::Ik)),
+        &[goal, tip],
+    );
+    g.get_mut(tip).unwrap().visible = false;
+    g.get_mut(upper).unwrap().visible = false;
+    let base = points(&g.evaluate_node(mesh));
+    let posed = points(&g.evaluate_node(skin));
+    close(
+        posed[0],
+        glam::Quat::from_rotation_z(-std::f32::consts::FRAC_PI_2) * base[0],
+    );
+    assert_eq!(posed[1..], base[1..]);
+    g.toggle_mute(&[ik]);
+    assert_eq!(points(&g.evaluate_node(skin)), base);
+    g.validate().unwrap();
 }

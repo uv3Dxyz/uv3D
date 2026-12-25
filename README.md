@@ -1121,6 +1121,36 @@ Press **Tab** in the node editor and search for **Bone**. With nothing selected,
 - Connect a mesh to the green **Mesh Display** input on the right to replace the default shape. You can also select a mesh before adding Bone. Its materials and geometry remain live. The source preview turns off so clicking the shape selects the bone. Disconnect the mesh to restore the default shape.
 - In **Object Mode**, use **G**, **R** and **S** to pose a bone. In **Edit Mode**, **G** and **R** change its rest position and axes in the parent’s space. **S** has no effect in Edit Mode. The shape is for display and picking. Use **Bone Deform** to skin a mesh.
 
+### Constraint nodes
+
+Open [Constraints.uv](examples/Constraints.uv) and press **Space**. **Limit Location** bounds the moving knot's Z channel while **Damped Track** aims the pointer bone at its evaluated position. Select either purple node and press **M** to see the motion without that constraint.
+
+1. Select the target **Bone** or **Transform** first. Shift-select the node you want to constrain last. For a channel limit, select just the node to constrain.
+2. Press **Tab** in the Node Editor, search for **constraint** and choose a type. You can also use **Node Properties → Constraints → + Add constraint** on a Bone or Transform.
+3. Use the constraint's **Target** picker to change the reference. For manual wiring, connect a Bone or Transform output to the blue target input, then connect the constraint's purple output to the rightmost purple input on the owner. Connections that would create a cycle are rejected.
+4. Adjust **Influence** from 0 to 1. Hover the field and press **I** to key it, or right-click its diamond to add a driver. The original pose channels and bone rest pose stay editable.
+
+| Constraint | Behavior |
+|---|---|
+| Inverse Kinematics (IK) | Rotate a bone chain so the last bone's tip reaches a Bone or Transform target. An optional pole guides the bend. |
+| Copy Location, Copy Rotation, Copy Scale, Copy Transforms | Copy selected axes. **World** uses the bone head or Transform pivot, including the bone parent frame. **Local** copies pose channels directly. **Offset** adds translation, combines rotation and multiplies scale with the incoming pose. |
+| Limit Location, Limit Rotation, Limit Scale | Clamp enabled local channels between the animated minimum and maximum. Rotation limits use degrees. |
+| Limit Distance | Keep the owner's pivot within the specified world-space distance of the target. |
+| Damped Track | Aim a signed local axis toward the target with the shortest swing. Choose **+Y** for a standard bone. |
+| Child Of | Apply the target's position, rotation and scale as a parent. **Set Inverse** preserves the incoming pose at the current frame and follows subsequent target motion. **Clear Inverse** applies the full parent transform. Changing targets clears the inverse. |
+
+Adding another constraint to the owner appends it to the stack. To change the order, wire one purple output to the next constraint's purple input and connect the last output to the owner. Click a name in **Constraints** to edit it or **Mute** to bypass one step. Deleting a constraint reconnects its predecessor. A missing target leaves the incoming pose unchanged.
+
+#### Inverse Kinematics
+
+Open [IK.uv](examples/IK.uv) and press **Space**. The forearm follows the moving gold ring for 97 frames. Move **Elbow pole** to change the bend, or mute **Inverse Kinematics** to see the original arm pose.
+
+1. Select the target first, optionally Shift-select a pole, then Shift-select the **last Bone** in the chain. Press **Tab**, search for **IK** and choose **Inverse Kinematics**. You can also add IK on the last Bone and choose **Target** and **Pole target** in Node Properties. Each control uses a Transform pivot or a Bone head outside the chain.
+2. Set **Chain length** to **2** for an arm or leg, **1** to aim only the last bone, or **0** to include all parents. Adjust **Pole angle** in degrees to rotate the bend around the line to the target. For chains longer than two bones, increase **Iterations** if the tip falls short.
+3. Animate the target to move the limb. Keyframe or drive **Influence** to blend from the original pose at **0** to the solved pose at **1**. **Pole angle** can also be keyed or driven.
+
+IK runs after the ordinary pose constraints and respects **Limit Rotation** on the joints. It changes rotations for display and skinning while preserving the original keys and rest pose. A target beyond the chain's reach makes the limb point toward it without stretching. Joint limits can also prevent the tip from reaching the target.
+
 ### Automatic Weights
 
 1. Position the bones inside the mesh in **Edit Mode**. Each bone runs one unit along its local Y axis from its pivot. Custom display meshes only affect how the bones look.

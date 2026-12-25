@@ -47,6 +47,85 @@ fn choice<T: serde::Serialize>(value: T) -> String {
 macro_rules! settings {
     ($kind:expr, $field:ident) => {
         match $kind {
+            Kind::Constraint(c) => {
+                $field!(Float, "influence", "Influence", c.influence, 1., 0., 1.);
+                if c.kind == crate::graph::ConstraintKind::Ik {
+                    $field!(
+                        Integer,
+                        "chain_length",
+                        "Chain length",
+                        c.ik.chain_length,
+                        2,
+                        0,
+                        256
+                    );
+                    $field!(
+                        Integer,
+                        "iterations",
+                        "Iterations",
+                        c.ik.iterations,
+                        32,
+                        1,
+                        128
+                    );
+                    $field!(
+                        Float,
+                        "pole_angle",
+                        "Pole angle",
+                        c.ik.pole_angle,
+                        0.,
+                        -360000.,
+                        360000.
+                    );
+                }
+                if c.kind.copy_channels() {
+                    $field!(Bool, "local", "Local space", c.local, false);
+                    $field!(Bool, "offset", "Offset", c.offset, false);
+                }
+                if c.kind.limit() || c.kind.copy_channels() {
+                    let _default = crate::graph::Constraint::new(c.kind);
+                    for (i, (axis, _label)) in
+                        [("x", "X"), ("y", "Y"), ("z", "Z")].iter().enumerate()
+                    {
+                        $field!(
+                            Bool,
+                            format!("use_{axis}"),
+                            format!("Use {_label}"),
+                            c.axes[i],
+                            true
+                        );
+                        if c.kind.limit() {
+                            $field!(
+                                Float,
+                                format!("minimum_{axis}"),
+                                format!("Minimum {_label}"),
+                                c.min[i],
+                                _default.min[i]
+                            );
+                            $field!(
+                                Float,
+                                format!("maximum_{axis}"),
+                                format!("Maximum {_label}"),
+                                c.max[i],
+                                _default.max[i]
+                            );
+                        }
+                    }
+                }
+                if c.kind == crate::graph::ConstraintKind::LimitDistance {
+                    $field!(Float, "distance", "Distance", c.distance, 1., 0., f32::MAX);
+                }
+                if c.kind == crate::graph::ConstraintKind::DampedTrack {
+                    $field!(
+                        Choice,
+                        "track_axis",
+                        "Track axis",
+                        c.track,
+                        crate::graph::TrackAxis::Y,
+                        ["X", "Y", "Z", "NegativeX", "NegativeY", "NegativeZ"]
+                    );
+                }
+            }
             Kind::Transform(t) | Kind::Bone(t) => {
                 for (i, (axis, _label)) in [("x", "X"), ("y", "Y"), ("z", "Z")].iter().enumerate() {
                     $field!(

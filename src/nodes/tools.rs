@@ -393,7 +393,7 @@ impl NodeEditor {
                     .iter()
                     .any(|&id| graph.get(id).is_some_and(Node::can_mute))
                 {
-                    return Err("Select a geometry modifier to bypass.".into());
+                    return Err("Select a geometry modifier or constraint to bypass.".into());
                 }
                 graph.toggle_mute(selected);
             }

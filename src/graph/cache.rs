@@ -86,7 +86,19 @@ impl FilterCache {
             return;
         }
         let mut entries = self.0.borrow_mut();
-        let dependencies = graph.dependencies(Some(root));
+        let mut dependencies = graph.dependencies(Some(root));
+        // A weighted parent can move when an unweighted child has IK.
+        if graph
+            .nodes
+            .iter()
+            .any(|n| n.bone() && dependencies.contains(&n.id))
+        {
+            for ik in graph.nodes.iter().filter(|n| n.ik()) {
+                for owner in graph.constraint_owners(ik.id) {
+                    dependencies.extend(graph.dependencies(Some(owner.id)));
+                }
+            }
+        }
         let inputs = graph
             .nodes
             .iter()

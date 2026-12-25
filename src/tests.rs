@@ -13,6 +13,7 @@ mod attributes;
 mod blend_shape;
 mod bone_deform;
 mod bones;
+mod constraints;
 mod conversion;
 mod curve_primitives;
 mod drivers;

@@ -84,7 +84,8 @@ fn picking_a_custom_display_selects_and_poses_the_bone() {
     let id = h.add("Bone");
     let node = h.studio.graph.get(id).unwrap();
     assert_eq!(node.inputs, [None, Some(display)]);
-    assert_eq!(node.input_socket_count(), 2);
+    assert_eq!(node.input_socket_count(), 3);
+    assert!(node.constraint_input(2));
     assert!(!h.studio.graph.get(display).unwrap().visible);
     h.studio.selected.clear();
     h.frame(vec![]);

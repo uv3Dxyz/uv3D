@@ -1585,3 +1585,190 @@ fn merge_timeline_capture() {
     assert_eq!(t.rotation, [10., 0., 93.]);
     capture(&mut app, "Timeline-Retime");
 }
+
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn constraint_capture() {
+    use crate::{
+        Studio,
+        graph::{Constraint, ConstraintKind, Kind, Transform},
+    };
+    let mut app = Studio::default();
+    app.camera.select_engine(workbench::Engine::Eevee);
+    app.show_timeline();
+    let g = &mut app.graph;
+    g.timeline.end = 97;
+    g.rename(2, "Moving knot");
+    let mut bounds = Constraint::new(ConstraintKind::LimitLocation);
+    bounds.axes = [false, false, true];
+    bounds.min[2] = -1.;
+    bounds.max[2] = 1.4;
+    let limit = g.add(Kind::Constraint(bounds), Some(2));
+    let bone = g.add(
+        Kind::Bone(Transform {
+            pivot: [-2.7, 0., 0.],
+            scale: [2.8; 3],
+            ..Default::default()
+        }),
+        None,
+    );
+    g.rename(bone, "Pointer");
+    let track = g.add_from_selection(
+        Kind::Constraint(Constraint::new(ConstraintKind::DampedTrack)),
+        &[2, bone],
+    );
+    for (frame, z) in [(1, 0.), (25, 2.), (49, 0.), (73, -1.6), (97, 0.)] {
+        g.seek(frame);
+        let Kind::Transform(t) = &mut g.get_mut(2).unwrap().kind else {
+            unreachable!()
+        };
+        t.translation = [1.65, 0., z];
+        t.scale = [0.57; 3];
+        assert!(g.key_node(2, Some("translation_z"), false));
+    }
+    for (id, pos) in [
+        (1, [0., 0.]),
+        (limit, [235., 0.]),
+        (2, [108., 78.]),
+        (3, [0., 156.]),
+        (track, [260., 156.]),
+        (bone, [196., 234.]),
+    ] {
+        g.get_mut(id).unwrap().position = pos;
+    }
+    g.seek(25);
+    let direction = g.bone_space(Some(bone), &[]).rotation * glam::Vec3::Y;
+    assert!(direction.abs_diff_eq(glam::Vec3::new(4.35, 0., 1.4).normalize(), 1e-5));
+    app.selected = vec![track];
+    let mut saved = save_constraint_example(app, "Constraints");
+    saved.graph.seek(73);
+    assert!((saved.graph.evaluate_node(3).parts[0].model.w_axis.z + 1.).abs() < 1e-6);
+}
+
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn ik_constraint_capture() {
+    use crate::{
+        Studio,
+        geometry::{Primitive, Tube},
+        graph::{Constraint, ConstraintKind, Kind, Transform},
+    };
+    let mut app = Studio::default();
+    app.camera.select_engine(workbench::Engine::Eevee);
+    app.show_timeline();
+    let g = &mut app.graph;
+    g.timeline.end = 97;
+    g.get_mut(1).unwrap().kind = Kind::Source(Primitive::Tube(Tube::TORUS));
+    g.rename(1, "Goal ring");
+    g.rename(2, "Hand target");
+    let Kind::Material(mat) = &mut g.get_mut(3).unwrap().kind else {
+        unreachable!()
+    };
+    mat.color = [255, 170, 72];
+    let shoulder = g.add(
+        Kind::Bone(Transform {
+            pivot: [-1.8, 0., -0.8],
+            scale: [2.; 3],
+            ..Default::default()
+        }),
+        None,
+    );
+    g.rename(shoulder, "Upper arm");
+    let elbow = g.add(
+        Kind::Bone(Transform {
+            pivot: [0., 1., 0.],
+            ..Default::default()
+        }),
+        Some(shoulder),
+    );
+    g.rename(elbow, "Forearm");
+    let pole = g.add(
+        Kind::Transform(Transform {
+            translation: [-1.8, 0., 3.],
+            ..Default::default()
+        }),
+        None,
+    );
+    g.rename(pole, "Elbow pole");
+    let ik = g.add_from_selection(
+        Kind::Constraint(Constraint::new(ConstraintKind::Ik)),
+        &[2, pole, elbow],
+    );
+    for (frame, x, z) in [
+        (1, 1.35, 0.1),
+        (25, 0.45, 1.45),
+        (49, 1.8, 0.35),
+        (73, 0.55, -0.9),
+        (97, 1.35, 0.1),
+    ] {
+        g.seek(frame);
+        let Kind::Transform(t) = &mut g.get_mut(2).unwrap().kind else {
+            unreachable!()
+        };
+        t.translation = [x, 0., z];
+        t.scale = [0.2; 3];
+        t.rotation[0] = 75.;
+        for path in ["translation_x", "translation_z"] {
+            assert!(g.key_node(2, Some(path), false));
+        }
+    }
+    for (id, pos) in [
+        (1, [170., 0.]),
+        (2, [170., 72.]),
+        (3, [0., 146.]),
+        (pole, [438., 72.]),
+        (shoulder, [550., 146.]),
+        (ik, [277., 146.]),
+        (elbow, [362., 220.]),
+    ] {
+        g.get_mut(id).unwrap().position = pos;
+    }
+    g.seek(1);
+    app.selected = vec![ik];
+    let mut saved = save_constraint_example(app, "IK");
+    for frame in 1..=97 {
+        saved.graph.seek(frame);
+        let hand = saved
+            .graph
+            .bone_space(Some(elbow), &[])
+            .matrix
+            .transform_point3(glam::Vec3::Y);
+        let goal = saved.graph.evaluate_node(3).parts[0]
+            .model
+            .w_axis
+            .truncate();
+        assert!(
+            hand.abs_diff_eq(goal, 1e-4),
+            "frame {frame}: {hand:?} should reach {goal:?}"
+        );
+    }
+}
+
+fn save_constraint_example(mut app: crate::Studio, name: &str) -> crate::Studio {
+    use eframe::App;
+    let state = setup();
+    let ctx = egui::Context::default();
+    crate::ui::style(&ctx);
+    app.gpu = state.adapter.get_info().name;
+    for pass in 0..5 {
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(WIDTH as f32, HEIGHT as f32),
+                )),
+                ..Default::default()
+            },
+            |ui| app.ui(ui, &mut eframe::Frame::_new_kittest()),
+        );
+        let img = readback(&state, &ctx, output);
+        if pass == 4 {
+            img.save(format!("target/{name}.png")).unwrap();
+        }
+    }
+    let path = std::path::PathBuf::from(format!("target/{name}.uv"));
+    app.write_project_copy(&path).unwrap();
+    let saved = crate::Studio::read_project(&path).unwrap();
+    assert_eq!(saved.graph, app.graph);
+    saved
+}

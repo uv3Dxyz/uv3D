@@ -777,7 +777,11 @@ impl Objects {
         let (initial, basis, parent, origin, rotation) = match node.kind {
             Kind::Bone(t) => {
                 let parent = graph.bone_space(node.inputs[0], &[]);
-                let world = parent.child(t);
+                let world = parent.child(if edit {
+                    t
+                } else {
+                    graph.posed_transform(node, &[])
+                });
                 let rotation = if edit {
                     parent.rotation * t.pivot_rotation()
                 } else {
@@ -793,17 +797,22 @@ impl Objects {
             }
             Kind::Transform(t) => {
                 let input = graph.input_orientation(node);
+                let pose = if edit {
+                    t
+                } else {
+                    graph.posed_transform(node, &[])
+                };
                 let basis = t.orientation.basis(input);
                 let rotation = if edit {
                     basis * t.pivot_rotation()
                 } else {
-                    t.world_rotation(basis) * input * t.pivot_rotation()
+                    pose.world_rotation(basis) * input * t.pivot_rotation()
                 };
                 (
                     t,
                     basis,
                     None,
-                    Vec3::from(t.pivot) + basis * Vec3::from(t.translation),
+                    Vec3::from(t.pivot) + basis * Vec3::from(pose.translation),
                     rotation,
                 )
             }

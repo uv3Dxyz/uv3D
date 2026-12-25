@@ -4,7 +4,7 @@ use crate::{
         Primitive, Tube,
         splines::{CurveDomain, CurvePrimitive, SplineType},
     },
-    graph::{Element, Kind},
+    graph::{Constraint, ConstraintKind, Element, Kind},
     ui::*,
 };
 use eframe::egui::*;
@@ -46,6 +46,15 @@ impl MenuItem for Kind {
         self.name()
     }
     fn tooltip(&self) -> Option<String> {
+        if let Kind::Constraint(c) = self {
+            return Some(if c.kind == ConstraintKind::Ik {
+                "Select a target, optionally a pole, then the last bone in the chain. Rotate the chain to reach the target."
+            } else if c.kind.limit() {
+                "Select the Bone or Transform to limit. The constraint is appended to its stack."
+            } else {
+                "Select the target first and the Bone or Transform to constrain last. You can also wire the target later."
+            }.into());
+        }
         if matches!(self, Kind::MergeTimeline(_)) {
             return Some("Add animation from the selected Timeline nodes. Choose each layer's influence in Node Properties.".into());
         }
@@ -61,6 +70,11 @@ impl MenuItem for Kind {
         self.style()
     }
     fn alias(&self, query: &str) -> bool {
+        if let Kind::Constraint(c) = self {
+            return "constraint".starts_with(query)
+                || (c.kind == ConstraintKind::Ik && "ikconstraint".starts_with(query))
+                || ("aim".starts_with(query) && c.kind == ConstraintKind::DampedTrack);
+        }
         if matches!(self, Kind::MergeTimeline(_)) {
             return ["additive", "layers", "animationlayers", "timelinelayers"]
                 .iter()
@@ -159,6 +173,7 @@ pub(super) fn geometry() -> impl Iterator<Item = Kind> {
     .chain(Element::ALL.map(Kind::load))
     .chain([Kind::Source(Primitive::Obj(None)), Kind::SaveObj(None)])
     .chain(crate::modeling::Process::ALL.map(Kind::Process))
+    .chain(ConstraintKind::ALL.map(|kind| Kind::Constraint(Constraint::new(kind))))
     .chain(crate::addons::catalog())
 }
 

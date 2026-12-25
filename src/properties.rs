@@ -3,6 +3,7 @@ mod attributes;
 mod bone_deform;
 mod weights;
 pub(crate) use attributes::value_popup;
+mod constraints;
 mod curve;
 mod modeling;
 mod sculpt;
@@ -95,7 +96,7 @@ pub fn show(
             PURPLE,
         );
     }
-    if (node.displayable() || node.kind.attribute_filter())
+    if (node.displayable() || node.kind.attribute_filter() || node.constraint())
         && !matches!(
             node.kind,
             Kind::JoinMesh
@@ -124,7 +125,14 @@ pub fn show(
             std::sync::Arc::make_mut(tree).sync_surface(Material::default());
         }
         let refresh = node.kind.tracks_face_selection() && reset != node.kind;
+        let length = match node.kind {
+            Kind::Constraint(c) if node.ik() => Some(c.ik.chain_length),
+            _ => None,
+        };
         node.kind = reset;
+        if let Some(previous) = length {
+            graph.check_ik_length(current, previous);
+        }
         graph.refresh_merge(current);
         if refresh && objects.editing(current) && objects.domain(current) == Element::Face {
             objects.select_model_result(graph, current);
@@ -228,6 +236,7 @@ pub fn show(
             match &mut node.kind {
                 Kind::Addon(instance)=>crate::addons::properties(ui,&mut fields,instance),
                 Kind::Timeline => crate::timeline::node_controls(ui,graph,current),
+                Kind::Constraint(_) => constraints::show(ui,graph,current,selected,&mut fields),
                 Kind::MergeTimeline(_) => crate::timeline::merge_controls(ui, graph, current, &mut fields.keys),
                 Kind::Reroute => { ui.weak("Passes geometry through unchanged. Drag the output to branch this wire."); }
                 Kind::Viewer => {
@@ -364,6 +373,7 @@ pub fn show(
                     if !edit {
                         pivot_fields(ui, &mut fields);
                     }
+                    constraints::stack(ui,graph,current,selected);
                 }
                 Kind::GetAttribute(_) => {
                     section(ui, "Interpolated attributes", |ui| {

@@ -115,6 +115,13 @@ impl Graph {
             self.seek(self.timeline.frame);
             return Ok(());
         }
+        if id.key == "chain_length"
+            && let Value::Integer(previous) = field.value
+            && node.ik()
+            && !self.check_ik_length(id.node, previous as u32)
+        {
+            return Err(Error::Invalid(id.clone()));
+        }
         self.refresh_parameters();
         Ok(())
     }
@@ -148,7 +155,12 @@ impl Graph {
             let previous = node
                 .bindings
                 .insert(target.key.clone(), Binding { input, base });
-            if let Err(e) = self.update_parameters() {
+            let result = if target.key == "chain_length" && node.ik() && !self.valid_ik_links() {
+                Err(Error::Invalid(target.clone()))
+            } else {
+                self.update_parameters()
+            };
+            if let Err(e) = result {
                 let bindings = &mut self.get_mut(target.node).unwrap().bindings;
                 if let Some(old) = previous {
                     bindings.insert(target.key.clone(), old);

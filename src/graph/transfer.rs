@@ -17,6 +17,12 @@ impl Node {
     }
 
     pub fn input_label(&self, link: Connection) -> &'static str {
+        if self.constraint() {
+            return ["Previous constraints", "Target", "Pole target"][link.index];
+        }
+        if self.constraint_input(link.index) {
+            return "Constraints";
+        }
         if matches!(self.kind, Kind::MergeTimeline(_)) {
             return "Animation layer";
         }

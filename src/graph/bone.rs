@@ -74,19 +74,17 @@ impl Graph {
         self.add_branch(kind, vec![parent, display], 2, 1)
     }
 
-    pub fn bone_space(
-        &self,
-        mut bone: Option<NodeId>,
-        preview: &[(NodeId, Transform)],
-    ) -> BoneSpace {
+    pub fn bone_space(&self, bone: Option<NodeId>, preview: &[(NodeId, Transform)]) -> BoneSpace {
+        self.chain_space(bone, &PoseContext::new(preview, bone))
+    }
+
+    fn chain_space(&self, mut bone: Option<NodeId>, context: &PoseContext<'_>) -> BoneSpace {
         let mut chain = Vec::new();
         while let Some(node) = bone.and_then(|id| self.get(id)) {
-            let Kind::Bone(t) = node.kind else { break };
-            let transform = preview
-                .iter()
-                .find(|(id, _)| *id == node.id)
-                .map_or(t, |(_, t)| *t);
-            chain.push(transform);
+            if !node.bone() {
+                break;
+            }
+            chain.push(context.transform(self, node));
             bone = node.inputs[0];
         }
         chain
@@ -95,12 +93,14 @@ impl Graph {
             .fold(BoneSpace::default(), BoneSpace::child)
     }
 
-    pub(super) fn append_bone(&self, node: &Node, scene: &mut Scene, evaluation: Evaluation<'_>) {
-        let preview = match evaluation {
-            Evaluation::Full(p) => p,
-            Evaluation::Topology => &[],
-        };
-        let world = self.bone_space(Some(node.id), preview);
+    pub(super) fn append_bone(
+        &self,
+        node: &Node,
+        scene: &mut Scene,
+        evaluation: Evaluation<'_>,
+        context: &PoseContext<'_>,
+    ) {
+        let world = self.chain_space(Some(node.id), context);
         let start = scene.parts.len();
         if let Some(display) = node.inputs[1] {
             self.append(display, scene, evaluation);

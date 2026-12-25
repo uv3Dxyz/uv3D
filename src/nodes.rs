@@ -35,6 +35,7 @@ impl Kind {
             Self::Source(Primitive::Cube { .. }) => (Icon::Cube, PURPLE, "Mesh primitive"),
             Self::Transform(_) => (Icon::Move, BLUE, "Geometry modifier"),
             Self::Bone(_) => (Icon::Bone, BLUE, "Rigging"),
+            Self::Constraint(_) => (Icon::Bone, PURPLE, "Constraint"),
             Self::BoneDeform(_) => (Icon::Bone, MINT, "Mesh deformation"),
             Self::BlendShape(_) => (Icon::BlendShape, MINT, "Mesh deformation"),
             Self::AutomaticWeights => (Icon::Bone, MASK, "Rigging"),
@@ -128,6 +129,7 @@ fn base_size(node: &Node) -> Vec2 {
             | Kind::TransferMorphs(_)
             | Kind::TransferAttributes(_)
             | Kind::AutomaticWeights
+            | Kind::Constraint(_)
             | Kind::TriangulateFaces(_)
             | Kind::Timeline
             | Kind::Viewer
@@ -162,6 +164,11 @@ enum Port {
 impl Socket {
     fn position(self, rect: Rect, node: &Node) -> Pos2 {
         if let Port::Input(slot) = self.port {
+            if node.pose_node() {
+                // Preserve both existing socket positions for older layouts.
+                let fraction = [1. / 3., 2. / 3., 0.88][slot];
+                return pos2(rect.left() + fraction * rect.width(), rect.top());
+            }
             pos2(
                 rect.left()
                     + rect.width() * (slot + 1) as f32 / (node.input_socket_count() + 1) as f32,
@@ -1006,9 +1013,12 @@ impl NodeEditor {
                         z,
                         if link.group || node.mask_input(link.index) {
                             MASK
-                        } else if node.pair_input(link.index) {
+                        } else if node.pair_input(link.index) || node.constraint_input(link.index) {
                             PURPLE
-                        } else if node.bone_input(link.index) || node.kind.timeline_node() {
+                        } else if node.bone_input(link.index)
+                            || node.kind.timeline_node()
+                            || node.constraint()
+                        {
                             BLUE
                         } else {
                             MINT
@@ -1016,6 +1026,8 @@ impl NodeEditor {
                     );
                     if add_dot
                         && !node.kind.timeline_node()
+                        && !node.constraint()
+                        && !node.constraint_input(link.index)
                         && let Some(pos) = pointer
                         && tools::on_wire(&curve, pos)
                     {
@@ -1270,11 +1282,13 @@ impl NodeEditor {
                     || input.map_or_else(|| node.attribute(), |slot| node.mask_input(slot));
                 let tint = if mask {
                     MASK
-                } else if input
-                    .map_or_else(|| node.kind.point_pairs(), |slot| node.pair_input(slot))
-                {
+                } else if input.map_or_else(
+                    || node.constraint() || node.kind.point_pairs(),
+                    |slot| node.constraint_input(slot) || node.pair_input(slot),
+                ) {
                     PURPLE
                 } else if node.kind.timeline_node()
+                    || node.constraint()
                     || input.map_or_else(|| node.bone(), |slot| node.bone_input(slot))
                 {
                     BLUE
@@ -1291,6 +1305,22 @@ impl NodeEditor {
                         ui.strong(graph.field_label(id));
                         ui.label("Click to preview weights. Drag to connect. Right-click to disconnect or remove the socket.");
                     });
+                } else if node.constraint() {
+                    port.on_hover_text(match input {
+                        Some(0) => {
+                            "Previous constraints · Connect another constraint to apply it first"
+                        }
+                        Some(2) => "Pole target · Optional Bone or Transform to guide the bend",
+                        Some(_) => "Target · Connect a Bone or Transform output",
+                        None if node.ik() => {
+                            "Connect to the purple input of the last bone in the chain"
+                        }
+                        None => {
+                            "Connect to the purple input of a Bone, Transform or another constraint"
+                        }
+                    });
+                } else if input.is_some_and(|slot| node.constraint_input(slot)) {
+                    port.on_hover_text("Constraints · Connect the last constraint in a stack");
                 } else if node.kind.timeline_node() {
                     if let Some(i) = input {
                         let label = node.inputs[i]
@@ -1511,7 +1541,7 @@ impl NodeEditor {
                 } else if group {
                     node.inputs.iter().all(Option::is_none)
                 } else {
-                    input.is_some_and(|i| node.inputs[i].is_none())
+                    input.is_some_and(|i| node.inputs.get(i).is_none_or(Option::is_none))
                 };
                 let (fill, stroke) = if empty {
                     (CANVAS, tint)

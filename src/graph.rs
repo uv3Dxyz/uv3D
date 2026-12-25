@@ -6,6 +6,8 @@ pub use attributes::{
 mod blend_shape;
 mod bone;
 mod bone_deform;
+mod constraints;
+pub(crate) use constraints::{Constraint, ConstraintKind, TrackAxis};
 mod branches;
 pub use branches::{BranchPosition, SplineBranch, SplineRef};
 mod embedded;
@@ -16,6 +18,7 @@ mod weights;
 pub use blend_shape::BlendShape;
 pub use bone::BoneSpace;
 pub use bone_deform::BoneDeform;
+use constraints::{OrientationSource, PoseContext};
 pub use weights::{TargetMix, WeightField};
 mod cache;
 mod editor;
@@ -384,7 +387,7 @@ pub(crate) enum ModelInputs<'a> {
 #[derive(Clone, Copy)]
 enum Evaluation<'a> {
     Topology,
-    Full(&'a [(NodeId, Transform)]),
+    Full(&'a PoseContext<'a>),
 }
 
 impl MeshKey {
@@ -705,6 +708,7 @@ pub enum Kind {
     CurveAttribute(CurveDomain, Attribute),
     Transform(Transform),
     Bone(Transform),
+    Constraint(Constraint),
     BoneDeform(BoneDeform),
     BlendShape(BlendShape),
     AutomaticWeights,
@@ -1011,6 +1015,7 @@ impl Kind {
             Self::Source(Primitive::Cube { .. }) => "Cube",
             Self::Transform(_) => "Transform",
             Self::Bone(_) => "Bone",
+            Self::Constraint(c) => c.kind.name(),
             Self::BoneDeform(_) => "Bone Deform",
             Self::BlendShape(_) => "Blend Shape",
             Self::AutomaticWeights => "Automatic Weights",
@@ -1077,6 +1082,7 @@ impl Kind {
             Self::Source(Primitive::Cube { .. }) => Self::Source(Primitive::CUBE),
             Self::Transform(_) => Self::Transform(Transform::default()),
             Self::Bone(_) => Self::Bone(Transform::default()),
+            Self::Constraint(c) => Self::Constraint(Constraint::new(c.kind)),
             Self::BoneDeform(_) => Self::BoneDeform(Default::default()),
             Self::BlendShape(_) => Self::BlendShape(Default::default()),
             Self::Subdivision(_) => Self::Subdivision(Default::default()),
@@ -1319,6 +1325,10 @@ impl Node {
     }
 
     pub fn input_socket_count(&self) -> usize {
+        // Keep the optional stack out of stored two-input nodes until wired.
+        if self.pose_node() {
+            return 3;
+        }
         if self.second_group() {
             return 2 + usize::from(self.weight_group());
         }
@@ -1412,6 +1422,11 @@ impl Node {
     }
 
     fn update_sockets(&mut self) {
+        if let Kind::Constraint(c) = &mut self.kind
+            && self.inputs.get(1).is_none_or(Option::is_none)
+        {
+            c.inverse = None;
+        }
         if let Kind::MergeTimeline(layers) = &mut self.kind {
             while self.inputs.len() > 2 && self.inputs.ends_with(&[None, None]) {
                 self.inputs.pop();
@@ -1445,7 +1460,12 @@ impl Node {
         if self.kind.deform() {
             self.inputs.resize(4, None);
         }
-        if self.kind.masked_modifier() || matches!(self.kind, Kind::AttributeMath(_)) {
+        if self.pose_node() && self.constraint_stack().is_some() {
+            self.inputs.resize(3, None);
+        } else if self.kind.masked_modifier()
+            || matches!(self.kind, Kind::AttributeMath(_))
+            || self.bone()
+        {
             self.inputs.resize(2, None);
         }
         if matches!(self.kind, Kind::Subdivision(_) | Kind::Sculpt(_)) {
@@ -1477,7 +1497,8 @@ impl Node {
     }
 
     pub fn displayable(&self) -> bool {
-        !self.attribute()
+        !self.constraint()
+            && !self.attribute()
             && !self.automatic_weights()
             && !self.kind.sink()
             && !self.kind.point_pairs()
@@ -1535,6 +1556,7 @@ impl Node {
             .enumerate()
             .filter(|(slot, _)| {
                 self.displayable()
+                    && !self.constraint_input(*slot)
                     && !self.mask_input(*slot)
                     && !self.bone_input(*slot)
                     && !self.pair_input(*slot)
@@ -1649,6 +1671,7 @@ impl Graph {
                 return false;
             };
             match n.kind {
+                Kind::Constraint(_) => continue,
                 Kind::Transform(_)
                 | Kind::Material(_)
                 | Kind::Viewer
@@ -1752,6 +1775,7 @@ impl Graph {
             let valid = match node.kind {
                 Kind::Viewer | Kind::Reroute => slots == 1,
                 Kind::Timeline => slots == 0 && !node.visible,
+                Kind::Constraint(c) => !node.visible && slots == c.kind.inputs() && c.valid(),
                 Kind::MergeTimeline(ref layers) => {
                     !node.visible
                         && slots >= 2
@@ -1783,7 +1807,7 @@ impl Graph {
                     slots == 0
                 }
                 Kind::Transform(t) | Kind::Bone(t) => {
-                    slots == 2
+                    (slots == 2 || (slots == 3 && node.constraint_stack().is_some()))
                         && t.translation
                             .iter()
                             .chain(&t.rotation)
@@ -1899,6 +1923,13 @@ impl Graph {
                     .ok_or("Connection points to a missing node.")?;
                 let source = &self.nodes[from];
                 let named = source.id != *id;
+                if node.constraint() || source.constraint() || node.constraint_input(slot) {
+                    if named || !node.accepts_constraint_link(slot, source) {
+                        return Err("Invalid constraint connection.");
+                    }
+                    dependencies.edge(from, i);
+                    continue;
+                }
                 if matches!(node.kind, Kind::MergeTimeline(_)) {
                     if named || !matches!(source.kind, Kind::Timeline) || !seen.insert(id) {
                         return Err("Merge Timeline requires distinct Timeline inputs.");
@@ -1953,7 +1984,11 @@ impl Graph {
             // type. Resolve it once in dependency order, including mask inputs.
             let node = &self.nodes[i];
             let mut ty = node.kind.input_curve_type();
-            for id in node.inputs.iter().flatten() {
+            for (slot, id) in node.inputs.iter().enumerate() {
+                let Some(id) = id else { continue };
+                if node.constraint() || node.constraint_input(slot) {
+                    continue;
+                }
                 if let Some(input) = types[by_id[id]] {
                     if ty.is_some_and(|expected| expected != input) {
                         return Err("Incompatible curve connection.");
@@ -1962,6 +1997,9 @@ impl Graph {
                 }
             }
             types[i] = node.kind.fixed_curve_type().or(ty);
+        }
+        if !self.valid_ik_links() {
+            return Err("IK needs a bone owner and targets independent of the solved chain.");
         }
         self.validate_parameter_links()?;
         self.validate_containers()?;
@@ -2243,8 +2281,9 @@ impl Graph {
             .collect();
         let primary = order[0].kind.attribute_data().unwrap();
         let mut scene = Scene::default();
+        let context = PoseContext::new(&[], Some(input));
         let evaluation = if primary.individual_pivot.is_some() {
-            Evaluation::Full(&[])
+            Evaluation::Full(&context)
         } else {
             Evaluation::Topology
         };
@@ -2306,22 +2345,27 @@ impl Graph {
 
     pub fn evaluate_node(&self, id: NodeId) -> Scene {
         let mut scene = Scene::default();
-        self.append(id, &mut scene, Evaluation::Full(&[]));
+        self.append(
+            id,
+            &mut scene,
+            Evaluation::Full(&PoseContext::new(&[], Some(id))),
+        );
         scene
     }
 
     // Editing a hidden upstream node temporarily previews just its output.
     pub fn viewport_scene(&self, edit: Option<NodeId>, preview: &[(NodeId, Transform)]) -> Scene {
         let mut scene = Scene::default();
+        let context = PoseContext::new(preview, None);
         match edit.and_then(|id| self.get(id)) {
             Some(node) if node.attribute() => return self.attribute_preview(node.id),
             Some(node) if !node.visible => {
-                self.append(node.id, &mut scene, Evaluation::Full(preview))
+                self.append(node.id, &mut scene, Evaluation::Full(&context))
             }
             _ => {
                 for node in self.nodes.iter().filter(|n| n.visible) {
                     self.models.preview_root(|| {
-                        self.append(node.id, &mut scene, Evaluation::Full(preview))
+                        self.append(node.id, &mut scene, Evaluation::Full(&context))
                     });
                 }
             }
@@ -2332,8 +2376,24 @@ impl Graph {
     // The gizmo only needs the rotation up to the nearest join. Avoid
     // evaluating whole mesh branches or building masked deformations for it.
     pub fn input_orientation(&self, node: &Node) -> Quat {
+        let mut source = node;
         let mut layers = Vec::new();
-        let mut base = Quat::IDENTITY;
+        let base = loop {
+            match self.orientation_source(source) {
+                OrientationSource::Fixed(q) => break q,
+                OrientationSource::Pose(input) => {
+                    layers.push(self.posed_transform(input, &[]));
+                    source = input;
+                }
+            }
+        };
+        layers.into_iter().rev().fold(base, |rotation, t| {
+            (t.world_rotation(t.orientation.basis(rotation)) * rotation).normalize()
+        })
+    }
+
+    // Either an absolute basis or a transform whose pose must be solved first.
+    fn orientation_source(&self, node: &Node) -> OrientationSource<'_> {
         let mut source = node.primary_input();
         while let Some(input) = source.and_then(|id| self.get(id)) {
             if input.muted {
@@ -2343,12 +2403,14 @@ impl Graph {
             match input.kind {
                 Kind::Reroute | Kind::Viewer => {}
                 Kind::Addon(ref a) if !a.generator() => {}
-                Kind::Transform(t) if input.inputs[1].is_none() => layers.push(t),
+                Kind::Transform(_) if input.inputs[1].is_none() => {
+                    return OrientationSource::Pose(input);
+                }
                 Kind::RigidAlignment(_) => {
                     // This rotation is fitted from geometry. Use the evaluated
                     // orientation so a subsequent local gizmo follows the fit.
                     if let Some(part) = self.evaluate_node(input.id).parts.first() {
-                        base = part.orientation;
+                        return OrientationSource::Fixed(part.orientation);
                     }
                     break;
                 }
@@ -2390,9 +2452,7 @@ impl Graph {
             }
             source = input.primary_input();
         }
-        layers.into_iter().rev().fold(base, |rotation, t| {
-            (t.world_rotation(t.orientation.basis(rotation)) * rotation).normalize()
-        })
+        OrientationSource::Fixed(Quat::IDENTITY)
     }
 
     // Transforms and materials preserve the input mesh's element identities.
@@ -2471,6 +2531,7 @@ impl Graph {
                 | Kind::SaveAttribute(_)
                 | Kind::SaveObj(_)
                 | Kind::Timeline
+                | Kind::Constraint(_)
                 | Kind::MergeTimeline(_)
                 | Kind::SmoothAttribute(_)
                 | Kind::ConvertAttribute(_)
@@ -2621,6 +2682,11 @@ impl Graph {
     // Visibility chooses preview roots only. A hidden input still contributes
     // geometry, once per path, with that path's own transform and material.
     fn append(&self, root: NodeId, scene: &mut Scene, evaluation: Evaluation<'_>) {
+        let topology = PoseContext::new(&[], Some(root));
+        let poses = match evaluation {
+            Evaluation::Topology => &topology,
+            Evaluation::Full(context) => context,
+        };
         // Cross-part modifiers need all input paths at once. A return marker
         // pauses downstream layers until those paths have been visited.
         // Keep this iterative even for deeply nested graphs.
@@ -2677,7 +2743,7 @@ impl Graph {
             };
             match &node.kind {
                 Kind::Bone(_) => {
-                    self.append_bone(node, scene, evaluation);
+                    self.append_bone(node, scene, evaluation, poses);
                     continue;
                 }
                 Kind::Spline(s) => {
@@ -2787,7 +2853,7 @@ impl Graph {
                         if matches!(
                             node.kind,
                             Kind::Process(crate::modeling::Process::Cache { frozen: None })
-                        ) && matches!(evaluation, Evaluation::Full([]))
+                        ) && matches!(evaluation, Evaluation::Full(context) if context.preview.is_empty())
                             && let Some(part) = crate::modeling::disk::sample(self, id, root)
                         {
                             self.append_parts(scene, [part], &slots, material, &layers);
@@ -2863,11 +2929,7 @@ impl Graph {
                             parts = deform;
                         }
                         Kind::BoneDeform(_) => {
-                            let preview = match evaluation {
-                                Evaluation::Full(p) => p,
-                                Evaluation::Topology => &[],
-                            };
-                            self.apply_bones(node, &mut parts, preview);
+                            self.apply_bones(node, &mut parts, poses);
                         }
                         Kind::Uv(ref s) => self.models.uv(id, &mut parts, s),
                         Kind::Process(ref s) => {
@@ -2961,20 +3023,13 @@ impl Graph {
                     self.append_parts(scene, parts, &slots, material, &layers);
                     continue;
                 }
-                Kind::Transform(t) => {
+                Kind::Transform(_) => {
                     // Cross-part topology depends on upstream transforms even if
                     // the caller only requested connectivity for a filter.
-                    let preview = match evaluation {
-                        Evaluation::Full(p) => Some(p),
-                        Evaluation::Topology => (combining > 0).then_some(&[][..]),
-                    };
-                    if let Some(preview) = preview
+                    if (combining > 0 || matches!(evaluation, Evaluation::Full(_)))
                         && let Ok(mask) = self.transform_mask(node)
                     {
-                        let transform = preview
-                            .iter()
-                            .find(|(target, _)| *target == id)
-                            .map_or(*t, |(_, value)| *value);
+                        let transform = poses.transform(self, node);
                         layers.push((Layer::Transform(transform, mask), slots.len()));
                     }
                 }
@@ -3024,6 +3079,7 @@ impl Graph {
                 | Kind::SaveAttribute(_)
                 | Kind::SaveObj(_)
                 | Kind::Timeline
+                | Kind::Constraint(_)
                 | Kind::MergeTimeline(_)
                 | Kind::SmoothAttribute(_)
                 | Kind::ConvertAttribute(_)
@@ -3122,7 +3178,7 @@ impl Graph {
         scene.parts.push(part);
     }
 
-    fn downstream(&self, id: NodeId) -> HashSet<NodeId> {
+    pub(crate) fn downstream(&self, id: NodeId) -> HashSet<NodeId> {
         let mut found = HashSet::from([id]);
         let mut stack = vec![id];
         while let Some(source) = stack.pop() {
@@ -3168,6 +3224,33 @@ impl Graph {
         let Some(target) = self.get(to) else {
             return false;
         };
+        if target.constraint() || source.constraint() || target.constraint_input(socket) {
+            if source.id != from
+                || !target.accepts_constraint_link(socket, source)
+                || target.inputs.get(socket) == Some(&Some(from))
+                || self.downstream(to).contains(&from)
+            {
+                return false;
+            }
+            let target = self.get_mut(to).unwrap();
+            let original = target.inputs.clone();
+            if socket == target.inputs.len() {
+                target.inputs.push(Some(from));
+            } else {
+                target.inputs[socket] = Some(from);
+            }
+            if !self.valid_ik_links() {
+                self.get_mut(to).unwrap().inputs = original;
+                return false;
+            }
+            if socket == 1
+                && let Kind::Constraint(c) = &mut self.get_mut(to).unwrap().kind
+            {
+                c.inverse = None;
+            }
+            self.filters.clear();
+            return true;
+        }
         if matches!(target.kind, Kind::MergeTimeline(_)) {
             if !matches!(source.kind, Kind::Timeline)
                 || source.id != from
@@ -3246,6 +3329,11 @@ impl Graph {
             return false;
         };
         let previous = node.inputs[slot].replace(from);
+        if !self.valid_ik_links() {
+            self.get_mut(to).unwrap().inputs[slot] = previous;
+            return false;
+        }
+        let node = self.get_mut(to).unwrap();
         node.update_sockets();
         if slot == 1 && matches!(node.kind, Kind::ApplySubset(_)) {
             self.complete_subset_inputs(to, from);
@@ -3460,11 +3548,21 @@ impl Graph {
             .collect();
         // Resolve chains against the original inputs, independent of the order
         // the nodes were selected. A multi-input join has no single bypass.
+        let mut reparented = Vec::new();
         for node in &mut self.nodes {
             node.attributes.retain(|id| !ids.contains(id));
             for i in 0..node.inputs.len() {
                 let mut input = node.inputs[i];
                 while let Some(old) = input.and_then(|id| removed.get(&id)) {
+                    if old.constraint() {
+                        input = old.inputs[0];
+                        continue;
+                    }
+                    if node.constraint() {
+                        // A deleted target must never silently become its parent or mesh.
+                        input = None;
+                        break;
+                    }
                     if old.bone() {
                         input = if node.bone_group() {
                             None
@@ -3501,10 +3599,29 @@ impl Graph {
                     let replacement = input.filter(|id| {
                         node.kind.allows_repeated_inputs() || !node.inputs.contains(&Some(*id))
                     });
+                    if i == 0
+                        && node.bone()
+                        && let Some(parent) = replacement
+                    {
+                        reparented.push((node.id, parent));
+                    }
                     node.replace_geometry_input(i, replacement);
                 }
             }
             node.update_sockets();
+        }
+        // Removing a middle joint can bring the target into a fixed-length
+        // chain. Keep the safe bypasses and leave any conflicting bone detached.
+        if !reparented.is_empty() && !self.valid_ik_links() {
+            for &(id, _) in &reparented {
+                self.get_mut(id).unwrap().inputs[0] = None;
+            }
+            for (id, parent) in reparented {
+                self.get_mut(id).unwrap().inputs[0] = Some(parent);
+                if !self.valid_ik_links() {
+                    self.get_mut(id).unwrap().inputs[0] = None;
+                }
+            }
         }
         self.prune_branches();
         self.rebind_outputs();
@@ -3681,6 +3798,9 @@ impl Graph {
 
     // Selection order defines A and B, including for subtraction and division.
     pub fn add_from_selection(&mut self, kind: Kind, selected: &[NodeId]) -> NodeId {
+        if let Kind::Constraint(settings) = kind {
+            return self.add_constraint(settings, selected);
+        }
         if matches!(kind, Kind::MergeTimeline(_)) {
             let mut sources = Vec::new();
             for &id in selected {
@@ -3830,6 +3950,7 @@ impl Graph {
             kind,
             Kind::Curve(_)
                 | Kind::MergeTimeline(_)
+                | Kind::Constraint(_)
                 | Kind::Bone(_)
                 | Kind::BoneDeform(_)
                 | Kind::BlendShape(_)
@@ -3958,6 +4079,10 @@ impl Graph {
                             .fold(f32::INFINITY, f32::min),
                     ];
                 }
+            }
+            Kind::Constraint(c) => {
+                visible = false;
+                inputs.resize(c.kind.inputs(), None);
             }
             Kind::Timeline
             | Kind::MergeTimeline(_)

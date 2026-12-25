@@ -463,15 +463,26 @@ impl Studio {
                         self.material_panel(&mut child, rect, pane, !has_view);
                     }
                     Editor::Nodes => self.nodes_panel(&mut child, rect, pane.slot),
-                    Editor::Properties => properties::show(
-                        &mut child,
-                        rect,
-                        pane.slot,
-                        &mut self.graph,
-                        &mut self.selected,
-                        &mut self.objects,
-                        &mut self.rename,
-                    ),
+                    Editor::Properties => {
+                        let active = self.selected.last().copied();
+                        properties::show(
+                            &mut child,
+                            rect,
+                            pane.slot,
+                            &mut self.graph,
+                            &mut self.selected,
+                            &mut self.objects,
+                            &mut self.rename,
+                        );
+                        if let Some(&id) = self.selected.last()
+                            && Some(id) != active
+                        {
+                            self.editor.reveal(id);
+                            for editor in self.extra_editors.values_mut() {
+                                editor.reveal(id);
+                            }
+                        }
+                    }
                     Editor::Viewport => self.viewport(&mut child, rect, pane.slot),
                 }
                 if matches!(kind, Editor::Curves | Editor::Timeline) {

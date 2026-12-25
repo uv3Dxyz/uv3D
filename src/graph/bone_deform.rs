@@ -58,12 +58,7 @@ impl Graph {
         id
     }
 
-    pub(super) fn apply_bones(
-        &self,
-        node: &Node,
-        parts: &mut [Part],
-        preview: &[(NodeId, Transform)],
-    ) {
+    pub(super) fn apply_bones(&self, node: &Node, parts: &mut [Part], context: &PoseContext<'_>) {
         let Kind::BoneDeform(settings) = &node.kind else {
             return;
         };
@@ -79,7 +74,7 @@ impl Graph {
                     let pose = if strength == 0. {
                         BonePose::IDENTITY
                     } else {
-                        let (rest, pose) = self.bone_frames(bone, preview, &mut frames);
+                        let (rest, pose) = self.bone_frames(bone, context, &mut frames);
                         BonePose::new(rest, pose)
                     };
                     influences.push(BoneInfluence {
@@ -111,10 +106,11 @@ impl Graph {
         }
         let mesh = node.inputs[0].ok_or("Connect a mesh to Automatic Weights.")?;
         let mut frames = HashMap::new();
+        let context = PoseContext::new(&[], Some(node.id));
         let segments = node
             .bones()
             .map(|bone| {
-                let (rest, _) = self.bone_frames(bone, &[], &mut frames);
+                let (rest, _) = self.bone_frames(bone, &context, &mut frames);
                 let segment = [Vec3::ZERO, Vec3::Y].map(|p| rest.matrix.transform_point3(p));
                 (bone, segment)
             })
@@ -135,7 +131,7 @@ impl Graph {
     fn bone_frames(
         &self,
         id: NodeId,
-        preview: &[(NodeId, Transform)],
+        context: &PoseContext<'_>,
         frames: &mut HashMap<NodeId, (BoneSpace, BoneSpace)>,
     ) -> (BoneSpace, BoneSpace) {
         let mut chain = Vec::new();
@@ -147,13 +143,7 @@ impl Graph {
                 break;
             }
             let node = self.get(bone).unwrap();
-            let Kind::Bone(t) = node.kind else {
-                unreachable!()
-            };
-            let t = preview
-                .iter()
-                .find(|(target, _)| *target == bone)
-                .map_or(t, |&(_, t)| t);
+            let t = context.transform(self, node);
             chain.push((bone, t));
             cursor = node.inputs[0];
         }

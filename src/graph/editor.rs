@@ -40,10 +40,11 @@ impl Attribute {
 
 impl Node {
     pub(crate) fn can_mute(&self) -> bool {
-        self.mesh()
-            && !self.inputs.is_empty()
-            && !self.kind.converts_geometry()
-            && !matches!(self.kind, Kind::Reroute | Kind::Viewer | Kind::Curve(_))
+        self.constraint()
+            || self.mesh()
+                && !self.inputs.is_empty()
+                && !self.kind.converts_geometry()
+                && !matches!(self.kind, Kind::Reroute | Kind::Viewer | Kind::Curve(_))
     }
 }
 
@@ -201,6 +202,7 @@ impl Graph {
             || target.mask_input(link.index)
             || target.pair_input(link.index)
             || target.bone_input(link.index)
+            || target.constraint()
             || !self.get(link.from)?.mesh()
         {
             return None;
