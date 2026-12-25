@@ -26,6 +26,12 @@ fn degenerate(f: &[u32], p: &[Vec3]) -> bool {
 pub(super) fn analysis(a: &[Part], mesh: &Mesh, points: &[Vec3]) -> Output {
     let keys = edges(mesh.faces.iter());
     let mut state = vec![0u8; points.len()];
+    // Loose edges connect vertices but do not participate in face winding.
+    for &edge in mesh.loose.iter() {
+        for &v in &mesh.edges.as_chunks::<2>().0[edge] {
+            state[v as usize] = 1;
+        }
+    }
     let (mut open, mut nonmanifold, mut winding, mut bad) = (0, 0, 0, 0);
     for group in keys.chunk_by(|x, y| x >> 1 == y >> 1) {
         let (i, j) = ends(group[0]);

@@ -147,6 +147,56 @@ fn cache_invalidates_then_freezes_and_bypasses_missing_upstream() {
 }
 
 #[test]
+fn cached_analysis_and_registration_keep_live_shader_edits() {
+    let (mut g, base) = cube();
+    let material = g.add(Kind::Material(Default::default()), Some(base));
+    let analysis = g.add(Kind::Process(Process::Analysis), Some(material));
+    let reference = g.add(Kind::Source(Primitive::CUBE), None);
+    let registration = g.add_from_selection(
+        Kind::Process(Process::Register {
+            iterations: 3,
+            trim: 1.,
+            distance: 0.,
+            center: false,
+        }),
+        &[analysis, reference],
+    );
+    assert!(mesh(&g, registration).unwrap().parts[0].shader.is_none());
+    let shader = crate::material::tests::traced_surface();
+    g.get_mut(material).unwrap().shader = Some(shader.clone());
+    for id in [analysis, registration] {
+        let part = &mesh(&g, id).unwrap().parts[0];
+        assert!(
+            part.shader
+                .as_ref()
+                .is_some_and(|s| Arc::ptr_eq(s, &shader))
+        );
+    }
+    g.get_mut(material).unwrap().shader = None;
+    assert!(mesh(&g, registration).unwrap().parts[0].shader.is_none());
+}
+
+#[test]
+fn analysis_distinguishes_loose_edges_from_isolated_vertices() {
+    let raw = ObjMesh::generated(
+        vec![[0.; 3], [1.; 3], [2.; 3]],
+        vec![],
+        vec![[0, 1]],
+        vec![],
+        vec![],
+    )
+    .unwrap();
+    let mut g = Graph::empty();
+    let base = g.add(Kind::Source(Primitive::Obj(Some(raw.into()))), None);
+    let analysis = g.add(Kind::Process(Process::Analysis), Some(base));
+    let scene = mesh(&g, analysis).unwrap();
+    let colors = &scene.parts[0].paint;
+    assert_eq!(colors.get(0)[3], 0);
+    assert_eq!(colors.get(1)[3], 0);
+    assert_ne!(colors.get(2)[3], 0);
+}
+
+#[test]
 fn repair_welds_duplicates_discards_isolated_and_fills_a_hole() {
     let points = vec![
         [0., 0., 0.],
@@ -337,6 +387,90 @@ fn atlas_and_binary_formats_preserve_surface_uvs_and_colors() {
         assert_eq!(colors, vec![[34, 52, 61, 255]; o.positions.len()]);
         if ext == "ply" {
             assert_eq!(o.topology.faces.len(), 6);
+        }
+    }
+}
+
+#[test]
+fn indexed_glb_points_preserve_the_selected_positions_and_colors() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("points.glb");
+    let points = vec![[0.; 3], [1., 0., 0.], [2.; 3], [0., 1., 0.]];
+    let colors = [
+        [5, 0, 0, 255],
+        [6, 0, 0, 255],
+        [7, 0, 0, 255],
+        [8, 0, 0, 255],
+    ];
+    let raw = ObjMesh::generated(
+        points.clone(),
+        vec![smallvec![3, 0, 1]],
+        vec![],
+        vec![],
+        vec![],
+    )
+    .unwrap();
+    let mut part = Part::new(
+        1,
+        1,
+        vec![],
+        Primitive::Obj(Some(raw.into())),
+        Default::default(),
+    );
+    part.paint = PaintField::from_values(&colors);
+    exchange::save(&path, &[part], "glb").unwrap();
+    // Reuse a three-index triangle as an indexed POINTS primitive. Changing
+    // the mode digit leaves the binary chunk and offsets intact.
+    let mut bytes = std::fs::read(&path).unwrap();
+    let token = br#""mode":4"#;
+    let index = bytes.windows(token.len()).position(|w| w == token).unwrap() + token.len() - 1;
+    bytes[index] = b'0';
+    std::fs::write(&path, &bytes).unwrap();
+    let Output::Mesh(o, result, _) = exchange::load(&path).unwrap() else {
+        panic!()
+    };
+    assert!(o.topology.faces.is_empty());
+    assert_eq!(o.positions, [3, 0, 1].map(|i| points[i]));
+    assert_eq!(result, [3, 0, 1].map(|i| colors[i]));
+    let last = bytes.len() - 4;
+    bytes[last..].copy_from_slice(&4u32.to_le_bytes());
+    std::fs::write(&path, bytes).unwrap();
+    assert!(exchange::load(&path).is_err());
+}
+
+#[test]
+fn mirrored_mesh_exports_keep_winding_and_corner_uvs_per_part() {
+    let raw = ObjMesh::generated(
+        vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
+        vec![smallvec![0, 1, 2]],
+        vec![],
+        vec![[0., 0.], [1., 0.], [0., 1.]],
+        vec![smallvec![Some(0), Some(1), Some(2)]],
+    )
+    .unwrap();
+    let mut g = Graph::empty();
+    let base = g.add(Kind::Source(Primitive::Obj(Some(raw.into()))), None);
+    g.add(
+        Kind::Source(g.evaluate_node(base).parts[0].shape.clone()),
+        None,
+    );
+    let mut scene = g.evaluate();
+    assert_eq!(scene.parts.len(), 2);
+    scene.parts[1].model = Mat4::from_scale(Vec3::new(-1., 1., 1.));
+    let dir = tempfile::tempdir().unwrap();
+    for ext in ["ply", "glb"] {
+        let path = dir.path().join(format!("mirrored.{ext}"));
+        exchange::save(&path, &scene.parts, ext).unwrap();
+        let Output::Mesh(o, _, _) = exchange::load(&path).unwrap() else {
+            panic!()
+        };
+        assert_eq!(o.topology.faces.len(), 2);
+        for (face, ring) in o.topology.faces.iter().zip(&o.uv_faces) {
+            let p = |i: usize| Vec3::from(o.positions[face[i] as usize]);
+            assert!((p(1) - p(0)).cross(p(2) - p(0)).z > 0., "{ext}");
+            for (i, uv) in ring.iter().enumerate() {
+                assert_eq!(o.uv[uv.unwrap() as usize], [p(i).x.abs(), p(i).y], "{ext}");
+            }
         }
     }
 }

@@ -183,24 +183,22 @@ pub(crate) fn split_corners(mesh: &Mesh, rings: &[Polygon<Option<u32>>]) -> Spli
     let mut vertices = Vec::with_capacity(mesh.vertices.len());
     let mut indices = Vec::with_capacity(mesh.indices.len());
     let mut seen = ahash::HashMap::default();
-    for (&f, t) in mesh
-        .faces
-        .triangle_faces
-        .iter()
-        .zip(mesh.indices.as_chunks::<3>().0)
-    {
-        let face = mesh.faces.get(f as usize);
-        for &v in t {
-            let j = face
-                .iter()
-                .position(|&i| i == v)
-                .expect("Triangle vertex in polygon");
-            let key = (v, rings[f as usize][j]);
-            indices.push(*seen.entry(key).or_insert_with(|| {
+    // Resolve each polygon corner once. The triangles for this face can
+    // then look up its seam-split vertex directly, even on large n-gons.
+    let mut corner = vec![0u32; mesh.vertices.len()];
+    for (f, face) in mesh.faces.iter().enumerate() {
+        for (&v, &uv) in face.iter().zip(&rings[f]) {
+            let key = (v, uv);
+            corner[v as usize] = *seen.entry(key).or_insert_with(|| {
                 vertices.push(key);
                 vertices.len() as u32 - 1
-            }));
+            });
         }
+        indices.extend(
+            mesh.indices[mesh.faces.indices(f)]
+                .iter()
+                .map(|&v| corner[v as usize]),
+        );
     }
     SplitCorners { vertices, indices }
 }

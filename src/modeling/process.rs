@@ -258,6 +258,20 @@ impl ModelCache {
             self.processing.borrow_mut().insert(id, cache);
         }
         if let Ok((out, _)) = &self.processing.borrow()[&id].result {
+            // These operations preserve part order. Apply only their changes
+            // so a cache hit keeps live materials, including per-range shaders.
+            if matches!(s, Process::Analysis | Process::Register { .. }) {
+                for (part, processed) in parts.iter_mut().zip(out) {
+                    part.owner = root;
+                    if matches!(s, Process::Analysis) {
+                        part.paint.clone_from(&processed.paint);
+                    } else {
+                        part.model = processed.model;
+                        part.orientation = processed.orientation;
+                    }
+                }
+                return;
+            }
             // The geometry cache does not depend on surface wiring. Rebind
             // the current graphs in exactly the slot order used by run().
             let mut shaders = Vec::new();

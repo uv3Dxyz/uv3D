@@ -16,6 +16,16 @@ struct Model {
     rings: Vec<Polygon<Option<u32>>>,
 }
 
+impl Model {
+    // Most scans have no UVs. Allocate corner rings only when the file
+    // actually provides them, including when texturing starts mid-mesh.
+    fn fill_missing_rings(&mut self) {
+        for face in &self.faces[self.rings.len()..] {
+            self.rings.push(smallvec::smallvec![None; face.len()]);
+        }
+    }
+}
+
 fn max_vertices() -> usize {
     wgpu::Limits::default().max_buffer_size as usize / size_of::<geometry::Vertex>()
 }
@@ -48,6 +58,9 @@ pub(super) fn save(path: &Path, parts: &[Part], ext: &str) -> Result<(), String>
     let normals = surface_map::normals(parts, &mesh);
     let colors = surface_map::colors(parts, &mesh);
     let (uv, rings) = surface_map::coordinates(parts, &mesh);
+    // Positions are already in world space. Restore outward winding only on
+    // reflected parts and use the same permutation for face-corner UVs.
+    let mirrored: Vec<_> = parts.iter().map(|p| p.model.determinant() < 0.).collect();
     if ext == "ply" {
         files::write_binary(path, |w| {
             writeln!(
@@ -68,8 +81,10 @@ pub(super) fn save(path: &Path, parts: &[Part], ext: &str) -> Result<(), String>
             }
             for (i, f) in mesh.faces.iter().enumerate() {
                 w.write_all(&(f.len() as u32).to_le_bytes())?;
-                for v in f {
-                    w.write_all(&v.to_le_bytes())?;
+                let flip = mirrored[mesh.vertices[f[0] as usize].part as usize];
+                let order = (0..f.len()).map(|j| if flip && j != 0 { f.len() - j } else { j });
+                for j in order.clone() {
+                    w.write_all(&f[j].to_le_bytes())?;
                 }
                 if !uv.is_empty() {
                     let coords = &rings[i];
@@ -77,7 +92,7 @@ pub(super) fn save(path: &Path, parts: &[Part], ext: &str) -> Result<(), String>
                     let count = if valid { (f.len() * 2) as u32 } else { 0 };
                     w.write_all(&count.to_le_bytes())?;
                     if valid {
-                        for &v in coords.iter().take(f.len()).flatten() {
+                        for v in order.filter_map(|j| coords[j]) {
                             for x in uv[v as usize] {
                                 w.write_all(&x.to_le_bytes())?;
                             }
@@ -93,6 +108,7 @@ pub(super) fn save(path: &Path, parts: &[Part], ext: &str) -> Result<(), String>
             points: &points,
             normals: &normals,
             colors: &colors,
+            mirrored: &mirrored,
             uv: &uv,
             rings: &rings,
         };

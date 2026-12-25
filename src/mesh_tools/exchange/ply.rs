@@ -135,7 +135,6 @@ pub(super) fn read(path: &Path) -> Result<Model, String> {
     let little = format == "binary_little_endian";
     let mut model = Model::default();
     let mut tex = Vec::new();
-    let mut has_colors = false;
     let mut corners = 0;
     for element in elements {
         let vertex = element.name == "vertex";
@@ -153,9 +152,19 @@ pub(super) fn read(path: &Path) -> Result<Model, String> {
         {
             return Err("PLY needs x, y and z coordinates.".into());
         }
+        let colored = vertex
+            && element.props.iter().any(|p| {
+                p.count.is_none() && matches!(p.name.as_str(), "red" | "green" | "blue" | "alpha")
+            });
         if vertex {
+            if model.points.len() + element.n > max_vertices() {
+                return Err("PLY exceeds mesh size limits.".into());
+            }
             model.points.reserve(element.n);
-            model.colors.reserve(element.n);
+            if colored {
+                model.colors.resize(model.points.len(), [255; 4]);
+                model.colors.reserve(element.n);
+            }
         }
         for _ in 0..element.n {
             line.clear();
@@ -218,7 +227,6 @@ pub(super) fn read(path: &Path) -> Result<Model, String> {
                                 _ => 1.,
                             };
                             color[k] = (x * scale).round() as u8;
-                            has_colors = true;
                         }
                         _ => {}
                     }
@@ -226,7 +234,9 @@ pub(super) fn read(path: &Path) -> Result<Model, String> {
             }
             if vertex {
                 model.points.push(p);
-                model.colors.push(color);
+                if colored {
+                    model.colors.push(color);
+                }
             }
             if face {
                 corners += ring.len();
@@ -237,25 +247,22 @@ pub(super) fn read(path: &Path) -> Result<Model, String> {
                     return Err("Invalid PLY texture coordinates.".into());
                 }
                 if !tex.is_empty() {
+                    model.fill_missing_rings();
                     let base = model.uv.len() as u32;
                     model.uv.extend(tex.as_chunks::<2>().0);
                     model
                         .rings
                         .push((0..ring.len()).map(|i| Some(base + i as u32)).collect());
-                } else {
-                    model
-                        .rings
-                        .push(std::iter::repeat_n(None, ring.len()).collect());
                 }
                 model.faces.push(ring);
             }
         }
     }
-    if !has_colors {
-        model.colors.clear();
+    if !model.colors.is_empty() {
+        model.colors.resize(model.points.len(), [255; 4]);
     }
-    if model.uv.is_empty() {
-        model.rings.clear();
+    if !model.uv.is_empty() {
+        model.fill_missing_rings();
     }
     Ok(model)
 }
