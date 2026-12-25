@@ -756,3 +756,183 @@ fn timeline_clipboard_handles_overlapping_paste_limits_and_removed_nodes() {
     app.graph.validate().unwrap();
     assert!(app.graph.nodes.iter().all(|n| n.tracks.is_empty()));
 }
+
+fn layered() -> (Graph, NodeId, NodeId, NodeId) {
+    let mut g = Graph::default();
+    let mut sources = vec![];
+    for end in [8., 4.] {
+        sources.push(g.add(Kind::Timeline, None));
+        for (frame, x) in [(1, 0.), (21, end)] {
+            g.seek(frame);
+            *translation(&mut g) = x;
+            assert!(g.key_node(2, Some("translation_x"), false));
+            let Kind::Transform(t) = &mut g.get_mut(2).unwrap().kind else {
+                unreachable!()
+            };
+            t.scale[0] = 1. + x / 4.;
+            assert!(g.key_node(2, Some("scale_x"), false));
+        }
+    }
+    let merge = g.add_from_selection(Kind::MergeTimeline(vec![]), &sources);
+    g.seek(11);
+    (g, sources[0], sources[1], merge)
+}
+
+fn set_layer(g: &mut Graph, id: NodeId, slot: usize, weight: f32, mute: bool, solo: bool) {
+    let Kind::MergeTimeline(layers) = &mut g.get_mut(id).unwrap().kind else {
+        unreachable!()
+    };
+    layers[slot] = Layer { weight, mute, solo };
+    g.refresh_merge(id);
+}
+
+#[test]
+fn merge_timeline_adds_deltas_and_keeps_source_curves_independent() {
+    let (mut g, a, b, merge) = layered();
+    assert_eq!(g.timeline.active_id(), Some(merge));
+    assert_eq!(g.timeline.editing_id(), Some(b));
+    assert_eq!(position(&g), 6.);
+    assert_eq!(g.evaluate().parts[0].model.x_axis.x, 2.5);
+    assert!(!g.select_editor_timeline(merge));
+    let before = g.get(2).unwrap().timeline_tracks.clone();
+    set_layer(&mut g, merge, 1, 0.5, false, false);
+    assert_eq!(position(&g), 5.);
+    set_layer(&mut g, merge, 1, -1., false, false);
+    assert_eq!(position(&g), 2.);
+    set_layer(&mut g, merge, 1, 1., false, true);
+    assert_eq!(position(&g), 2.);
+    set_layer(&mut g, merge, 1, 1., true, true);
+    assert_eq!(position(&g), 4.);
+    set_layer(&mut g, merge, 0, 0., false, false);
+    assert_eq!(position(&g), 0.);
+    assert_eq!(g.get(2).unwrap().timeline_tracks, before);
+    assert!(g.activate_timeline(Some(a)));
+    assert_eq!(position(&g), 4.);
+    assert!(g.activate_timeline(Some(b)));
+    assert_eq!(position(&g), 2.);
+    assert!(g.activate_timeline(None));
+    assert_eq!(position(&g), 0.);
+    g.validate().unwrap();
+}
+
+#[test]
+fn merge_timeline_keying_inverts_weight_and_restores_base_on_disconnect() {
+    let (mut g, a, b, merge) = layered();
+    set_layer(&mut g, merge, 1, 0.5, false, false);
+    *translation(&mut g) = 7.;
+    assert!(g.key_node(2, Some("translation_x"), false));
+    assert_eq!(position(&g), 7.);
+    let n = g.get(2).unwrap();
+    assert_eq!(n.editor_tracks(g.timeline)[0].sample(11)[0], 6.);
+    assert_eq!(n.timeline_tracks[&a][0].keys.len(), 2);
+    assert!(!g.connect(2, merge, 2));
+    assert!(!g.connect(a, merge, 2));
+    assert!(!g.connect(merge, 2, 0));
+    assert!(!g.connect(a, 2, 0));
+    g.disconnect(merge, 1);
+    assert_eq!(position(&g), 4.);
+    g.disconnect(merge, 0);
+    assert_eq!(position(&g), 0.);
+    assert!(g.connect(b, merge, 1));
+    assert_eq!(position(&g), 3.);
+    assert!(g.connect(a, merge, 0));
+    assert_eq!(position(&g), 7.);
+    assert!(g.key_node(2, Some("translation_x"), true));
+    assert_eq!(position(&g), 5.);
+    g.validate().unwrap();
+}
+
+#[test]
+fn merge_timeline_file_drivers_and_deletion() {
+    use uv3d::{drivers::Driver, parameters::ParameterRef};
+    let (mut g, a, b, merge) = layered();
+    g.set_driver(
+        &ParameterRef::new(2, "translation_y"),
+        Some(Driver::new("x * 2").with_variable("x", ParameterRef::new(2, "translation_x"))),
+    )
+    .unwrap();
+    assert_eq!(g.evaluate().parts[0].model.w_axis.y, 12.);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("merge.uv");
+    let app = Studio {
+        graph: g,
+        ..Default::default()
+    };
+    app.write_project_copy(&path).unwrap();
+    let mut g = Studio::read_project(&path).unwrap().graph;
+    assert_eq!(g, app.graph);
+    g.seek(21);
+    assert_eq!(position(&g), 12.);
+    assert_eq!(g.evaluate().parts[0].model.w_axis.y, 24.);
+    assert!(g.same_animation_state(&app.graph));
+    g.remove(&[b]);
+    assert_eq!(g.timeline.active_id(), Some(merge));
+    assert_eq!(g.timeline.editing_id(), Some(a));
+    assert_eq!(position(&g), 8.);
+    g.validate().unwrap();
+    g.remove(&[merge]);
+    assert_eq!(g.timeline.active_id(), Some(a));
+    assert_eq!(position(&g), 8.);
+    g.validate().unwrap();
+}
+
+#[test]
+fn merge_timeline_remaps_clipboard_and_rejects_invalid_wires() {
+    let (mut g, a, b, merge) = layered();
+    let mut paste = Graph::empty();
+    let fragment = g.fragment(&[1, 2, 3, a, b, merge]).unwrap();
+    paste.paste(fragment).unwrap();
+    paste.seek(11);
+    assert_eq!(position(&paste), 6.);
+    let mut invalid = g.clone();
+    invalid.get_mut(merge).unwrap().inputs[0] = Some(2);
+    assert!(invalid.validate().is_err());
+    set_layer(&mut invalid, merge, 0, 10., false, false);
+    invalid.get_mut(merge).unwrap().inputs[0] = Some(a);
+    assert!(invalid.validate().is_err());
+    g.remove(&[a, b]);
+    g.validate().unwrap();
+    assert_eq!(g.timeline.source, Source::Project);
+    assert!(g.get(2).unwrap().mix.is_none());
+}
+
+#[test]
+fn merge_timeline_auto_key_captures_new_channel_at_half_weight() {
+    let (graph, _, b, merge) = layered();
+    let mut app = Studio {
+        graph,
+        ..Default::default()
+    };
+    set_layer(&mut app.graph, merge, 1, 0.5, false, false);
+    app.graph.timeline.auto_key = true;
+    let before = app.before_keys();
+    let Kind::Transform(t) = &mut app.graph.get_mut(2).unwrap().kind else {
+        unreachable!()
+    };
+    t.translation[1] = 3.;
+    app.finish_keys(&Context::default(), before, false);
+    assert_eq!(app.graph.evaluate().parts[0].model.w_axis.y, 3.);
+    set_layer(&mut app.graph, merge, 1, 0.5, true, false);
+    assert_eq!(app.graph.evaluate().parts[0].model.w_axis.y, 0.);
+    app.graph.activate_timeline(Some(b));
+    assert_eq!(app.graph.evaluate().parts[0].model.w_axis.y, 6.);
+    app.graph.activate_timeline(None);
+    assert_eq!(app.graph.evaluate().parts[0].model.w_axis.y, 0.);
+}
+
+#[test]
+fn merge_timeline_duplicate_preserves_sources_and_retargets_copied_layers() {
+    let (mut g, a, b, merge) = layered();
+    let ids = g.duplicate(&[a, b, merge]);
+    assert_eq!(g.timeline.active_id(), Some(ids[2]));
+    assert_eq!(
+        g.get(ids[2]).unwrap().inputs,
+        [Some(ids[0]), Some(ids[1]), None]
+    );
+    assert_eq!(position(&g), 6.);
+    set_layer(&mut g, ids[2], 1, 1., true, false);
+    assert_eq!(position(&g), 4.);
+    assert!(g.activate_timeline(Some(merge)));
+    assert_eq!(position(&g), 6.);
+    g.validate().unwrap();
+}

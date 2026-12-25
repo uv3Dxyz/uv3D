@@ -3,6 +3,8 @@
 mod buttons;
 mod curves;
 mod editor;
+mod merge;
+pub(crate) use merge::{Layer, Mix, merge_controls};
 mod panel;
 mod selection;
 use crate::keymap::Action as Shortcut;
@@ -251,8 +253,12 @@ impl Node {
         frame: Option<i32>,
     ) -> Option<uv3d::parameters::Value> {
         use uv3d::parameters::Value as Param;
-        let track = self.tracks.iter().find(|t| t.path == spec.key)?;
-        let value = frame.map_or_else(|| track.rest(), |f| track.sample(f));
+        let value = if let Some(mix) = &self.mix {
+            mix.value(self, &spec.key, frame)?
+        } else {
+            let track = self.tracks.iter().find(|t| t.path == spec.key)?;
+            frame.map_or_else(|| track.rest(), |f| track.sample(f))
+        };
         spec.constrained(match spec.default {
             Param::Color(_) => Param::Color(value.map(|x| x.round() as u8)),
             Param::Float(_) => Param::Float(value[0]),
@@ -262,19 +268,23 @@ impl Node {
 
     pub(crate) fn set_track_base(&mut self, key: &str, value: &uv3d::parameters::Value) -> bool {
         use uv3d::parameters::Value as Param;
-        let Some(track) = self.tracks.iter_mut().find(|t| t.path == key) else {
-            return false;
-        };
-        track.rest = Some(match value {
+        let base = match value {
             Param::Color(rgb) => rgb.map(f32::from),
             Param::Float(x) => [*x, 0., 0.],
             _ => return false,
-        });
+        };
+        if let Some(v) = self.mix.as_mut().and_then(|m| m.base.get_mut(key)) {
+            *v = base;
+        } else if let Some(track) = self.tracks.iter_mut().find(|t| t.path == key) {
+            track.rest = Some(base);
+        } else {
+            return false;
+        }
         true
     }
 
     pub(crate) fn apply_tracks(&mut self, frame: Option<i32>) {
-        if self.tracks.is_empty() {
+        if self.tracks.is_empty() && self.mix.is_none() {
             return;
         }
         let values = self
@@ -288,7 +298,14 @@ impl Node {
         self.apply_parameters(&values);
     }
 
-    fn record(&mut self, channel: Channel, clock: Timeline, initial: Value) {
+    fn record(
+        &mut self,
+        mut channel: Channel,
+        clock: Timeline,
+        initial: Value,
+        weights: Option<&merge::Weights>,
+    ) {
+        self.unmix_key(&mut channel, clock, initial, weights);
         let track = if let Some(track) = self
             .editor_tracks_mut(clock)
             .iter_mut()
@@ -386,7 +403,9 @@ impl Graph {
     pub(crate) fn seek(&mut self, frame: i32) {
         self.timeline.frame = frame.clamp(MIN, MAX);
         self.timeline.revision = self.timeline.revision.wrapping_add(1);
+        let weights = self.mix_weights();
         for node in &mut self.nodes {
+            node.prepare_mix(weights.as_ref());
             node.sample_keys(self.timeline.frame);
         }
         self.refresh_parameters();
@@ -422,7 +441,7 @@ impl Graph {
         self.nodes.iter().zip(&other.nodes).all(|(left, right)| {
             left == right
                 || (a.frame != b.frame
-                    && !left.tracks.is_empty()
+                    && (!left.tracks.is_empty() || left.mix.is_some())
                     && left.tracks == right.tracks
                     && matches_at(left, right, b.frame)
                     && matches_at(right, left, a.frame))
@@ -434,6 +453,7 @@ impl Graph {
         if clock.muted() && !remove {
             return false;
         }
+        let weights = self.mix_weights();
         let Some(node) = self.get_mut(id) else {
             return false;
         };
@@ -464,10 +484,13 @@ impl Graph {
                     )
                 {
                     let initial = channel.value;
-                    node.record(channel, clock, initial);
+                    node.record(channel, clock, initial, weights.as_ref());
                     changed = true;
                 }
             }
+        }
+        if changed && self.active_merge().is_some() {
+            self.seek(clock.frame);
         }
         changed
     }
@@ -702,6 +725,8 @@ impl Studio {
             && let Some(snapshot) = before
             && snapshot.revision == clock.revision
         {
+            let mut recorded = false;
+            let weights = self.graph.mix_weights();
             for node in &mut self.graph.nodes {
                 let default_transform;
                 let old = if let Some(values) = snapshot.values.get(&node.id) {
@@ -724,9 +749,13 @@ impl Studio {
                     if let Some(previous) =
                         old.iter().find(|o| o.path == c.path && o.value != c.value)
                     {
-                        node.record(c, clock, previous.value);
+                        node.record(c, clock, previous.value, weights.as_ref());
+                        recorded = true;
                     }
                 }
+            }
+            if recorded && self.graph.active_merge().is_some() {
+                self.graph.seek(clock.frame);
             }
         }
         if allow_key

@@ -233,7 +233,9 @@ impl KeyClipboard {
                     .tracks
                     .iter()
                     .find(|t| t.path == src.path)
-                    .map_or(channel.value, Track::rest);
+                    .map(Track::rest)
+                    .or_else(|| node.mix.as_ref()?.base.get(&src.path).copied())
+                    .unwrap_or(channel.value);
                 node.add_editor_track(
                     clock,
                     Track {

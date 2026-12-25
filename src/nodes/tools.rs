@@ -715,7 +715,8 @@ impl Layout {
                     });
                 }
             }
-            for port in (!n.kind.sink() && !n.automatic_weights())
+            for port in n
+                .has_output_port()
                 .then_some(Port::Output)
                 .into_iter()
                 .chain(n.attribute_output().then_some(Port::Attributes))

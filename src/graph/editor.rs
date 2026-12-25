@@ -265,7 +265,13 @@ impl Graph {
         source.normalize_after_load();
         let mut next = self.clone();
         let active = source.timeline.active_id();
+        let merged = source.active_merge().is_some();
+        let editing = source.timeline.editing_id();
+        for node in &mut source.nodes {
+            node.clear_mix();
+        }
         let destination = next.timeline.active_id();
+        let parked = next.timeline.muted() || next.active_merge().is_some();
         let muted = next.timeline.muted();
         let first = next.nodes.len();
         let (ids, remap) = next.insert_copies(source.nodes, &source.containers);
@@ -278,7 +284,7 @@ impl Graph {
             if let Some(id) = incoming
                 .filter(|_| destination.is_some() || muted)
                 .or_else(|| {
-                    if muted {
+                    if parked {
                         next.timeline.editing_id()
                     } else {
                         None
@@ -299,7 +305,15 @@ impl Graph {
                     .find(|&id| matches!(next.get(id).unwrap().kind, Kind::Timeline))
             })
         {
-            next.timeline_added(id);
+            if merged {
+                let editor = editing
+                    .and_then(|key| remap.get(&key).copied())
+                    .ok_or("Missing source timeline.")?;
+                next.timeline_added(editor);
+                next.activate_timeline(Some(id));
+            } else {
+                next.timeline_added(id);
+            }
         }
         next.seek(next.timeline.frame);
         next.validate()?;

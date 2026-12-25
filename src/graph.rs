@@ -696,6 +696,7 @@ pub enum Kind {
     Viewer,
     Addon(Box<crate::addons::Instance>),
     Timeline,
+    MergeTimeline(Vec<crate::timeline::Layer>),
     Source(Primitive),
     Mesh(Option<MeshData>),
     Spline(Arc<Spline>),
@@ -896,7 +897,7 @@ impl Kind {
     pub fn sink(&self) -> bool {
         matches!(
             self,
-            Self::SaveAttribute(_) | Self::SaveObj(_) | Self::Timeline
+            Self::SaveAttribute(_) | Self::SaveObj(_) | Self::Timeline | Self::MergeTimeline(_)
         )
     }
 
@@ -976,6 +977,7 @@ impl Kind {
         match self {
             Self::Addon(instance) => &instance.spec.label,
             Self::Timeline => "Timeline",
+            Self::MergeTimeline(_) => "Merge Timeline",
             Self::Viewer => "Geometry Viewer",
             Self::Reroute => "Reroute",
             Self::Source(Primitive::Obj(_)) => "Load OBJ",
@@ -1066,6 +1068,9 @@ impl Kind {
                 Self::Addon(reset)
             }
             Self::Timeline => Self::Timeline,
+            Self::MergeTimeline(layers) => {
+                Self::MergeTimeline(vec![Default::default(); layers.len()])
+            }
             Self::Viewer => Self::Viewer,
             Self::Reroute => Self::Reroute,
             Self::Source(Primitive::Tube(tube)) => Self::Source(Primitive::Tube(tube.defaults())),
@@ -1191,6 +1196,9 @@ pub struct Node {
     pub profile: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) tracks: Vec<crate::timeline::Track>,
+    /// Runtime weights and the pose to restore when leaving a merged preview.
+    #[serde(skip)]
+    pub(crate) mix: Option<Box<crate::timeline::Mix>>,
     /// Only the viewport timeline lives in tracks. The editor can work
     /// directly on any of these other timelines without evaluating them.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -1238,6 +1246,7 @@ impl Node {
             thumbnail: false,
             profile: false,
             tracks: Vec::new(),
+            mix: None,
             timeline_tracks: BTreeMap::new(),
             bindings: BTreeMap::new(),
             id,
@@ -1403,6 +1412,18 @@ impl Node {
     }
 
     fn update_sockets(&mut self) {
+        if let Kind::MergeTimeline(layers) = &mut self.kind {
+            while self.inputs.len() > 2 && self.inputs.ends_with(&[None, None]) {
+                self.inputs.pop();
+            }
+            if self.inputs.len() < 2 {
+                self.inputs.resize(2, None);
+            }
+            if self.inputs.iter().all(Option::is_some) {
+                self.inputs.push(None);
+            }
+            layers.resize(self.inputs.len(), Default::default());
+        }
         if self.second_group() {
             let mut first = true;
             self.inputs
@@ -1727,6 +1748,13 @@ impl Graph {
             let valid = match node.kind {
                 Kind::Viewer | Kind::Reroute => slots == 1,
                 Kind::Timeline => slots == 0 && !node.visible,
+                Kind::MergeTimeline(ref layers) => {
+                    !node.visible
+                        && slots >= 2
+                        && node.inputs.contains(&None)
+                        && slots == layers.len()
+                        && layers.iter().all(|l| l.valid())
+                }
                 Kind::Addon(ref a) => slots == usize::from(!a.generator()) && a.valid(),
                 Kind::SaveObj(_) => slots == 1 && !node.visible,
                 Kind::Spline(ref s) => slots == 0 && s.valid(),
@@ -1867,6 +1895,13 @@ impl Graph {
                     .ok_or("Connection points to a missing node.")?;
                 let source = &self.nodes[from];
                 let named = source.id != *id;
+                if matches!(node.kind, Kind::MergeTimeline(_)) {
+                    if named || !matches!(source.kind, Kind::Timeline) || !seen.insert(id) {
+                        return Err("Merge Timeline requires distinct Timeline inputs.");
+                    }
+                    dependencies.edge(from, i);
+                    continue;
+                }
                 let compatible = if matches!(node.kind, Kind::GetAttribute(_)) {
                     !named && source.attribute_output()
                 } else {
@@ -2432,6 +2467,7 @@ impl Graph {
                 | Kind::SaveAttribute(_)
                 | Kind::SaveObj(_)
                 | Kind::Timeline
+                | Kind::MergeTimeline(_)
                 | Kind::SmoothAttribute(_)
                 | Kind::ConvertAttribute(_)
                 | Kind::InvertAttribute
@@ -2984,6 +3020,7 @@ impl Graph {
                 | Kind::SaveAttribute(_)
                 | Kind::SaveObj(_)
                 | Kind::Timeline
+                | Kind::MergeTimeline(_)
                 | Kind::SmoothAttribute(_)
                 | Kind::ConvertAttribute(_)
                 | Kind::InvertAttribute
@@ -3127,6 +3164,20 @@ impl Graph {
         let Some(target) = self.get(to) else {
             return false;
         };
+        if matches!(target.kind, Kind::MergeTimeline(_)) {
+            if !matches!(source.kind, Kind::Timeline)
+                || source.id != from
+                || socket >= target.inputs.len()
+                || target.inputs.contains(&Some(from))
+            {
+                return false;
+            }
+            let target = self.get_mut(to).unwrap();
+            target.inputs[socket] = Some(from);
+            target.update_sockets();
+            self.refresh_merge(to);
+            return true;
+        }
         if target.attribute_group(socket) {
             if !target.accepts_attributes(source)
                 || (target.weight_group() && !self.weight_input(from))
@@ -3210,6 +3261,10 @@ impl Graph {
         {
             let previous = input.take();
             node.update_sockets();
+            if matches!(node.kind, Kind::MergeTimeline(_)) {
+                self.refresh_merge(id);
+                return;
+            }
             if node.hides_input(slot) {
                 self.restore_display(previous);
             }
@@ -3462,6 +3517,9 @@ impl Graph {
                 node.visible = true;
             }
         }
+        if self.active_merge().is_some() {
+            self.seek(self.timeline.frame);
+        }
     }
 
     pub fn add_transform(
@@ -3610,6 +3668,36 @@ impl Graph {
 
     // Selection order defines A and B, including for subtraction and division.
     pub fn add_from_selection(&mut self, kind: Kind, selected: &[NodeId]) -> NodeId {
+        if matches!(kind, Kind::MergeTimeline(_)) {
+            let mut sources = Vec::new();
+            for &id in selected {
+                if self
+                    .get(id)
+                    .is_some_and(|n| matches!(n.kind, Kind::Timeline))
+                    && !sources.contains(&id)
+                {
+                    sources.push(id);
+                }
+            }
+            if sources.is_empty() {
+                sources.extend(self.timelines().map(|n| n.id));
+            }
+            let id = self.add_node(kind, None, None);
+            if !sources.is_empty() {
+                let mut position = [0., f32::NEG_INFINITY];
+                for &src in &sources {
+                    let [x, y] = self.get(src).unwrap().position;
+                    position[0] += x / sources.len() as f32;
+                    position[1] = position[1].max(y + ROW_STEP);
+                }
+                let n = self.get_mut(id).unwrap();
+                n.position = position;
+                n.inputs = sources.into_iter().map(Some).collect();
+                n.update_sockets();
+                self.activate_timeline(Some(id));
+            }
+            return id;
+        }
         if kind.alignment() || kind.point_pairs() {
             return self.add_alignment(kind, selected);
         }
@@ -3728,6 +3816,7 @@ impl Graph {
         if matches!(
             kind,
             Kind::Curve(_)
+                | Kind::MergeTimeline(_)
                 | Kind::Bone(_)
                 | Kind::BoneDeform(_)
                 | Kind::BlendShape(_)
@@ -3858,12 +3947,13 @@ impl Graph {
                 }
             }
             Kind::Timeline
+            | Kind::MergeTimeline(_)
             | Kind::Source(_)
             | Kind::Mesh(_)
             | Kind::Spline(_)
             | Kind::CurvePrimitive(_)
             | Kind::Curve(_) => {
-                if matches!(kind, Kind::Timeline) {
+                if kind.timeline_node() {
                     visible = false;
                 }
                 if !self.nodes.is_empty() {

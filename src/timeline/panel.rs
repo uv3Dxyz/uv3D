@@ -180,7 +180,7 @@ impl Studio {
             Label::new(RichText::new(name).color(color)).truncate(),
         )
         .on_hover_text(format!(
-            "Viewport  ·  {name}\nUse a Timeline node’s eye to change the preview"
+            "Viewport  ·  {name}\nUse the eye on a Timeline or Merge Timeline node to change the preview"
         ));
         ui.separator();
     }

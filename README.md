@@ -220,7 +220,7 @@ Scrolling stops at panel boundaries. In very narrow 3D views, open **Viewport di
 Open **View → Timeline** or click the clock in the top toolbar. You can start keyframing right away. Add **Timeline** nodes in the Node Editor to try different animations of the same scene.
 
 - The first Timeline node takes over your existing keys. Additional nodes start empty. Duplicate a Timeline to start with an independent copy of its keys and curves. A new or duplicated timeline initially opens for both editing and preview.
-- Click the **eye** on a Timeline node to choose the one animation that drives the 3D viewport. The Timeline header shows its name beside **Viewport**.
+- Click the **eye** on a Timeline or Merge Timeline node to choose the animation that drives the 3D viewport. The Timeline header shows its name beside **Viewport**.
 - Choose a timeline from **Edit** in the Timeline header or double-click its node to show its keys and curves in the Timeline and Graph Editor. This is also the destination for **I**, property diamonds and **Auto Key**. Both choices are saved in the project.
 - To edit **Sway** while watching **Orbit**, turn on the eye for **Orbit** and pick **Sway** under **Edit**. Scrubbing and playback use the same frame, range and FPS for both. Moving a Sway key changes its timing while the viewport continues to sample Orbit.
 - Click the active eye again to show **Base pose** and suspend recording. You can still view and retime existing keys. The initial base value comes from the first recorded pose, the previous value for Auto Key, or the earliest key in older projects. Edit the base pose with the timelines hidden to update the shared pose.
@@ -269,6 +269,17 @@ The clipboard stays available within the open project. Pasting preserves node an
 Property diamonds follow the **Edit** timeline. They indicate an unkeyed channel (outline), an animated channel between keys (mint), or a key at this frame (gold). When previewing the same timeline, orange indicates a changed value awaiting an update. Clicking a gold diamond removes the key. Press **I** to record the current property value on the **Edit** timeline. Unrecorded edits to an animated field are replaced when you scrub.
 
 Supported channels include transforms and bones (translation, Euler rotation, scale and individual pivot fields), blend shape and bone deformation weights, cube size, tube and knot dimensions, material base color, roughness and metallic, and continuous settings on several modeling nodes. Whole-transform keying covers translation, rotation and scale. Use the individual diamonds to key pivots. For time-driven material graphs, connect **Scene Time** to a shader input.
+
+### Merge Timeline
+
+Select two or more **Timeline** nodes, then choose **Add → Merge Timeline** in the Node Editor. The new node connects the selected timelines and previews their combined motion. With no timelines selected it uses all available timelines. You can also start with an empty merge and click **+ New timeline** in Node Properties.
+
+- Connect a blue Timeline output to a free blue input on the merge, or choose a source from the numbered list. Each distinct Timeline can appear once per merge. Another input appears when you fill the last socket.
+- **Weight** scales that timeline's change from the shared base pose. A weight of **1** adds the full change, **0.5** adds half and **−1** reverses it. If two timelines move X from 0 to 4 and 0 to 2, the result at full weight is 6. Two scale curves at 1 keep the object at its original size.
+- **Mute** disables a layer. **Solo** previews the unmuted solo layers together. Use the merge's **eye** to switch between the combined animation and the base pose. Click an individual Timeline's eye to preview that take by itself.
+- Click **Edit** beside a layer to edit its original keys in the Timeline or Graph Editor. The viewport can keep showing the merge. When keying a property on a contributing layer, uv3D accounts for the other layers and that layer's weight. The Graph Editor shows each source's own values.
+
+Try [Merge-Timeline.uv](examples/Merge-Timeline.uv). At frame 31, **Orbit** contributes 90° of Z rotation and **Sway** adds 12°. Mute Sway to see the difference, then adjust its weight while playing.
 
 ## Graph Editor
 

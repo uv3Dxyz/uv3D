@@ -316,7 +316,7 @@ impl KeyTransform {
                 }
                 tracks[*index].keys = fixed.into_values().collect();
             }
-            if clock.active_id() == clock.editing_id() {
+            if clock.active_id() == clock.editing_id() || node.mix.is_some() {
                 node.sample_keys(clock.frame);
             }
         }

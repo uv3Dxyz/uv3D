@@ -23,6 +23,7 @@ impl Kind {
     pub fn style(&self) -> (Icon, Color32, &'static str) {
         match self {
             Self::Timeline => (Icon::Timeline, BLUE, "Animation"),
+            Self::MergeTimeline(_) => (Icon::Timeline, BLUE, "Additive animation layers"),
             Self::Viewer => (Icon::Eye, MINT, "Geometry inspection"),
             Self::Reroute => (Icon::Graph, MINT, "Wire routing"),
             Self::Addon(a) if a.generator() => (Icon::GridFill, PURPLE, "Add-on generator"),
@@ -106,6 +107,12 @@ fn node_size(node: &Node) -> Vec2 {
     vec2(base.x, base.y + inspect::extra_height(node))
 }
 fn base_size(node: &Node) -> Vec2 {
+    if matches!(node.kind, Kind::MergeTimeline(_)) {
+        return vec2(
+            248_f32.max((node.inputs.len() + 1) as f32 * 28.),
+            NODE_SIZE.y,
+        );
+    }
     if node.kind.point_pairs() {
         return vec2(232., NODE_SIZE.y);
     }
@@ -622,7 +629,7 @@ impl NodeEditor {
                     if selected
                         .last()
                         .and_then(|&id| graph.get(id))
-                        .is_some_and(|n| matches!(n.kind, Kind::Timeline))
+                        .is_some_and(|n| n.kind.timeline_node())
                     {
                         crate::timeline::request_panel(ui.ctx());
                     }
@@ -899,7 +906,7 @@ impl NodeEditor {
                 fit = true;
                 let node = graph.get_mut(id).unwrap();
                 node.position = self.grid.snap(node.position.into());
-                let timeline = matches!(node.kind, Kind::Timeline);
+                let timeline = node.kind.timeline_node();
                 tools::space_nodes(graph, &[id], self.grid);
                 if timeline {
                     crate::timeline::request_panel(ui.ctx());
@@ -1001,13 +1008,14 @@ impl NodeEditor {
                             MASK
                         } else if node.pair_input(link.index) {
                             PURPLE
-                        } else if node.bone_input(link.index) {
+                        } else if node.bone_input(link.index) || node.kind.timeline_node() {
                             BLUE
                         } else {
                             MINT
                         },
                     );
                     if add_dot
+                        && !node.kind.timeline_node()
                         && let Some(pos) = pointer
                         && tools::on_wire(&curve, pos)
                     {
@@ -1048,7 +1056,7 @@ impl NodeEditor {
                 if drag.double_clicked() && !menu_open && matches!(node.kind, Kind::Material(_)) {
                     crate::material::request(ui.ctx(), node.id);
                 }
-                if drag.double_clicked() && !menu_open && matches!(node.kind, Kind::Timeline) {
+                if drag.double_clicked() && !menu_open && node.kind.timeline_node() {
                     open_timeline = Some(node.id);
                     crate::timeline::request_panel(ui.ctx());
                 }
@@ -1106,7 +1114,7 @@ impl NodeEditor {
                     );
                 }
                 let area = top;
-                let timeline = matches!(node.kind, Kind::Timeline);
+                let timeline = node.kind.timeline_node();
                 let visible = if timeline {
                     graph.timeline.active_id() == Some(node.id)
                 } else {
@@ -1122,7 +1130,17 @@ impl NodeEditor {
                             BLUE,
                         );
                     }
-                    drag.on_hover_text(format!("{}  ·  Double-click to edit its keys", node.name));
+                    if matches!(node.kind, Kind::MergeTimeline(_)) {
+                        drag.on_hover_text(format!(
+                            "{} layers · Adjust weights in Node Properties",
+                            node.inputs.iter().flatten().count()
+                        ));
+                    } else {
+                        drag.on_hover_text(format!(
+                            "{}  ·  Double-click to edit its keys",
+                            node.name
+                        ));
+                    }
                 } else if matches!(node.kind, Kind::Material(_)) {
                     drag.on_hover_text("Double-click to edit material nodes");
                 } else if let Kind::Addon(a) = &node.kind {
@@ -1154,6 +1172,8 @@ impl NodeEditor {
                         .on_hover_cursor(CursorIcon::PointingHand)
                         .on_hover_text(if timeline && visible {
                             "Hide this timeline and show the base pose"
+                        } else if matches!(node.kind, Kind::MergeTimeline(_)) {
+                            "Use the combined layers in the viewport"
                         } else if timeline {
                             "Use only this timeline’s keys in the viewport"
                         } else if node.visible {
@@ -1181,7 +1201,7 @@ impl NodeEditor {
                 }
             }
             let count = node.input_socket_count();
-            let output = (!node.kind.sink() && !node.automatic_weights()).then_some(Port::Output);
+            let output = node.has_output_port().then_some(Port::Output);
             let attributes = node.attribute_output().then_some(Port::Attributes);
             let members = node.outputs.iter().map(|p| Port::Member(p.id));
             for kind in (0..count)
@@ -1254,7 +1274,9 @@ impl NodeEditor {
                     .map_or_else(|| node.kind.point_pairs(), |slot| node.pair_input(slot))
                 {
                     PURPLE
-                } else if input.map_or_else(|| node.bone(), |slot| node.bone_input(slot)) {
+                } else if node.kind.timeline_node()
+                    || input.map_or_else(|| node.bone(), |slot| node.bone_input(slot))
+                {
                     BLUE
                 } else {
                     MINT
@@ -1269,6 +1291,15 @@ impl NodeEditor {
                         ui.strong(graph.field_label(id));
                         ui.label("Click to preview weights. Drag to connect. Right-click to disconnect or remove the socket.");
                     });
+                } else if node.kind.timeline_node() {
+                    if let Some(i) = input {
+                        let label = node.inputs[i]
+                            .and_then(|id| graph.get(id))
+                            .map_or("Connect a Timeline", |n| n.name.as_str());
+                        port.on_hover_text(format!("Layer {} · {label}", i + 1));
+                    } else {
+                        port.on_hover_text("Connect to a Merge Timeline layer");
+                    }
                 } else if attribute_group && node.weight_group() {
                     port.on_hover_ui(|ui| {
                         let fields = graph.weight_fields(node);
@@ -1638,7 +1669,7 @@ fn draw_node(
     }
     let rect = Rect::from_min_size(rect.min, base_size(node) * z);
     let width = rect.width()
-        - if matches!(node.kind, Kind::Timeline) {
+        - if node.kind.timeline_node() {
             130.
         } else if node.displayable() {
             78.

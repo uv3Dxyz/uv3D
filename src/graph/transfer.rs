@@ -17,6 +17,9 @@ impl Node {
     }
 
     pub fn input_label(&self, link: Connection) -> &'static str {
+        if matches!(self.kind, Kind::MergeTimeline(_)) {
+            return "Animation layer";
+        }
         if matches!(self.kind, Kind::TransferMorphs(_)) {
             ["Base", "Morph", "Destination", "Influence"][link.index]
         } else if matches!(self.kind, Kind::TransferAttributes(_)) {

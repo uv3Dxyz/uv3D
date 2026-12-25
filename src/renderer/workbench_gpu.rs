@@ -1479,3 +1479,75 @@ fn performance_capture() {
     assert!(saved.has_panel(Editor::Profiler));
     assert_eq!(saved.graph, app.graph);
 }
+
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn merge_timeline_capture() {
+    use crate::{Studio, graph::Kind};
+    use eframe::App;
+    let state = setup();
+    let ctx = egui::Context::default();
+    crate::ui::style(&ctx);
+    let mut app = Studio {
+        gpu: state.adapter.get_info().name,
+        ..Default::default()
+    };
+    app.camera.select_engine(workbench::Engine::Eevee);
+    app.show_timeline();
+    let g = &mut app.graph;
+    g.timeline.end = 121;
+    let orbit = g.add(Kind::Timeline, None);
+    g.rename(orbit, "Orbit");
+    g.get_mut(orbit).unwrap().position = [240., 0.];
+    for (frame, angle) in [(1, 0.), (31, 90.), (61, 180.), (91, 270.), (121, 360.)] {
+        g.seek(frame);
+        let Kind::Transform(t) = &mut g.get_mut(2).unwrap().kind else {
+            unreachable!()
+        };
+        t.rotation[2] = angle;
+        assert!(g.key_node(2, Some("Rotation Z"), false));
+    }
+    let sway = g.add(Kind::Timeline, None);
+    g.rename(sway, "Sway");
+    g.get_mut(sway).unwrap().position = [480., 0.];
+    for (frame, angle) in [(1, 0.), (31, 40.), (61, 0.), (91, -40.), (121, 0.)] {
+        g.seek(frame);
+        let Kind::Transform(t) = &mut g.get_mut(2).unwrap().kind else {
+            unreachable!()
+        };
+        t.rotation[0] = angle;
+        t.rotation[2] = angle * 0.3;
+        assert!(g.key_node(2, Some("Rotation X"), false));
+        assert!(g.key_node(2, Some("Rotation Z"), false));
+    }
+    let merge = g.add_from_selection(Kind::MergeTimeline(vec![]), &[orbit, sway]);
+    g.get_mut(merge).unwrap().position = [360., 130.];
+    app.selected = vec![merge];
+    g.seek(31);
+    assert_eq!(g.timeline.active_id(), Some(merge));
+    let Kind::Transform(t) = &g.get(2).unwrap().kind else {
+        unreachable!()
+    };
+    assert_eq!(t.rotation, [40., 0., 102.]);
+    for pass in 0..5 {
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(WIDTH as f32, HEIGHT as f32),
+                )),
+                ..Default::default()
+            },
+            |ui| app.ui(ui, &mut eframe::Frame::_new_kittest()),
+        );
+        let img = readback(&state, &ctx, output);
+        if pass == 4 {
+            img.save("target/Merge-Timeline.png").unwrap();
+        }
+    }
+    let path = std::path::Path::new("target/Merge-Timeline.uv");
+    app.write_project_copy(path).unwrap();
+    let saved = Studio::read_project(path).unwrap();
+    assert_eq!(saved.graph, app.graph);
+    assert_eq!(saved.graph.timeline.editing_id(), Some(sway));
+}

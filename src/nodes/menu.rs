@@ -46,6 +46,9 @@ impl MenuItem for Kind {
         self.name()
     }
     fn tooltip(&self) -> Option<String> {
+        if matches!(self, Kind::MergeTimeline(_)) {
+            return Some("Add animation from the selected Timeline nodes. Choose each layer's influence in Node Properties.".into());
+        }
         if let Kind::Addon(a) = self {
             return Some(format!(
                 "{}  ·  {}\n{}",
@@ -58,6 +61,11 @@ impl MenuItem for Kind {
         self.style()
     }
     fn alias(&self, query: &str) -> bool {
+        if matches!(self, Kind::MergeTimeline(_)) {
+            return ["additive", "layers", "animationlayers", "timelinelayers"]
+                .iter()
+                .any(|a| a.starts_with(query));
+        }
         matches!(self,Kind::Addon(a) if a.addon.contains(query)||a.spec.key.contains(query)||"addon".starts_with(query))
             || (matches!(self, Kind::Mesh(None)) && "emptymesh".contains(query))
             || (matches!(self, Kind::SoftAlignment(_))
@@ -124,6 +132,7 @@ pub(super) fn geometry() -> impl Iterator<Item = Kind> {
         Kind::BridgeEdgeLoops(Default::default()),
         Kind::Material(Default::default()),
         Kind::Timeline,
+        Kind::MergeTimeline(Vec::new()),
         Kind::Reroute,
         Kind::Viewer,
     ]

@@ -17,7 +17,7 @@ pub(crate) struct Binding {
 pub(crate) fn serialize_nodes<S: Serializer>(nodes: &[Node], s: S) -> Result<S::Ok, S::Error> {
     let mut seq = s.serialize_seq(Some(nodes.len()))?;
     for n in nodes {
-        if n.tracks.is_empty() && n.bindings.is_empty() {
+        if n.tracks.is_empty() && n.mix.is_none() && n.bindings.is_empty() {
             seq.serialize_element(n)?;
         } else {
             let mut authored = n.clone();
@@ -106,6 +106,10 @@ impl Graph {
             binding.base = value;
         } else if !keyed {
             node.apply_parameters(&BTreeMap::from([(id.key.clone(), value)]));
+        }
+        if keyed && node.mix.is_some() {
+            self.seek(self.timeline.frame);
+            return Ok(());
         }
         self.refresh_parameters();
         Ok(())

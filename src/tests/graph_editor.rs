@@ -261,3 +261,65 @@ fn graph_editor_modal_mouse_transform_cancels_with_right_click() {
     assert!((angle(&h) - 4.).abs() < 0.01);
     h.studio.graph.validate().unwrap();
 }
+
+#[test]
+fn merge_timeline_menu_controls_and_undo() {
+    let mut h = Harness::new(vec2(1580., 1050.));
+    let g = &mut h.studio.graph;
+    let a = g.add(Kind::Timeline, None);
+    let b = g.add(Kind::Timeline, None);
+    h.studio.selected = vec![a, b];
+    h.frame(vec![]);
+    let merge = h.add("Merge Timeline");
+    for _ in 0..3 {
+        h.frame(vec![]);
+    }
+    assert_eq!(h.studio.graph.timeline.active_id(), Some(merge));
+    assert_eq!(h.studio.graph.timeline.editing_id(), Some(b));
+    h.label("Additive layers");
+    h.click(h.label("Hide in viewport"));
+    assert!(h.studio.graph.timeline.muted());
+    h.click(h.label("Show in viewport"));
+    h.click(h.label("+ New timeline"));
+    let c = h.studio.graph.timeline.editing_id().unwrap();
+    assert_ne!(b, c);
+    assert_eq!(h.studio.graph.timeline.active_id(), Some(merge));
+    assert_eq!(
+        h.studio.graph.get(merge).unwrap().inputs,
+        [Some(a), Some(b), Some(c), None]
+    );
+    h.studio.graph.validate().unwrap();
+    for _ in 0..3 {
+        h.frame(vec![]);
+    }
+    h.key(Key::Z, Modifiers::CTRL);
+    assert_eq!(h.studio.graph.timeline.editing_id(), Some(b));
+    assert_eq!(
+        h.studio.graph.get(merge).unwrap().inputs,
+        [Some(a), Some(b), None]
+    );
+    h.studio.graph.validate().unwrap();
+}
+
+#[test]
+fn merge_timeline_graph_edits_update_the_composite_only() {
+    let mut h = graph();
+    let a = h.studio.graph.timeline.active_id().unwrap();
+    let b = h.studio.graph.duplicate(&[a])[0];
+    let merge = h
+        .studio
+        .graph
+        .add_from_selection(Kind::MergeTimeline(vec![]), &[a, b]);
+    h.studio.graph.seek(60);
+    h.frame(vec![]);
+    let before = angle(&h);
+    let original = h.studio.graph.get(2).unwrap().timeline_tracks[&a].clone();
+    h.drag(
+        PointerButton::Primary,
+        point(&h, 59., -2.),
+        point(&h, 61., 19.),
+    );
+    assert!(angle(&h) > before + 5.);
+    assert_eq!(h.studio.graph.timeline.active_id(), Some(merge));
+    assert_eq!(h.studio.graph.get(2).unwrap().timeline_tracks[&a], original);
+}

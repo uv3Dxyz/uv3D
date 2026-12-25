@@ -76,7 +76,7 @@ impl Node {
 }
 
 impl Graph {
-    pub(super) fn timelines(&self) -> impl Iterator<Item = &Node> {
+    pub(crate) fn timelines(&self) -> impl Iterator<Item = &Node> {
         self.nodes
             .iter()
             .filter(|n| matches!(n.kind, Kind::Timeline))
@@ -98,12 +98,14 @@ impl Graph {
     pub(crate) fn activate_timeline(&mut self, choice: Option<NodeId>) -> bool {
         let next = choice.map_or(Source::Muted, Source::Timeline);
         if self.timeline.source == next
-            || !self.timelines().any(|n| choice.is_none_or(|id| n.id == id))
+            || self.timelines().next().is_none()
+            || choice.is_some_and(|id| !self.get(id).is_some_and(|n| n.kind.timeline_node()))
         {
             return false;
         }
         let previous = self.timeline.active_id();
         for node in &mut self.nodes {
+            node.clear_mix();
             node.restore_bindings();
             // Restore outgoing properties before sampling. The new timeline
             // may animate a completely different set of channels.
@@ -151,7 +153,11 @@ impl Graph {
         {
             self.timeline.source = Source::Timeline(id);
         }
-        self.timeline.editor = self.timeline.editing_id().or(first);
+        self.timeline.editor = self
+            .timeline
+            .editing_id()
+            .filter(|&id| self.timelines().any(|n| n.id == id))
+            .or(first);
     }
 
     pub(crate) fn timeline_added(&mut self, id: NodeId) {
@@ -189,9 +195,17 @@ impl Graph {
             self.timeline.editor = Some(id);
             self.activate_timeline(Some(id));
         }
+        if let Some(copy) = ids.iter().rev().find_map(|id| {
+            self.get(*id)
+                .filter(|n| matches!(n.kind, Kind::MergeTimeline(_)))
+                .and_then(|_| remap.get(id).copied())
+        }) {
+            self.activate_timeline(Some(copy));
+        }
     }
 
     pub(crate) fn remove_timelines(&mut self, ids: &[NodeId]) {
+        let removing_merge = self.active_merge().is_some_and(|n| ids.contains(&n.id));
         let mut removed = HashSet::new();
         let mut survivor = None;
         for node in self.timelines() {
@@ -201,27 +215,42 @@ impl Graph {
                 survivor.get_or_insert(node.id);
             }
         }
-        if removed.is_empty() {
+        if removed.is_empty() && !removing_merge {
             return;
         }
         if let Some(id) = survivor {
-            if self
-                .timeline
-                .active_id()
-                .is_some_and(|id| removed.contains(&id))
+            if removing_merge
+                || self
+                    .timeline
+                    .active_id()
+                    .is_some_and(|id| removed.contains(&id))
             {
-                self.activate_timeline(Some(id));
+                // Removing a merge returns to its editing source. Ordinary
+                // timelines retain their existing first-survivor behavior.
+                let fallback = if removing_merge {
+                    self.timeline
+                        .editor
+                        .filter(|x| !removed.contains(x))
+                        .unwrap_or(id)
+                } else {
+                    id
+                };
+                self.activate_timeline(Some(fallback));
             }
             if self
                 .timeline
                 .editor
                 .is_some_and(|editor| removed.contains(&editor))
             {
-                self.timeline.editor = self.timeline.active_id().or(Some(id));
+                self.timeline.editor = self
+                    .timeline
+                    .active_id()
+                    .filter(|_| self.active_merge().is_none())
+                    .or(Some(id));
             }
         } else {
             // Preserve the last take for projects that use the panel alone.
-            if self.timeline.muted() {
+            if self.timeline.muted() || self.active_merge().is_some() {
                 self.activate_timeline(ids.iter().copied().find(|id| removed.contains(id)));
             }
             self.reset_timeline_source();
@@ -234,11 +263,13 @@ impl Graph {
     pub(super) fn validate_sources(&self) -> Result<(), &'static str> {
         let ids: HashSet<_> = self.timelines().map(|n| n.id).collect();
         let active = self.timeline.active_id();
-        if active.is_some_and(|id| !ids.contains(&id))
+        let merged = self.active_merge().is_some();
+        if active.is_some_and(|id| !ids.contains(&id) && !merged)
+            || (merged && (ids.is_empty() || self.timeline.editor.is_none()))
             || self.timeline.editor.is_some_and(|id| !ids.contains(&id))
             || (self.timeline.muted() && ids.is_empty())
             || self.nodes.iter().any(|node| {
-                (self.timeline.muted() && !node.tracks.is_empty())
+                ((self.timeline.muted() || merged) && !node.tracks.is_empty())
                     || node.timeline_tracks.iter().any(|(id, tracks)| {
                         self.timeline.source == Source::Project
                             || Some(*id) == active
