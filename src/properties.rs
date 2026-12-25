@@ -585,7 +585,7 @@ pub fn show(
                 }
             }
             if let Some((path,remove))=fields.keys.action.take() && graph.key_node(current,Some(&path),remove) {
-                crate::timeline::reveal_key(ui.ctx(),current,Some(path),graph.timeline.frame);
+                crate::timeline::reveal_key(ui.ctx(),current,Some(path),graph.key_frame(current));
             }
             fields.finish(ui);
             embedded_properties(ui,graph,objects,current);

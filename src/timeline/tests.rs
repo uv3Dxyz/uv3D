@@ -782,8 +782,169 @@ fn set_layer(g: &mut Graph, id: NodeId, slot: usize, weight: f32, mute: bool, so
     let Kind::MergeTimeline(layers) = &mut g.get_mut(id).unwrap().kind else {
         unreachable!()
     };
-    layers[slot] = Layer { weight, mute, solo };
+    layers[slot].weight = weight;
+    layers[slot].mute = mute;
+    layers[slot].solo = solo;
     g.refresh_merge(id);
+}
+
+fn retime(g: &mut Graph, id: NodeId, slot: usize, offset: i32, scale: f64) {
+    let Kind::MergeTimeline(layers) = &mut g.get_mut(id).unwrap().kind else {
+        unreachable!()
+    };
+    layers[slot].timing = merge::Timing { offset, scale };
+    g.refresh_merge(id);
+}
+
+#[test]
+fn merge_timeline_retimes_each_source_at_fractional_frames_without_editing_keys() {
+    let (mut g, a, b, merge) = layered();
+    for tracks in g.get_mut(2).unwrap().timeline_tracks.values_mut() {
+        for track in Arc::make_mut(tracks) {
+            track.keys[0].interpolation = Interpolation::Linear;
+        }
+    }
+    let original = g.get(2).unwrap().timeline_tracks.clone();
+    retime(&mut g, merge, 0, 5, 2.);
+    retime(&mut g, merge, 1, -2, 0.5);
+    // At 11, take A samples 3.5 and B holds its last pose at 25.
+    assert_eq!(position(&g), 5.);
+    assert_eq!(g.evaluate().parts[0].model.x_axis.x, 2.25);
+    let before = g.clone();
+    for (frame, x) in [(-10, 0.), (1, 0.8), (6, 2.8), (7, 3.4), (46, 12.)] {
+        g.seek(frame);
+        assert!((position(&g) - x).abs() < 1e-5);
+        assert!(before.same_animation_state(&g));
+    }
+    g.timeline.start = 7;
+    g.seek(11);
+    assert_eq!(position(&g), 5.);
+    set_layer(&mut g, merge, 0, 1., false, true);
+    assert_eq!(position(&g), 1.);
+    set_layer(&mut g, merge, 0, 1., true, false);
+    assert_eq!(position(&g), 4.);
+    assert_eq!(g.get(2).unwrap().timeline_tracks, original);
+    g.activate_timeline(Some(a));
+    assert_eq!(position(&g), 4.);
+    g.activate_timeline(Some(b));
+    assert_eq!(position(&g), 2.);
+    g.validate().unwrap();
+}
+
+#[test]
+fn merge_timeline_retiming_preserves_project_weight_keys_and_driver_samples() {
+    let (mut g, a, b, merge) = layered();
+    g.timeline.interpolation = Interpolation::Linear;
+    for (frame, x, y) in [(1, 1., 0.), (21, 0., 1.)] {
+        g.seek(frame);
+        animate_weight(&mut g, merge, a, x);
+        animate_weight(&mut g, merge, b, y);
+    }
+    let curves = g.get(merge).unwrap().tracks.clone();
+    retime(&mut g, merge, 0, 5, 1.);
+    retime(&mut g, merge, 1, 0, 2.);
+    let node = g.get(2).unwrap();
+    let spec = node
+        .parameter_fields()
+        .into_iter()
+        .find(|f| f.spec.key == "translation_x")
+        .unwrap()
+        .spec;
+    // At project frame 11 both weights are 0.5 and both smooth curves
+    // are at source frame 6. The plot query leaves the playhead at 21.
+    let weights = g.mix_weights_at(Some(11)).unwrap();
+    assert_eq!(
+        node.track_value_with_weights(&spec, Some(11), Some(&weights)),
+        Some(uv3d::parameters::Value::Float(0.9375))
+    );
+    assert_eq!(g.timeline.frame, 21);
+    assert_eq!(position(&g), 2.);
+    g.seek(11);
+    assert_eq!(position(&g), 0.9375);
+    assert_eq!(g.get(merge).unwrap().tracks, curves);
+    let app = Studio {
+        graph: g,
+        ..Default::default()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("retimed.uv");
+    app.write_project_copy(&path).unwrap();
+    let mut loaded = Studio::read_project(&path).unwrap();
+    assert_eq!(loaded.graph, app.graph);
+    loaded.graph.seek(21);
+    assert_eq!(position(&loaded.graph), 2.);
+    assert!(app.graph.same_animation_state(&loaded.graph));
+}
+
+#[test]
+fn merge_timeline_records_properties_at_source_time_and_weights_at_project_time() {
+    let (mut g, a, b, merge) = layered();
+    retime(&mut g, merge, 1, 2, 2.);
+    let other = g.get(2).unwrap().timeline_tracks[&a].clone();
+    set_layer(&mut g, merge, 1, 0.5, false, false);
+    assert_eq!(g.key_frame(2), 5);
+    assert_eq!(g.key_frame(merge), 11);
+    *translation(&mut g) = 7.;
+    assert!(g.key_node(2, Some("translation_x"), false));
+    assert_eq!(position(&g), 7.);
+    let t = &g.get(2).unwrap().timeline_tracks[&b][0];
+    assert_eq!(t.keys[1].frame, 5);
+    assert!((t.keys[1].value[0] - 6.).abs() < 1e-5);
+    assert!(g.key_node(2, Some("translation_x"), true));
+    assert_eq!(g.get(2).unwrap().timeline_tracks[&b][0].keys.len(), 2);
+    g.timeline.auto_key = true;
+    let mut app = Studio {
+        graph: g,
+        ..Default::default()
+    };
+    let before = app.before_keys();
+    *translation(&mut app.graph) = 6.;
+    app.finish_keys(&Context::default(), before, false);
+    assert_eq!(position(&app.graph), 6.);
+    assert_eq!(
+        app.graph.get(2).unwrap().timeline_tracks[&b][0].keys[1].frame,
+        5
+    );
+    assert_eq!(app.graph.get(2).unwrap().timeline_tracks[&a], other);
+    app.graph.validate().unwrap();
+}
+
+#[test]
+fn merge_timeline_stretches_bezier_curves_without_moving_handles() {
+    let (mut g, a, _, merge) = layered();
+    let tracks = g.get_mut(2).unwrap().timeline_tracks.get_mut(&a).unwrap();
+    let t = &mut Arc::make_mut(tracks)[0];
+    t.move_handle(0, 0, 1, [5., 8.], true);
+    t.move_handle(1, 0, 0, [18., 7.], true);
+    let curve = t.clone();
+    set_layer(&mut g, merge, 0, 1., false, true);
+    retime(&mut g, merge, 0, -1, 2.);
+    let expected = curve.segment(0, 0).value(6.5) as f32;
+    assert_eq!(position(&g), expected);
+    assert!(curve.sample(6)[0] < expected && expected < curve.sample(7)[0]);
+    assert_eq!(g.get(2).unwrap().timeline_tracks[&a][0], curve);
+}
+
+#[test]
+fn merge_timeline_retiming_handles_stepped_keys_and_rejects_bad_settings() {
+    let (mut g, a, _, merge) = layered();
+    let tracks = g.get_mut(2).unwrap().timeline_tracks.get_mut(&a).unwrap();
+    let track = &mut Arc::make_mut(tracks)[0];
+    track.keys[0].interpolation = Interpolation::Constant;
+    track.keys[1].frame = 51;
+    set_layer(&mut g, merge, 0, 1., false, true);
+    retime(&mut g, merge, 0, 0, 2.2);
+    g.seek(110);
+    assert_eq!(position(&g), 0.);
+    g.seek(111);
+    assert_eq!(position(&g), 8.);
+    for scale in [0., -1., f64::NAN, f64::INFINITY, 101.] {
+        let Kind::MergeTimeline(layers) = &mut g.get_mut(merge).unwrap().kind else {
+            unreachable!()
+        };
+        layers[0].timing.scale = scale;
+        assert!(g.validate().is_err());
+    }
 }
 
 #[test]

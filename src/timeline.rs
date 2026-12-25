@@ -167,15 +167,20 @@ impl Track {
     }
 
     fn sample(&self, frame: i32) -> Value {
-        let i = match self.index(frame) {
-            Ok(i) => return self.keys[i].value,
-            Err(0) => return self.keys[0].value,
-            Err(i) if i == self.keys.len() => return self.keys[i - 1].value,
-            Err(i) => i,
-        };
+        self.sample_at(f64::from(frame))
+    }
+
+    fn sample_at(&self, frame: f64) -> Value {
+        let i = self.keys.partition_point(|k| f64::from(k.frame) < frame);
+        if i == self.keys.len() {
+            return self.keys[i - 1].value;
+        }
+        if i == 0 || f64::from(self.keys[i].frame) == frame {
+            return self.keys[i].value;
+        }
         let mut value = [0.; 3];
         for (c, v) in value.iter_mut().enumerate().take(self.components()) {
-            *v = self.segment(i - 1, c).value(frame as f64) as f32;
+            *v = self.segment(i - 1, c).value(frame) as f32;
         }
         value
     }
@@ -259,7 +264,7 @@ impl Node {
         &self,
         spec: &uv3d::parameters::Descriptor,
         frame: Option<i32>,
-        weights: Option<&[(NodeId, f32)]>,
+        weights: Option<&[merge::Contribution]>,
     ) -> Option<uv3d::parameters::Value> {
         use uv3d::parameters::Value as Param;
         let value = if let Some(mix) = &self.mix {
@@ -311,11 +316,12 @@ impl Node {
         &mut self,
         mut channel: Channel,
         clock: Timeline,
+        frame: i32,
         initial: Value,
         weights: Option<&merge::Weights>,
     ) {
         if !self.is_merge() {
-            self.unmix_key(&mut channel, clock, initial, weights);
+            self.unmix_key(&mut channel, clock, frame, initial, weights);
         }
         let track = if let Some(track) = self
             .editor_tracks_mut(clock)
@@ -344,11 +350,11 @@ impl Node {
                 },
             )
         };
-        if let Ok(i) = track.index(clock.frame) {
+        if let Ok(i) = track.index(frame) {
             track.keys[i].value = channel.value;
         } else {
             track.set(Keyframe {
-                frame: clock.frame,
+                frame,
                 value: channel.value,
                 interpolation: clock.interpolation,
                 handles: Default::default(),
@@ -475,7 +481,8 @@ impl Graph {
 
     pub(crate) fn key_node(&mut self, id: NodeId, path: Option<&str>, remove: bool) -> bool {
         let clock = self.timeline;
-        if clock.muted() && !remove {
+        let frame = self.key_frame(id);
+        if (clock.muted() && !remove) || !(MIN..=MAX).contains(&frame) {
             return false;
         }
         let weights = self.mix_weights();
@@ -488,7 +495,7 @@ impl Graph {
             for track in node.editor_tracks_mut(clock) {
                 if path.is_none_or(|p| {
                     p == track.path || p.to_ascii_lowercase().replace(' ', "_") == track.path
-                }) && let Ok(i) = track.index(clock.frame)
+                }) && let Ok(i) = track.index(frame)
                 {
                     track.keys.remove(i);
                     changed = true;
@@ -509,7 +516,7 @@ impl Graph {
                     )
                 {
                     let initial = channel.value;
-                    node.record(channel, clock, initial, weights.as_ref());
+                    node.record(channel, clock, frame, initial, weights.as_ref());
                     changed = true;
                 }
             }
@@ -736,7 +743,7 @@ impl Studio {
                 continue;
             };
             if self.graph.key_node(target, None, remove) {
-                reveal_key(ctx, target, None, self.graph.timeline.frame);
+                reveal_key(ctx, target, None, self.graph.key_frame(target));
             }
         }
     }
@@ -759,7 +766,16 @@ impl Studio {
         {
             let mut recorded = false;
             let weights = self.graph.mix_weights();
+            let source_frame = self.graph.source_key_frame();
             for node in &mut self.graph.nodes {
+                let frame = if node.is_merge() {
+                    clock.frame
+                } else {
+                    source_frame
+                };
+                if !(MIN..=MAX).contains(&frame) {
+                    continue;
+                }
                 let default_transform;
                 let old = if let Some(values) = snapshot.values.get(&node.id) {
                     values
@@ -781,7 +797,7 @@ impl Studio {
                     if let Some(previous) =
                         old.iter().find(|o| o.path == c.path && o.value != c.value)
                     {
-                        node.record(c, clock, previous.value, weights.as_ref());
+                        node.record(c, clock, frame, previous.value, weights.as_ref());
                         recorded = true;
                     }
                 }
@@ -795,7 +811,7 @@ impl Studio {
             && self.key_selected(remove)
             && let Some(&node) = self.selected.last()
         {
-            reveal_key(ctx, node, None, clock.frame);
+            reveal_key(ctx, node, None, self.graph.key_frame(node));
         }
         if let Some(id) =
             ctx.data_mut(|d| d.remove_temp::<NodeId>(Id::unique("edited merge weight")))

@@ -281,6 +281,18 @@ Select two or more **Timeline** nodes, then choose **Add → Merge Timeline** in
 
 Try [Merge-Timeline.uv](examples/Merge-Timeline.uv). At frame 31, **Orbit** contributes 90° of Z rotation and **Sway** adds 12°. Mute Sway to see the difference, then adjust its weight while playing.
 
+#### Retime a layer
+
+Select **Merge Timeline** and open **Node Properties → Additive layers**. Each connected layer has its own timing controls.
+
+- **Offset** shifts the layer by whole project frames. Set it to **15** to delay the motion by 15 frames or **−15** to start it earlier.
+- **Time Scale** stretches the duration from frame 1 before the offset is applied. Use **2** for half speed or **0.5** for double speed. Changing the playback range leaves the timing in place.
+- **Source** shows the frame being sampled, including fractional frames. Each curve holds its first and last values outside its keys. **Reset Timing** restores only that layer's offset and scale.
+
+Try [Timeline-Retime.uv](examples/Timeline-Retime.uv). At project frame 31, **Orbit** plays at double speed and samples frame 61. **Sway** is delayed by 15 frames and samples frame 16. Both weight curves still read 50% at project frame 31.
+
+Timing changes leave the original keys and handles intact, even with Auto Key enabled. The Timeline and Graph Editor show source keys at their original frames. Recording a property on a retimed layer uses the nearest whole source frame. To edit a take at its original speed, click that Timeline's eye.
+
 #### Animate a crossfade
 
 Open [Timeline-Crossfade.uv](examples/Timeline-Crossfade.uv) to see **Orbit** fade into **Sway** and back again. To set up your own blend, select the Merge Timeline node and enable its eye.

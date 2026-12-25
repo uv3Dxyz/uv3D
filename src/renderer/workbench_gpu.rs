@@ -1529,27 +1529,30 @@ fn merge_timeline_capture() {
         unreachable!()
     };
     assert_eq!(t.rotation, [40., 0., 102.]);
-    for pass in 0..5 {
-        let output = ctx.run_ui(
-            egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(WIDTH as f32, HEIGHT as f32),
-                )),
-                ..Default::default()
-            },
-            |ui| app.ui(ui, &mut eframe::Frame::_new_kittest()),
-        );
-        let img = readback(&state, &ctx, output);
-        if pass == 4 {
-            img.save("target/Merge-Timeline.png").unwrap();
+    let capture = |app: &mut Studio, name: &str| {
+        for pass in 0..5 {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(WIDTH as f32, HEIGHT as f32),
+                    )),
+                    ..Default::default()
+                },
+                |ui| app.ui(ui, &mut eframe::Frame::_new_kittest()),
+            );
+            let img = readback(&state, &ctx, output);
+            if pass == 4 {
+                img.save(format!("target/{name}.png")).unwrap();
+            }
         }
-    }
-    let path = std::path::Path::new("target/Merge-Timeline.uv");
-    app.write_project_copy(path).unwrap();
-    let saved = Studio::read_project(path).unwrap();
-    assert_eq!(saved.graph, app.graph);
-    assert_eq!(saved.graph.timeline.editing_id(), Some(sway));
+        let path = std::path::PathBuf::from(format!("target/{name}.uv"));
+        app.write_project_copy(&path).unwrap();
+        let saved = Studio::read_project(&path).unwrap();
+        assert_eq!(saved.graph, app.graph);
+        assert_eq!(saved.graph.timeline.editing_id(), Some(sway));
+    };
+    capture(&mut app, "Merge-Timeline");
 
     // Keep the original static merge example, and demonstrate a complete
     // crossfade on the same pair of source animations.
@@ -1567,23 +1570,18 @@ fn merge_timeline_capture() {
         unreachable!()
     };
     assert_eq!(t.rotation, [20., 0., 51.]);
-    for pass in 0..3 {
-        let output = ctx.run_ui(
-            egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(WIDTH as f32, HEIGHT as f32),
-                )),
-                ..Default::default()
-            },
-            |ui| app.ui(ui, &mut eframe::Frame::_new_kittest()),
-        );
-        let img = readback(&state, &ctx, output);
-        if pass == 2 {
-            img.save("target/Timeline-Crossfade.png").unwrap();
-        }
-    }
-    let path = std::path::Path::new("target/Timeline-Crossfade.uv");
-    app.write_project_copy(path).unwrap();
-    assert_eq!(Studio::read_project(path).unwrap().graph, app.graph);
+    capture(&mut app, "Timeline-Crossfade");
+
+    // At project frame 31 the same crossfade now combines frames 61 and 16.
+    let Kind::MergeTimeline(layers) = &mut app.graph.get_mut(merge).unwrap().kind else {
+        unreachable!()
+    };
+    layers[0].timing.scale = 0.5;
+    layers[1].timing.offset = 15;
+    app.graph.refresh_merge(merge);
+    let Kind::Transform(t) = &app.graph.get(2).unwrap().kind else {
+        unreachable!()
+    };
+    assert_eq!(t.rotation, [10., 0., 93.]);
+    capture(&mut app, "Timeline-Retime");
 }

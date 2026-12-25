@@ -55,7 +55,7 @@ pub(crate) struct Buttons {
 impl Buttons {
     pub(crate) fn new(node: &Node, graph: &Graph) -> Self {
         let clock = graph.timeline;
-        let frame = clock.frame;
+        let frame = graph.key_frame(node.id);
         let separate = !node.is_merge() && clock.editing_id() != clock.active_id();
         let states = node
             .keyable()
@@ -97,10 +97,15 @@ impl Buttons {
             destination: if node.is_merge() {
                 Some(node.name.clone())
             } else {
-                clock
-                    .editing_id()
-                    .and_then(|id| graph.get(id))
-                    .map(|n| n.name.clone())
+                clock.editing_id().and_then(|id| graph.get(id)).map(|n| {
+                    if !(MIN..=MAX).contains(&frame) {
+                        format!("{} · outside the keyable frame range", n.name)
+                    } else if frame != clock.frame {
+                        format!("{} · source frame {frame}", n.name)
+                    } else {
+                        n.name.clone()
+                    }
+                })
             },
             ..Default::default()
         }

@@ -3,11 +3,53 @@
 use super::*;
 use std::collections::BTreeMap;
 
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Timing {
+    pub(crate) offset: i32,
+    pub(crate) scale: f64,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Self {
+            offset: 0,
+            scale: 1.,
+        }
+    }
+}
+
+impl Timing {
+    const OFFSET: std::ops::RangeInclusive<i32> = (MIN - MAX)..=(MAX - MIN);
+    const SCALE: std::ops::RangeInclusive<f64> = 0.01..=100.;
+
+    fn identity(&self) -> bool {
+        *self == Self::default()
+    }
+
+    // Frame 1 is project time zero, independent of the playback range.
+    // Apply the offset in project frames, after stretching the source.
+    fn source_frame(self, frame: i32) -> f64 {
+        if self.scale == 1. {
+            return f64::from(frame) - f64::from(self.offset);
+        }
+        let delta = f64::from(frame) - 1. - f64::from(self.offset);
+        let source = 1. + delta / self.scale;
+        // Avoid falling just short of a stepped key at decimal scales.
+        if (source - source.round()).abs() < 1e-9 {
+            source.round()
+        } else {
+            source
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Layer {
     pub(crate) weight: f32,
     pub(super) mute: bool,
     pub(super) solo: bool,
+    #[serde(default, skip_serializing_if = "Timing::identity")]
+    pub(crate) timing: Timing,
 }
 
 impl Default for Layer {
@@ -16,6 +58,7 @@ impl Default for Layer {
             weight: 1.,
             mute: false,
             solo: false,
+            timing: Timing::default(),
         }
     }
 }
@@ -23,6 +66,8 @@ impl Default for Layer {
 impl Layer {
     pub(crate) fn valid(&self) -> bool {
         (-2.0..=2.0).contains(&self.weight)
+            && Timing::OFFSET.contains(&self.timing.offset)
+            && Timing::SCALE.contains(&self.timing.scale)
     }
 }
 
@@ -32,7 +77,14 @@ impl Kind {
     }
 }
 
-pub(super) type Weights = Arc<[(NodeId, f32)]>;
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Contribution {
+    source: NodeId,
+    weight: f32,
+    timing: Timing,
+}
+
+pub(super) type Weights = Arc<[Contribution]>;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Mix {
@@ -48,25 +100,25 @@ impl Mix {
         n: &Node,
         path: &str,
         frame: Option<i32>,
-        weights: Option<&[(NodeId, f32)]>,
+        weights: Option<&[Contribution]>,
     ) -> Option<Value> {
         let base = *self.base.get(path)?;
         let Some(frame) = frame else {
             return Some(base);
         };
         let mut sum = base.map(f64::from);
-        for &(id, weight) in weights.unwrap_or(&self.weights) {
-            if weight == 0. {
+        for input in weights.unwrap_or(&self.weights) {
+            if input.weight == 0. {
                 continue;
             }
             if let Some(track) = n
                 .timeline_tracks
-                .get(&id)
+                .get(&input.source)
                 .and_then(|v| v.iter().find(|t| t.path == path))
             {
-                let sample = track.sample(frame);
+                let sample = track.sample_at(input.timing.source_frame(frame));
                 for i in 0..3 {
-                    sum[i] += (sample[i] as f64 - base[i] as f64) * weight as f64;
+                    sum[i] += (sample[i] as f64 - base[i] as f64) * input.weight as f64;
                 }
             }
         }
@@ -96,7 +148,7 @@ impl Node {
         if self.timeline_tracks.is_empty()
             || !weights
                 .iter()
-                .any(|(id, _)| self.timeline_tracks.contains_key(id))
+                .any(|input| self.timeline_tracks.contains_key(&input.source))
         {
             return;
         }
@@ -105,9 +157,9 @@ impl Node {
             .keyable()
             .into_iter()
             .filter(|c| {
-                weights.iter().any(|(id, _)| {
+                weights.iter().any(|input| {
                     self.timeline_tracks
-                        .get(id)
+                        .get(&input.source)
                         .is_some_and(|tracks| tracks.iter().any(|t| t.path == c.path))
                 })
             })
@@ -126,14 +178,16 @@ impl Node {
         &mut self,
         channel: &mut Channel,
         clock: Timeline,
+        key_frame: i32,
         initial: Value,
         weights: Option<&Weights>,
     ) {
         let Some(weights) = weights else { return };
         let Some(id) = clock.editing_id() else { return };
-        let Some(&(_, weight)) = weights.iter().find(|(source, _)| *source == id) else {
+        let Some(input) = weights.iter().find(|input| input.source == id) else {
             return;
         };
+        let weight = input.weight;
         // Auto Key may introduce an entirely new channel. Capture its pre-edit
         // pose before the next seek sees the edited value as the new base.
         let mix = self.mix.get_or_insert_with(|| {
@@ -154,7 +208,9 @@ impl Node {
             .timeline_tracks
             .get(&id)
             .and_then(|tracks| tracks.iter().find(|t| t.path == channel.path))
-            .map_or(mix.base[&channel.path], |t| t.sample(clock.frame));
+            // Apply the edit to the nearest whole source frame. Inserting
+            // an unchanged property must not bake a subframe into a nearby key.
+            .map_or(mix.base[&channel.path], |t| t.sample(key_frame));
         for ((value, total), current) in channel
             .value
             .iter_mut()
@@ -187,6 +243,36 @@ impl Graph {
             .filter(|n| matches!(n.kind, Kind::MergeTimeline(_)))
     }
 
+    // Recording a viewport or property edit targets the source under the
+    // playhead. Direct curve edits already have explicit source coordinates.
+    pub(super) fn source_key_frame(&self) -> i32 {
+        let frame = self.timeline.frame;
+        let Some(node) = self.active_merge() else {
+            return frame;
+        };
+        let Kind::MergeTimeline(layers) = &node.kind else {
+            return frame;
+        };
+        let Some(source) = self.timeline.editing_id() else {
+            return frame;
+        };
+        node.inputs
+            .iter()
+            .zip(layers)
+            .find(|(id, _)| **id == Some(source))
+            .map_or(frame, |(_, layer)| {
+                layer.timing.source_frame(frame).round() as i32
+            })
+    }
+
+    pub(crate) fn key_frame(&self, id: NodeId) -> i32 {
+        if self.get(id).is_some_and(Node::is_merge) {
+            self.timeline.frame
+        } else {
+            self.source_key_frame()
+        }
+    }
+
     pub(super) fn mix_weights(&self) -> Option<Weights> {
         self.mix_weights_at(None)
     }
@@ -208,19 +294,18 @@ impl Graph {
             .any(|(_, layer)| layer.solo && !layer.mute);
         Some(
             connected
-                .map(|(id, layer)| {
-                    (
-                        id,
-                        if layer.mute || (solo && !layer.solo) {
-                            0.
-                        } else if let Some(frame) = frame
-                            && let Some(track) = n.tracks.iter().find(|t| t.target() == Some(id))
-                        {
-                            track.sample(frame)[0].clamp(-2., 2.)
-                        } else {
-                            layer.weight
-                        },
-                    )
+                .map(|(id, layer)| Contribution {
+                    source: id,
+                    timing: layer.timing,
+                    weight: if layer.mute || (solo && !layer.solo) {
+                        0.
+                    } else if let Some(frame) = frame
+                        && let Some(track) = n.tracks.iter().find(|t| t.target() == Some(id))
+                    {
+                        track.sample(frame)[0].clamp(-2., 2.)
+                    } else {
+                        layer.weight
+                    },
                 })
                 .collect(),
         )
@@ -240,12 +325,39 @@ fn controls(ui: &mut Ui, layer: &mut Layer, source: NodeId, keys: &mut Buttons) 
         .on_hover_text("Preview the solo layers together");
     ui.add_space(21.);
     ui.spacing_mut().slider_width = 88.;
-    let response = ui.add(
-        Slider::new(&mut layer.weight, -2.0..=2.0)
-            .fixed_decimals(2)
-            .text("Weight"),
-    );
+    let response = ui
+        .add(
+            Slider::new(&mut layer.weight, -2.0..=2.0)
+                .fixed_decimals(2)
+                .text("Weight"),
+        )
+        .on_hover_text(
+            "Add this share of the change from the base pose. Negative weights invert the change.",
+        );
     keys.field(ui, &format!("Weight {source}"), response.rect);
+}
+
+fn timing_controls(ui: &mut Ui, timing: &mut Timing, frame: i32) {
+    ui.horizontal_wrapped(|ui| {
+        ui.add_space(15.);
+        ui.label("Offset");
+        ui.add(DragValue::new(&mut timing.offset).range(Timing::OFFSET).suffix(" f"))
+            .on_hover_text("Delay this layer by project frames. Negative values start it earlier.");
+        ui.add_space(4.);
+        ui.label("Time Scale");
+        ui.add(DragValue::new(&mut timing.scale).range(Timing::SCALE)
+            .speed(0.01).min_decimals(2).max_decimals(4).suffix("×"))
+            .on_hover_text("Stretch from frame 1 before applying the offset. 2× doubles the duration. 0.5× plays twice as fast.");
+        ui.add_space(4.);
+        if ui.add_enabled(!timing.identity(), Button::new("Reset Timing"))
+            .on_hover_text("Restore this layer's original timing and keep its weight and keys")
+            .clicked()
+        {
+            *timing = Timing::default();
+        }
+        ui.weak(format!("Source {:.2}", timing.source_frame(frame)))
+            .on_hover_text("Frame sampled from the original timeline. Weight curves follow the project frame.");
+    });
 }
 
 pub(crate) fn merge_controls(ui: &mut Ui, graph: &mut Graph, id: NodeId, keys: &mut Buttons) {
@@ -275,7 +387,6 @@ pub(crate) fn merge_controls(ui: &mut Ui, graph: &mut Graph, id: NodeId, keys: &
                         .clicked();
                     new_layer = ui.button("+ New timeline").clicked();
                 });
-                ui.weak("Layers add changes from the base pose. Negative weights reverse motion.");
                 for (slot, (layer, &input)) in settings.iter_mut().zip(&inputs).enumerate() {
                     ui.push_id(slot, |ui| {
                         ui.separator();
@@ -323,8 +434,11 @@ pub(crate) fn merge_controls(ui: &mut Ui, graph: &mut Graph, id: NodeId, keys: &
                         if selected != input {
                             wire = Some((slot, selected));
                         }
-                        if !wide && let Some(source) = input {
-                            ui.horizontal_wrapped(|ui| controls(ui, layer, source, keys));
+                        if let Some(source) = input {
+                            if !wide {
+                                ui.horizontal_wrapped(|ui| controls(ui, layer, source, keys));
+                            }
+                            timing_controls(ui, &mut layer.timing, graph.timeline.frame);
                         }
                     });
                 }
@@ -339,8 +453,11 @@ pub(crate) fn merge_controls(ui: &mut Ui, graph: &mut Graph, id: NodeId, keys: &
                 // Auto Key must see the edited slider before its downstream
                 // pose changes. A full seek would also undo a manual edit.
                 ui.data_mut(|d| d.insert_temp(Id::unique("edited merge weight"), id));
-            } else {
-                graph.refresh_merge(id);
+            } else if visible {
+                // Refresh the preview without reloading weight curves over
+                // manual slider edits or auto-keying the resulting motion.
+                graph.timeline.revision = graph.timeline.revision.wrapping_add(1);
+                graph.sample_pose();
             }
             ui.ctx().request_repaint();
         }

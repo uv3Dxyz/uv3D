@@ -325,6 +325,52 @@ fn merge_timeline_graph_edits_update_the_composite_only() {
 }
 
 #[test]
+fn merge_timeline_retime_drag_and_reset_are_undoable_without_auto_keying_motion() {
+    let mut h = Harness::new(vec2(1536., 960.));
+    h.studio =
+        Studio::read_project(std::path::Path::new("examples/Timeline-Crossfade.uv")).unwrap();
+    let merge = h.studio.graph.timeline.active_id().unwrap();
+    h.studio.selected = vec![merge];
+    for _ in 0..3 {
+        h.frame(vec![]);
+    }
+    let timing = |h: &Harness, slot: usize| {
+        let Kind::MergeTimeline(layers) = &h.studio.graph.get(merge).unwrap().kind else {
+            unreachable!()
+        };
+        layers[slot].timing
+    };
+    let original = h.studio.graph.get(2).unwrap().timeline_tracks.clone();
+    let weights = h.studio.graph.get(merge).unwrap().tracks.clone();
+    assert_eq!(timing(&h, 1), Default::default());
+    assert_eq!(angle(&h), 20.);
+    h.click(h.label("Loop") - vec2(43., 0.));
+    assert!(h.studio.before_keys().is_some());
+    let at = h.label("Offset") + vec2(45., 0.);
+    h.frame(vec![Event::PointerMoved(at)]);
+    h.drag(PointerButton::Primary, at, at + vec2(12., 0.));
+    let delayed = timing(&h, 1);
+    assert!(delayed.offset > 0);
+    let after_offset = angle(&h);
+    assert!(after_offset < 20.);
+    let at = h.label("1.00");
+    h.frame(vec![Event::PointerMoved(at)]);
+    h.drag(PointerButton::Primary, at, at + vec2(50., 0.));
+    let stretched = timing(&h, 1);
+    assert!(stretched.scale > 1.);
+    assert!(angle(&h) < after_offset);
+    assert_eq!(timing(&h, 0), Default::default());
+    h.click(h.label("Reset Timing"));
+    assert_eq!(timing(&h, 1), Default::default());
+    assert_eq!(angle(&h), 20.);
+    h.key(Key::Z, Modifiers::CTRL);
+    assert_eq!(timing(&h, 1), stretched);
+    assert_eq!(h.studio.graph.get(2).unwrap().timeline_tracks, original);
+    assert_eq!(h.studio.graph.get(merge).unwrap().tracks, weights);
+    h.studio.graph.validate().unwrap();
+}
+
+#[test]
 fn merge_timeline_weight_diamonds_slider_and_shortcuts() {
     let mut h = Harness::new(vec2(1536., 960.));
     let g = &mut h.studio.graph;

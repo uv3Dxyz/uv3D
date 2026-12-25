@@ -147,7 +147,7 @@ impl ChannelRow {
         let Some(y) = y else {
             // I records any unsaved change in the property inspector.
             if app.graph.key_node(self.id.node, Some(&self.id.path), false) {
-                app.select_key(Some(self.id.mark(frame)));
+                app.select_key(Some(self.id.mark(app.graph.key_frame(self.id.node))));
                 app.playback.started = None;
             }
             return;
