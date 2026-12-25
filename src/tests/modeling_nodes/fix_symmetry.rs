@@ -6,20 +6,73 @@ use crate::{
     modeling::{FixSymmetry, SymmetryAxis},
     tests::filters::attribute,
 };
+use std::path::Path;
+
+#[test]
+fn fix_symmetry_matches_known_panel_widths() {
+    // Alternate the offsets so the center and tilt of the X plane stay
+    // fixed. Each side gives an independent target half-width. The neutral
+    // reference averages them before the solver's edge-length refinement.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("panel.obj");
+    let panel = |dominance: Option<f32>| {
+        let mut obj = String::new();
+        let widths = [1., 1.125, 1.125, 1., 0.625];
+        let shifts = [0.0625, -0.0625, -0.0625, 0.0625, 0.];
+        for (row, (width, shift)) in widths.into_iter().zip(shifts).enumerate() {
+            let z = if row == 4 { 0.5 } else { 0. };
+            let x = |side: f32| match dominance {
+                None => side * width + shift,
+                Some(d) => side * (width + shift * d),
+            };
+            obj.push_str(&format!(
+                "v {} {row} {z}\nv 0 {row} {}\nv {} {row} {z}\n",
+                x(-1.),
+                z + 0.25,
+                x(1.)
+            ));
+        }
+        for row in 0..4 {
+            for a in [3 * row + 1, 3 * row + 2] {
+                obj.push_str(&format!("f {a} {} {} {}\n", a + 1, a + 4, a + 3));
+            }
+        }
+        obj
+    };
+    std::fs::write(&path, panel(None)).unwrap();
+    for d in [0, 1, -1] {
+        std::fs::write(
+            path.with_file_name(format!("panel_wrap_{d}.obj")),
+            panel(Some(d as f32)),
+        )
+        .unwrap();
+    }
+    compare_references(&path, false, 0.001);
+}
 
 // Supply a base OBJ and adjacent <stem>_wrap_{0,1,-1}.obj references.
 #[test]
 #[ignore = "requires external OBJ comparison files"]
 fn compare_fix_symmetry_references() {
-    let path = std::path::PathBuf::from(std::env::var_os("UV3D_SYMMETRY_OBJ").unwrap());
+    let path = std::env::var_os("UV3D_SYMMETRY_OBJ")
+        .expect("Set UV3D_SYMMETRY_OBJ to the base OBJ beside the three _wrap_ reference files.");
+    compare_references(
+        Path::new(&path),
+        std::env::var_os("UV3D_G9_REGIONS").is_some(),
+        0.01,
+    );
+}
+
+fn compare_references(path: &Path, check_regions: bool, relative_tolerance: f64) {
     let stem = path.file_stem().unwrap().to_string_lossy();
-    let load = |g: &mut Graph, p: &std::path::Path| {
+    let load = |g: &mut Graph, p: &Path| {
         let id = g.add(Kind::Source(Primitive::Obj(None)), None);
-        g.load_obj(id, p).unwrap();
+        g.load_obj(id, p)
+            .unwrap_or_else(|e| panic!("Failed to load {}. {e}", p.display()));
         id
     };
     let mut g = Graph::empty();
-    let base = load(&mut g, &path);
+    let base = load(&mut g, path);
     let id = fix(&mut g, base, SymmetryAxis::Auto);
     let original = positions(&g, base);
     let mesh = MeshCache::default().update(&g.evaluate_node(base), None);
@@ -38,7 +91,10 @@ fn compare_fix_symmetry_references() {
         let elapsed = start.elapsed();
         assert_eq!(expected.len(), actual.len());
         let target = MeshCache::default().update(&g.evaluate_node(reference), None);
-        assert_eq!(mesh.faces.corners, target.faces.corners);
+        assert!(
+            mesh.faces.iter().eq(target.faces.iter()),
+            "Reference polygon boundaries or vertex order changed at dominance {dominance}"
+        );
         let info = g.models.symmetry_info(id).unwrap();
         assert_eq!(info.pairs * 2 + info.seam, actual.len());
         let axis = [Vec3::X, Vec3::Y, Vec3::Z][info.axis];
@@ -79,7 +135,7 @@ fn compare_fix_symmetry_references() {
         );
         // Compare identical vertex sets across all three poses. The
         // optional G9 references are Y-up and use metres.
-        if std::env::var_os("UV3D_G9_REGIONS").is_some() {
+        if check_regions {
             let neutral = load(&mut g, &path.with_file_name(format!("{stem}_wrap_0.obj")));
             let mut sum = [0.; 3];
             let mut count = [0; 3];
@@ -109,13 +165,13 @@ fn compare_fix_symmetry_references() {
             assert!(rms * 1000. < whole_mesh);
             assert!(errors.iter().zip(limits).all(|(&v, bound)| v < bound));
         }
-        assert!(rms < extent * 0.01);
+        assert!(rms < extent * relative_tolerance);
         assert!((gap as f64) < extent * 1e-5);
         if dominance == 0 && info.axis == 0 {
             // Repeat on the same body with detached facial geometry added.
             // Its presence must not change any vertex of the body.
             let mut g = Graph::empty();
-            let base = load(&mut g, &path);
+            let base = load(&mut g, path);
             let (obj, mates) = detached_parts("");
             let parts = imported(&mut g, &obj);
             let height = max.y - min.y;

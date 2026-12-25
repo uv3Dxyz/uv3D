@@ -1385,4 +1385,6 @@ cargo test --locked
 cargo build --locked --release
 ```
 
-For timing measurements and the two optional live GPU checks, see [Performance measurements](PERFORMANCE.md). The optional symmetry comparison also needs a base OBJ at `UV3D_SYMMETRY_OBJ` and matching `_wrap_0.obj`, `_wrap_1.obj` and `_wrap_-1.obj` reference files.
+For timing measurements and the four optional live GPU checks on Windows, see [Performance measurements](PERFORMANCE.md#live-vulkan-gpu-measurements).
+
+The standard tests compare Fix Symmetry with a generated panel of known widths. To compare your own reference meshes, set `UV3D_SYMMETRY_OBJ` to the base OBJ and run `cargo test --locked --release compare_fix_symmetry_references -- --ignored --nocapture`. For a base named `mesh.obj`, place `mesh_wrap_0.obj`, `mesh_wrap_1.obj` and `mesh_wrap_-1.obj` beside it. These files represent average, positive and negative dominance, respectively. All four files must use the same vertex order and polygon boundaries.

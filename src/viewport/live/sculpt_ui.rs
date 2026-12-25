@@ -94,6 +94,10 @@ impl eframe::App for GalleryCheck {
 #[test]
 #[ignore = "opens the sculpt brush gallery in a live Vulkan window"]
 fn live_sculpt_gallery() {
+    run_live(run_gallery);
+}
+
+fn run_gallery() {
     let mut setup = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
     setup.instance_descriptor.backends = Backends::VULKAN;
     crate::renderer::configure_buffers(&mut setup);

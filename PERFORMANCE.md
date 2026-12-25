@@ -273,14 +273,15 @@ Changing Slide took 21.767 ms with a full ring and mesh rebuild on each change. 
 
 ## Live Vulkan GPU measurements
 
-On Windows, run these opt-in tests with a Vulkan adapter that supports timestamps inside render passes. Each test opens a temporary window and closes it after reading the results.
+On Windows, run all four live tests together with a Vulkan adapter. Each test opens a temporary window and closes it after reading the results. The viewport benchmark needs timestamps inside render passes and the large sculpt test uses several GB of RAM.
 
 ```sh
-cargo test --locked --release live_vulkan_viewport -- --ignored --nocapture --test-threads=1
-cargo test --locked --release live_uv_checker -- --ignored --nocapture --test-threads=1
+cargo test --locked --release --bin uv3d -- viewport::live:: --ignored --nocapture --test-threads=1
 ```
 
-The first test orbits three torus knots totaling 98,304 quads in an 1180 × 806 viewport with 4× MSAA and VSync off. The hardware was an NVIDIA GeForce RTX 4090 on driver 621.24. Timestamps bracket the viewport callback inside the running egui render pass. They exclude CPU work, buffer uploads, the rest of the interface and presentation.
+To run one test, replace `viewport::live::` with `live_vulkan_viewport`, `live_uv_checker`, `live_sculpt_gallery` or `live_sculpt_millions`.
+
+The viewport benchmark orbits three torus knots totaling 98,304 quads in an 1180 × 806 viewport with 4× MSAA and VSync off. The hardware was an NVIDIA GeForce RTX 4090 on driver 621.24. Timestamps bracket the viewport callback inside the running egui render pass. They exclude CPU work, buffer uploads, the rest of the interface and presentation.
 
 Each mode runs for 120 frames with the first 24 excluded. Results below are the median of three run medians. GPU clocks and other workloads can affect these numbers.
 
@@ -296,7 +297,7 @@ Each mode runs for 120 frames with the first 24 excluded. Results below are the 
 
 The final phase changes 128 adjacent vertex weights each frame. Skipping unchanged 4 KiB blocks at each end of the buffer reduced the vertex transfer from 4.5 MiB to 8 KiB in this case. Median frame intervals stayed near 1.05 ms. Scattered changes can still span most of the buffer.
 
-After timing, the first test reads pixels from the rendered window to verify that an orthographic close-up shows the front cube and a selected vertex-only object, and that a second viewport renders its own scene. The second test checks pixels from the checker texture and UV overlay. The regular test suite also validates the shader and its buffer layouts without a GPU.
+After timing, the viewport test reads pixels to check orthographic occlusion, a selected vertex-only object, spline overlays and independent viewport rendering. The UV test checks the checker texture and UV overlay. The sculpt gallery test checks the material preview, reference overlay and brush picker. The large sculpt test measures strokes on 2,102,500 vertices. The regular test suite also validates the shader and its buffer layouts without a GPU.
 
 ## Interactive Vulkan viewport
 

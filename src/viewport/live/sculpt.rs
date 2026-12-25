@@ -144,6 +144,10 @@ impl eframe::App for SculptCheck {
 #[test]
 #[ignore = "opens a live Vulkan window, needs several GB of RAM"]
 fn live_sculpt_millions() {
+    run_live(run_sculpt);
+}
+
+fn run_sculpt() {
     let mut setup = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
     setup.instance_descriptor.backends = Backends::VULKAN;
     setup.power_preference = PowerPreference::HighPerformance;

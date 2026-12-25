@@ -19,6 +19,28 @@ mod sculpt;
 mod sculpt_ui;
 mod uv;
 
+// winit permits one event loop per process and eframe reuses it per thread.
+// The Rust test harness starts a fresh thread even with --test-threads=1.
+// Run every native window on one worker and propagate failures to its test.
+fn run_live(test: fn()) {
+    use std::sync::{LazyLock, mpsc};
+    type Job = (fn(), mpsc::Sender<std::thread::Result<()>>);
+    static LIVE: LazyLock<mpsc::Sender<Job>> = LazyLock::new(|| {
+        let (send, jobs) = mpsc::channel::<Job>();
+        std::thread::spawn(move || {
+            for (run, done) in jobs {
+                let _ = done.send(std::panic::catch_unwind(run));
+            }
+        });
+        send
+    });
+    let (done, result) = mpsc::channel();
+    LIVE.send((test, done)).unwrap();
+    if let Err(panic) = result.recv().unwrap() {
+        std::panic::resume_unwind(panic);
+    }
+}
+
 const MODES: [&str; 8] = [
     "solid",
     "outline",
@@ -367,6 +389,10 @@ impl eframe::App for Orbit {
 #[test]
 #[ignore = "opens a live Vulkan window and requires GPU timestamp support"]
 fn live_vulkan_viewport() {
+    run_live(run_orbit);
+}
+
+fn run_orbit() {
     let mut setup = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
     setup.instance_descriptor.backends = Backends::VULKAN;
     setup.power_preference = PowerPreference::HighPerformance;

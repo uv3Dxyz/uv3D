@@ -47,6 +47,10 @@ impl eframe::App for UvCheck {
 #[test]
 #[ignore = "opens the UV editor in a live Vulkan window"]
 fn live_uv_checker() {
+    run_live(run_checker);
+}
+
+fn run_checker() {
     let mut setup = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
     setup.instance_descriptor.backends = Backends::VULKAN;
     crate::renderer::configure_buffers(&mut setup);
