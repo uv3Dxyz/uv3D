@@ -2,6 +2,8 @@
 //! to one evaluation (including its viewport preview), never to saved keys.
 use super::*;
 use std::cell::OnceCell;
+mod snap;
+pub(crate) use snap::SnapMode;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Settings {
@@ -267,17 +269,21 @@ impl Graph {
         let target = inverse.transform_point3(target);
         let pole = pole.map(|point| inverse.transform_point3(point));
         let mut joints: Vec<_> = bones.iter().map(|n| poses[&n.id].channels).collect();
-        let mut frame = BoneSpace::default();
-        let mut points = Vec::with_capacity(joints.len() + 1);
-        for &t in &joints {
-            frame = frame.child(t);
-            points.push(frame.matrix.w_axis.truncate());
-        }
-        points.push(frame.matrix.transform_point3(Vec3::Y));
+        let mut points = joint_points(joints.iter().copied());
         if !target.is_finite() || points.iter().any(|p| !p.is_finite()) {
             return;
         }
-        reach(&mut points, target, pole, c.ik);
+        let guide = BendPlane::new(&points, target);
+        // A matched FK pose already solves IK. Preserve its roll, even
+        // for straight limbs and folded or non-planar chains.
+        if points.last().unwrap().distance(target) <= guide.length * 1e-6
+            && guide.bend(&points).is_none_or(|v| {
+                v.abs_diff_eq(guide.direction(Some(v), pole, c.ik.pole_angle), 1e-5)
+            })
+        {
+            return;
+        }
+        reach(&mut points, target, pole, c.ik, guide);
         let mut frame = BoneSpace::default();
         for i in 0..joints.len() {
             let mut t = joints[i];
@@ -330,51 +336,101 @@ impl Graph {
     }
 }
 
+fn joint_points(joints: impl Iterator<Item = Transform>) -> Vec<Vec3> {
+    let mut frame = BoneSpace::default();
+    let mut points = Vec::with_capacity(joints.size_hint().0 + 1);
+    for t in joints {
+        frame = frame.child(t);
+        points.push(frame.matrix.w_axis.truncate());
+    }
+    points.push(frame.matrix.transform_point3(Vec3::Y));
+    points
+}
+
+// Both snapping and solving measure the bend in the parent frame.
+struct BendPlane {
+    start: Vec3,
+    axis: Vec3,
+    length: f32,
+}
+
+impl BendPlane {
+    fn new(points: &[Vec3], target: Vec3) -> Self {
+        let length = points.windows(2).map(|p| p[0].distance(p[1])).sum::<f32>();
+        let start = points[0];
+        let axis = [target, *points.last().unwrap()]
+            .into_iter()
+            .map(|p| p - start)
+            .find(|v| v.length() > length * 1e-6)
+            .and_then(Vec3::try_normalize)
+            .unwrap_or(Vec3::Y);
+        Self {
+            start,
+            axis,
+            length,
+        }
+    }
+
+    fn project(&self, point: Vec3) -> Vec3 {
+        let v = point - self.start;
+        v - self.axis * v.dot(self.axis)
+    }
+
+    fn bend(&self, points: &[Vec3]) -> Option<Vec3> {
+        points[1..points.len() - 1]
+            .iter()
+            .map(|&p| self.project(p))
+            .max_by(|a, b| a.length_squared().total_cmp(&b.length_squared()))
+            .filter(|v| v.length() > self.length * 1e-5)
+            .and_then(|v| v.try_normalize())
+    }
+
+    fn fallback(&self) -> Vec3 {
+        let hint = if self.axis.z.abs() < 0.95 {
+            Vec3::Z
+        } else {
+            Vec3::X
+        };
+        (hint - self.axis * hint.dot(self.axis)).normalize()
+    }
+
+    fn direction(&self, bend: Option<Vec3>, pole: Option<Vec3>, angle: f32) -> Vec3 {
+        let direction = pole
+            .and_then(|p| self.project(p).try_normalize())
+            .or(bend)
+            .unwrap_or_else(|| self.fallback());
+        Quat::from_axis_angle(self.axis, angle.to_radians()) * direction
+    }
+}
+
 // Exact one- and two-segment solutions avoid slow convergence near a
 // straight limb. Longer chains use forward/backward reaching (FABRIK).
-fn reach(points: &mut [Vec3], target: Vec3, pole: Option<Vec3>, settings: Settings) {
+fn reach(
+    points: &mut [Vec3],
+    target: Vec3,
+    pole: Option<Vec3>,
+    settings: Settings,
+    guide: BendPlane,
+) {
     let n = points.len() - 1;
-    let start = points[0];
-    let lengths: Vec<_> = points.windows(2).map(|p| p[0].distance(p[1])).collect();
-    let total: f32 = lengths.iter().sum();
+    let BendPlane {
+        start,
+        axis,
+        length: total,
+    } = guide;
     if total < 1e-8 || !total.is_finite() {
         return;
     }
     let distance = start.distance(target);
-    let axis = (target - start)
-        .try_normalize()
-        .or_else(|| (points[n] - start).try_normalize())
-        .unwrap_or(Vec3::Y);
+    let lengths: Vec<_> = points.windows(2).map(|p| p[0].distance(p[1])).collect();
     if n == 1 || distance >= total {
         for i in 0..n {
             points[i + 1] = points[i] + lengths[i] * axis;
         }
         return;
     }
-    let project = |point: Vec3| {
-        let v = point - start;
-        v - axis * v.dot(axis)
-    };
-    let bend = |points: &[Vec3]| {
-        points[1..n]
-            .iter()
-            .map(|&p| project(p))
-            .max_by(|a, b| a.length_squared().total_cmp(&b.length_squared()))
-            .filter(|v| v.length() > total * 1e-5)
-            .and_then(|v| v.try_normalize())
-    };
-    let pole_direction = pole.map(project).and_then(|p| p.try_normalize());
-    let default = bend(points).unwrap_or_else(|| {
-        let hint = if axis.z.abs() < 0.95 {
-            Vec3::Z
-        } else {
-            Vec3::X
-        };
-        (hint - axis * hint.dot(axis)).normalize()
-    });
-    let angle = settings.pole_angle.to_radians();
-    let direction = Quat::from_axis_angle(axis, angle) * pole_direction.unwrap_or(default);
     if n == 2 {
+        let direction = guide.direction(guide.bend(points), pole, settings.pole_angle);
         let (a, b) = (lengths[0], lengths[1]);
         let d = distance.clamp((a - b).abs(), total);
         let x = if d < 1e-7 {
@@ -389,7 +445,8 @@ fn reach(points: &mut [Vec3], target: Vec3, pole: Option<Vec3>, settings: Settin
     }
     // Seed perfectly straight chains so the iterations can fold toward a
     // collinear target. Never feed last frame's solution back into playback.
-    if bend(points).is_none() {
+    if guide.bend(points).is_none() {
+        let default = guide.fallback();
         for (i, p) in points.iter_mut().enumerate().take(n).skip(1) {
             let phase = std::f32::consts::PI * i as f32 / n as f32;
             *p += default * (0.25 * total * phase.sin());
@@ -410,9 +467,10 @@ fn reach(points: &mut [Vec3], target: Vec3, pole: Option<Vec3>, settings: Settin
             break;
         }
     }
-    if let Some(from) = bend(points) {
-        let twist = pole_direction.map_or(0., |to| axis.dot(from.cross(to)).atan2(from.dot(to)));
-        let rotation = Quat::from_axis_angle(axis, angle + twist);
+    if let Some(from) = guide.bend(points) {
+        let direction = guide.direction(Some(from), pole, settings.pole_angle);
+        let twist = axis.dot(from.cross(direction)).atan2(from.dot(direction));
+        let rotation = Quat::from_axis_angle(axis, twist);
         for p in &mut points[1..n] {
             *p = start + rotation * (*p - start);
         }

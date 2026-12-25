@@ -1151,6 +1151,19 @@ Open [IK.uv](examples/IK.uv) and press **Space**. The forearm follows the moving
 
 IK runs after the ordinary pose constraints and respects **Limit Rotation** on the joints. It changes rotations for display and skinning while preserving the original keys and rest pose. A target beyond the chain's reach makes the limb point toward it without stretching. Joint limits can also prevent the tip from reaching the target.
 
+#### Switching between IK and FK
+
+Select **Inverse Kinematics** or the last Bone in the chain. In **Node Properties**, use the snap buttons to keep the current pose, even midway through a blend.
+
+- **Snap to FK** writes the displayed joint rotations to the bones and sets Influence to **0**. Rotate individual bones to pose the limb.
+- **Snap to IK** moves the target to the last bone's tip, matches the pole to the current bend and sets Influence to **1**. Move the target to pose the limb. With no pole, the current bend becomes the reference and the pole angle resets to zero on a bent chain.
+
+Click for an unkeyed switch. **Shift-click** or enable **Auto Key** to record the switch and its matched channels. uv3D adds a hold key on the preceding source frame when needed. Recording follows the timeline chosen under **Edit**. If another timeline drives the viewport, activate the edited timeline to see the recorded switch. **Ctrl+Z** undoes the switch in one step.
+
+Use one IK constraint per chain. If a link, driver, joint constraint or animation layer prevents the pose from matching, uv3D explains the conflict and leaves the pose and keys unchanged.
+
+Open [IK-FK.uv](examples/IK-FK.uv) to see the arm switch to FK at frame **25**, bend at the elbow and return to IK at frame **49**.
+
 ### Automatic Weights
 
 1. Position the bones inside the mesh in **Edit Mode**. Each bone runs one unit along its local Y axis from its pivot. Custom display meshes only affect how the bones look.

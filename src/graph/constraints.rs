@@ -4,6 +4,7 @@
 use super::*;
 mod ik;
 pub(super) use ik::PoseContext;
+pub(crate) use ik::SnapMode;
 
 #[derive(Clone, Copy)]
 pub(super) enum OrientationSource<'a> {
@@ -311,6 +312,26 @@ fn degrees(rotation: Quat) -> [f32; 3] {
 }
 
 impl Space {
+    fn from_source(
+        owner: &Node,
+        basis: OrientationSource<'_>,
+        poses: &HashMap<NodeId, Pose>,
+    ) -> Self {
+        match basis {
+            OrientationSource::Fixed(q) => Self {
+                parent: owner.bone().then(BoneSpace::default),
+                input: q,
+            },
+            OrientationSource::Pose(parent) => {
+                let world = poses[&parent.id].world;
+                Self {
+                    parent: owner.bone().then_some(world),
+                    input: world.rotation,
+                }
+            }
+        }
+    }
+
     fn pose(self, t: Transform) -> Pose {
         if let Some(parent) = self.parent {
             let world = parent.child(t);
@@ -568,6 +589,17 @@ impl Graph {
         inverse.valid().then_some(inverse)
     }
 
+    fn pose_source(&self, owner: &Node) -> OrientationSource<'_> {
+        if owner.bone() {
+            owner.inputs[0].and_then(|id| self.get(id)).map_or(
+                OrientationSource::Fixed(Quat::IDENTITY),
+                OrientationSource::Pose,
+            )
+        } else {
+            self.orientation_source(owner)
+        }
+    }
+
     fn forward_pose(
         &self,
         node: &Node,
@@ -582,14 +614,7 @@ impl Graph {
             }
             let Some((basis, stack)) = resolved else {
                 let stack = self.stack_nodes(owner.constraint_stack());
-                let basis = if owner.bone() {
-                    owner.inputs[0].and_then(|id| self.get(id)).map_or(
-                        OrientationSource::Fixed(Quat::IDENTITY),
-                        OrientationSource::Pose,
-                    )
-                } else {
-                    self.orientation_source(owner)
-                };
+                let basis = self.pose_source(owner);
                 let resume = pending.len();
                 if let OrientationSource::Pose(input) = basis {
                     pending.push((input, None));
@@ -610,19 +635,7 @@ impl Graph {
                 pending.insert(resume, (owner, Some((basis, stack))));
                 continue;
             };
-            let space = match basis {
-                OrientationSource::Fixed(q) => Space {
-                    parent: owner.bone().then(BoneSpace::default),
-                    input: q,
-                },
-                OrientationSource::Pose(parent) => {
-                    let world = solved[&parent.id].world;
-                    Space {
-                        parent: owner.bone().then_some(world),
-                        input: world.rotation,
-                    }
-                }
-            };
+            let space = Space::from_source(owner, basis, solved);
             let mut t = owner.preview_pose(preview);
             for c in stack {
                 if c.muted || c.ik() {

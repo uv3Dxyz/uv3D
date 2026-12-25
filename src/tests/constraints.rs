@@ -1,5 +1,8 @@
 use super::*;
-use crate::graph::{Constraint, ConstraintKind, ConstraintKind::*, Orientation, TrackAxis};
+use crate::graph::{
+    Constraint, ConstraintKind, ConstraintKind::*, Orientation, SnapMode, TrackAxis,
+};
+mod snapping;
 use glam::{Quat, Vec3};
 
 fn add(g: &mut Graph, kind: ConstraintKind, selected: &[NodeId]) -> NodeId {

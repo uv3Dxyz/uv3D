@@ -534,6 +534,80 @@ impl Graph {
         changed
     }
 
+    // Record a pose switch as one edit. Use the same editing take, retiming
+    // and additive layer conversion as the property editor. Pin the previous
+    // sample so a new switch doesn't interpolate back through earlier frames.
+    // Return the destination ID if it is parked outside the viewport.
+    pub(crate) fn record_snap(
+        &mut self,
+        before: &Graph,
+        channels: &[(NodeId, &str)],
+        explicit: bool,
+    ) -> Result<Option<NodeId>, String> {
+        let clock = self.timeline;
+        if !explicit && (!clock.auto_key || clock.muted()) {
+            return Ok(None);
+        }
+        if clock.muted() {
+            return Err("Activate a timeline before recording a switch.".into());
+        }
+        let frame = self.source_key_frame();
+        if !(MIN..=MAX).contains(&frame) {
+            return Err("The retimed switch falls outside the supported frame range.".into());
+        }
+        let weights = self.mix_weights();
+        for &(id, prefix) in channels {
+            let node = self.get_mut(id).unwrap();
+            let old = before.get(id).unwrap().keyable();
+            for c in node.keyable() {
+                if !c.path.starts_with(prefix) || node.bindings.contains_key(&c.path) {
+                    continue;
+                }
+                let initial = if c.path == "influence" && before.get(id).unwrap().muted {
+                    [0.; 3]
+                } else {
+                    old.iter().find(|p| p.path == c.path).unwrap().value
+                };
+                let path = c.path.clone();
+                let track = node.editor_tracks(clock).iter().find(|t| t.path == path);
+                let hold = (frame > MIN
+                    && clock.frame > clock.start
+                    && track.is_none_or(|t| t.index(frame - 1).is_err()))
+                .then(|| {
+                    let mut value = track.map_or(initial, |t| t.sample(frame - 1));
+                    value[0] = value[0].clamp(*c.range.start(), *c.range.end());
+                    value
+                });
+                node.record(c, clock, frame, initial, weights.as_ref());
+                if let Some(value) = hold {
+                    let track = node
+                        .editor_tracks_mut(clock)
+                        .iter_mut()
+                        .find(|t| t.path == path)
+                        .unwrap();
+                    if track.sample(frame - 1) != value {
+                        track.set(Keyframe {
+                            frame: frame - 1,
+                            value,
+                            interpolation: Interpolation::Constant,
+                            handles: Default::default(),
+                        });
+                    }
+                }
+            }
+        }
+        // The entire switch is already keyed. Suppress the frame's regular
+        // Auto Key pass, which would otherwise record the same changes twice.
+        self.timeline.revision = self.timeline.revision.wrapping_add(1);
+        if weights.is_some() {
+            self.sample_pose();
+            return Ok(None);
+        }
+        Ok(clock
+            .editing_id()
+            .filter(|&id| Some(id) != clock.active_id()))
+    }
+
     fn adjacent_key(&self, forward: bool) -> Option<i32> {
         let frame = self.timeline.frame;
         self.nodes

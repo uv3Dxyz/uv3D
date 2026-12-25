@@ -1244,3 +1244,66 @@ fn merge_timeline_weight_auto_key_does_not_record_mixed_motion() {
     assert_eq!(app.graph.get(2).unwrap().timeline_tracks, original);
     app.graph.validate().unwrap();
 }
+
+#[test]
+fn constraint_ik_auto_key_records_one_switch_on_the_editing_timeline() {
+    use crate::graph::SnapMode;
+    let mut app = Studio::read_project(std::path::Path::new("examples/IK.uv")).unwrap();
+    let ik = app.graph.nodes.iter().find(|n| n.ik()).unwrap().id;
+    let first = app.graph.add(Kind::Timeline, None);
+    let second = app.graph.add(Kind::Timeline, None);
+    app.graph.activate_timeline(Some(first));
+    app.graph.timeline.auto_key = true;
+    app.graph.seek(17);
+    let originals = app.graph.get(2).unwrap().tracks.clone();
+    let snapshot = app.before_keys();
+    assert_eq!(
+        app.graph.snap_ik(ik, SnapMode::Fk, false).unwrap(),
+        Some(second)
+    );
+    app.finish_keys(&Context::default(), snapshot, false);
+    let g = &mut app.graph;
+    assert_eq!(g.get(2).unwrap().tracks, originals);
+    assert!(g.get(ik).unwrap().tracks.is_empty());
+    assert_eq!(g.timeline.editing_id(), Some(second));
+    let track = &g.get(ik).unwrap().editor_tracks(g.timeline)[0];
+    assert_eq!(track.path, "influence");
+    assert_eq!(track.keys.len(), 2);
+    assert_eq!(track.sample(16)[0], 1.);
+    assert_eq!(track.sample(17)[0], 0.);
+    assert_eq!(track.keys[0].interpolation, Interpolation::Constant);
+    g.seek(17);
+    let Kind::Constraint(c) = g.get(ik).unwrap().kind else {
+        unreachable!()
+    };
+    assert_eq!(c.influence, 1.);
+    g.activate_timeline(Some(second));
+    let Kind::Constraint(c) = g.get(ik).unwrap().kind else {
+        unreachable!()
+    };
+    assert_eq!(c.influence, 0.);
+    g.validate().unwrap();
+}
+
+#[test]
+fn constraint_ik_keyed_switch_respects_retiming_and_rejects_an_unreachable_layer_mix() {
+    use crate::graph::SnapMode;
+    let mut g = Studio::read_project(std::path::Path::new("examples/IK.uv"))
+        .unwrap()
+        .graph;
+    let ik = g.nodes.iter().find(|n| n.ik()).unwrap().id;
+    let source = g.add(Kind::Timeline, None);
+    let merged = g.add_from_selection(Kind::MergeTimeline(vec![]), &[source]);
+    retime(&mut g, merged, 0, 2, 2.);
+    g.seek(11);
+    set_layer(&mut g, merged, 0, 0.5, false, false);
+    let old = g.clone();
+    assert!(g.snap_ik(ik, SnapMode::Fk, true).is_err());
+    assert_eq!(g, old);
+    set_layer(&mut g, merged, 0, 1., false, false);
+    g.snap_ik(ik, SnapMode::Fk, true).unwrap();
+    let track = &g.get(ik).unwrap().timeline_tracks[&source][0];
+    assert_eq!(track.keys.last().unwrap().frame, 5);
+    assert_eq!(track.sample(5)[0], 0.);
+    g.validate().unwrap();
+}

@@ -1742,6 +1742,32 @@ fn ik_constraint_capture() {
             "frame {frame}: {hand:?} should reach {goal:?}"
         );
     }
+
+    // Take over the moving hand with FK, bend the forearm, then hand the
+    // arm back to IK. Both switches must survive saving and scrubbing.
+    use crate::graph::SnapMode;
+    let g = &mut saved.graph;
+    let matrices =
+        |g: &crate::Graph| [shoulder, elbow].map(|id| g.bone_space(Some(id), &[]).matrix);
+    g.seek(25);
+    let fk = matrices(g);
+    g.snap_ik(ik, SnapMode::Fk, true).unwrap();
+    g.seek(49);
+    let Kind::Bone(bone) = &mut g.get_mut(elbow).unwrap().kind else {
+        unreachable!()
+    };
+    bone.rotation[0] += 28.;
+    assert!(g.key_node(elbow, Some("rotation_x"), false));
+    let matched = matrices(g);
+    g.snap_ik(ik, SnapMode::Ik, true).unwrap();
+    g.seek(25);
+    let mut switched = save_constraint_example(saved, "IK-FK");
+    for (frame, expected) in [(49, matched), (25, fk)] {
+        switched.graph.seek(frame);
+        for (now, before) in matrices(&switched.graph).into_iter().zip(expected) {
+            assert!(now.abs_diff_eq(before, 1e-4));
+        }
+    }
 }
 
 fn save_constraint_example(mut app: crate::Studio, name: &str) -> crate::Studio {

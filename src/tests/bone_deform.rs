@@ -647,5 +647,12 @@ fn constraint_ik_hidden_end_bone_moves_mesh_weighted_only_to_the_parent() {
     assert_eq!(posed[1..], base[1..]);
     g.toggle_mute(&[ik]);
     assert_eq!(points(&g.evaluate_node(skin)), base);
+    g.toggle_mute(&[ik]);
+    for mode in [crate::graph::SnapMode::Fk, crate::graph::SnapMode::Ik] {
+        g.snap_ik(ik, mode, false).unwrap();
+        for (now, before) in points(&g.evaluate_node(skin)).into_iter().zip(&posed) {
+            close(now, *before);
+        }
+    }
     g.validate().unwrap();
 }

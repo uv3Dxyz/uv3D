@@ -217,6 +217,8 @@ pub fn show(
             if !graph.timeline.muted() {
                 fields.keys=crate::timeline::Buttons::new(current_node,graph);
             }
+            let show_ik = current_node.bone() && !objects.editing(current)
+                && graph.stack_nodes(current_node.constraint_stack()).iter().any(|c| c.ik());
             if current_node.attribute() {
                 let field = property(ui, "Attribute name");
                 let node = graph.get_mut(current).unwrap();
@@ -231,6 +233,10 @@ pub fn show(
                     .desired_width(field.width()))
                     .on_hover_text(hint);
                 if response.changed() { graph.sync_field_name(current); }
+            }
+            // Put switching within reach while posing the end bone.
+            if show_ik {
+                constraints::stack(ui, graph, current, selected);
             }
             let node=graph.get_mut(current).unwrap();
             match &mut node.kind {
@@ -373,7 +379,9 @@ pub fn show(
                     if !edit {
                         pivot_fields(ui, &mut fields);
                     }
-                    constraints::stack(ui,graph,current,selected);
+                    if !show_ik {
+                        constraints::stack(ui,graph,current,selected);
+                    }
                 }
                 Kind::GetAttribute(_) => {
                     section(ui, "Interpolated attributes", |ui| {

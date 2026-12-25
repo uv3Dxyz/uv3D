@@ -1,11 +1,103 @@
 use super::*;
-use crate::graph::{Constraint, ConstraintKind, TrackAxis};
+use crate::graph::{Constraint, ConstraintKind, SnapMode, TrackAxis};
+
+struct Switch {
+    id: NodeId,
+    mode: SnapMode,
+    key: bool,
+    status: Id,
+}
+
+impl Switch {
+    fn apply(self, ui: &Ui, graph: &mut Graph) {
+        let status = match graph.snap_ik(self.id, self.mode, self.key) {
+            Ok(Some(id)) => Some((
+                MUTED,
+                format!(
+                    "Keyed on {}. The viewport is using a different timeline.",
+                    graph.get(id).unwrap().name
+                ),
+            )),
+            Ok(None) => None,
+            Err(message) => Some((PINK, message)),
+        };
+        ui.data_mut(|d| {
+            d.remove::<(Color32, String)>(self.status);
+            if let Some(message) = status {
+                d.insert_temp(self.status, message);
+            }
+        });
+        ui.ctx().request_repaint();
+    }
+}
+
+fn snap_buttons(
+    ui: &mut Ui,
+    node: &crate::graph::Node,
+    influence: f32,
+    action: &mut Option<Switch>,
+) {
+    if node.inputs[1].is_none() {
+        ui.weak("Choose a target to switch between IK and FK.");
+        return;
+    }
+    let status = ui.make_persistent_id(("ik snap", node.id));
+    let amount = if node.muted { 0. } else { influence };
+    ui.horizontal_wrapped(|ui| {
+        let mode = if node.muted {
+            "IK muted".to_owned()
+        } else if amount == 0. {
+            "FK active".to_owned()
+        } else if amount == 1. {
+            "IK active".to_owned()
+        } else {
+            format!("{:.0}% IK", amount * 100.)
+        };
+        ui.colored_label(PURPLE, mode);
+        for (mode, label, active, hint) in [
+            (
+                SnapMode::Fk,
+                "Snap to FK",
+                amount == 0.,
+                "Copy the displayed pose to the bone rotations and set IK influence to zero.",
+            ),
+            (
+                SnapMode::Ik,
+                "Snap to IK",
+                amount == 1.,
+                "Match the target and pole to this pose and enable full IK.",
+            ),
+        ] {
+            let response = ui
+                .add_enabled(!active, Button::new(label))
+                .on_hover_text(format!(
+                    "{hint}\nShift-click to key the switch. Auto Key also records it."
+                ))
+                .on_disabled_hover_text("This mode is already active.");
+            if response.clicked() {
+                *action = Some(Switch {
+                    id: node.id,
+                    mode,
+                    key: ui.input(|i| i.modifiers.shift),
+                    status,
+                });
+            }
+        }
+        if ui.available_width() > 112. {
+            ui.weak("Shift-click to key");
+        }
+    });
+    if let Some((color, message)) = ui.data(|d| d.get_temp::<(Color32, String)>(status)) {
+        ui.colored_label(color, message);
+    }
+}
 
 pub(super) fn stack(ui: &mut Ui, graph: &mut Graph, id: NodeId, selected: &mut Vec<NodeId>) {
     section(ui, "Constraints", |ui| {
         let head = graph.get(id).unwrap().constraint_stack();
         let mut mute = None;
         let mut add = None;
+        let mut switch = None;
         Frame::new()
             .inner_margin(Margin::symmetric(12, 4))
             .show(ui, |ui| {
@@ -30,7 +122,12 @@ pub(super) fn stack(ui: &mut Ui, graph: &mut Graph, id: NodeId, selected: &mut V
                                     ui.weak(format!("{:.0}%", c.influence * 100.));
                                 }
                             }
-                        })
+                        });
+                        if let Kind::Constraint(c) = node.kind
+                            && node.ik()
+                        {
+                            snap_buttons(ui, node, c.influence, &mut switch);
+                        }
                     });
                 }
                 ui.menu_button("+ Add constraint", |ui| {
@@ -47,6 +144,9 @@ pub(super) fn stack(ui: &mut Ui, graph: &mut Graph, id: NodeId, selected: &mut V
             });
         if let Some(node) = mute {
             graph.toggle_mute(&[node]);
+        }
+        if let Some(switch) = switch {
+            switch.apply(ui, graph);
         }
         if let Some(kind) = add {
             let new = graph.add_from_selection(Kind::Constraint(Constraint::new(kind)), selected);
@@ -72,6 +172,7 @@ pub(super) fn show(
     let previous = target;
     let mut pole = node.inputs.get(2).copied().flatten();
     let previous_pole = pole;
+    let mut switch = None;
     let downstream = if node.ik() {
         graph.ik_excluded(id, c.ik.chain_length)
     } else {
@@ -108,6 +209,7 @@ pub(super) fn show(
                 picker(ui, "Target", &mut target, pole, "Choose bone or transform…");
                 if node.ik() {
                     picker(ui, "Pole target", &mut pole, target, "Optional bend guide");
+                    snap_buttons(ui, node, c.influence, &mut switch);
                 }
             }
             if c.kind == ConstraintKind::ChildOf {
@@ -227,5 +329,8 @@ pub(super) fn show(
         } else {
             graph.disconnect(id, 2);
         }
+    }
+    if let Some(switch) = switch {
+        switch.apply(ui, graph);
     }
 }
