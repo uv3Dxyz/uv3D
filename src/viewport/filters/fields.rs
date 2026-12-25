@@ -60,7 +60,9 @@ fn pointwise(node: &Node, output: &Attribute, args: [Value; 2]) -> Value {
             _ => unreachable!(),
         }
     };
-    output.sanitize(if output.data_type.scalar() {
+    // The caller sanitizes the default once. SelectionPart::from_field
+    // handles stored entries as it packs them.
+    if output.data_type.scalar() {
         Value::Number(channel(0))
     } else {
         Value::Channels(
@@ -68,7 +70,7 @@ fn pointwise(node: &Node, output: &Attribute, args: [Value; 2]) -> Value {
                 .map(|i| channel(i) as f32)
                 .collect(),
         )
-    })
+    }
 }
 
 // Where both inputs are absent, the result is the output's default. Merge
@@ -77,20 +79,23 @@ fn overrides<'a>(
     parts: [Option<&'a SelectionPart>; 2],
     defaults: &'a [Value; 2],
 ) -> impl Iterator<Item = (u32, [Value; 2])> + 'a {
-    let mut streams = parts.map(|part| {
-        part.into_iter()
-            .flat_map(SelectionPart::typed_entries)
-            .peekable()
-    });
+    // Compare element indices directly. Peeking into typed iterators would
+    // construct and buffer two full Values for every element.
+    let mut positions = [0; 2];
     std::iter::from_fn(move || {
-        let index = streams
-            .iter_mut()
-            .filter_map(|s| s.peek().map(|p| p.0))
-            .min()?;
+        let next = [0, 1].map(|i| parts[i]?.elements.get(positions[i]).copied());
+        let index = match next {
+            [Some(a), Some(b)] => a.min(b),
+            [Some(i), None] | [None, Some(i)] => i,
+            _ => return None,
+        };
         let values = std::array::from_fn(|i| {
-            streams[i]
-                .next_if(|p| p.0 == index)
-                .map_or_else(|| defaults[i].clone(), |(_, v)| v)
+            if next[i] != Some(index) {
+                return defaults[i].clone();
+            }
+            let slot = positions[i];
+            positions[i] += 1;
+            parts[i].unwrap().at(slot)
         });
         Some((index, values))
     })
@@ -155,7 +160,7 @@ impl Attribute {
                 Kind::SmoothAttribute(_) | Kind::ConvertAttribute(_)
             );
             if local {
-                out.settings.default_value = pointwise(node, &out, defaults.clone());
+                out.settings.default_value = out.sanitize(pointwise(node, &out, defaults.clone()));
             }
             for r in ranges(scene) {
                 let key = &r.part.key;

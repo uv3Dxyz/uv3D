@@ -656,11 +656,35 @@ impl Attribute {
         }
         let mode = self.interpolation();
         if matches!(mode, Nearest | Majority) {
+            // Small neighborhoods are cheaper to scan. For high-valence
+            // vertices and large polygons, total each label's weight once.
+            // Keep the original iteration order below to break ties.
+            #[derive(PartialEq, Eq, Hash)]
+            enum Label<'a> {
+                Number(u64),
+                Text(&'a str),
+            }
+            fn label(v: &Value) -> Label<'_> {
+                match v {
+                    Value::Text(s) => Label::Text(s),
+                    Value::Number(n) => Label::Number(if *n == 0. { 0 } else { n.to_bits() }),
+                    Value::Channels(_) => unreachable!("Majority uses discrete labels"),
+                }
+            }
+            let totals = (mode == Majority && sources.len() > 16).then(|| {
+                let mut weights = ahash::HashMap::default();
+                for (v, w) in sources {
+                    *weights.entry(label(v)).or_insert(0f32) += w;
+                }
+                weights
+            });
             let mut best = f32::NEG_INFINITY;
             let mut selected = first;
             for (v, w) in sources {
                 let score = if mode == Nearest {
                     *w
+                } else if let Some(weights) = &totals {
+                    weights[&label(v)]
                 } else {
                     sources
                         .iter()

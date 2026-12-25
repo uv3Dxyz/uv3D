@@ -17,6 +17,23 @@ cargo test --locked --bin uv3d history_recovers
 cargo test --locked --bin uv3d performance_ -- --ignored --test-threads=1
 ```
 
+## Transform lookup and typed attribute math
+
+These are median CPU times from two Windows release builds on the same PC. The baseline includes the camera and mode changes. The second build indexes Transform connections once per search and merges attribute overrides by element index. Both runs warmed up once and ran the tests serially.
+
+| Operation | Before (ms) | After (ms) | Samples |
+|---|---:|---:|---:|
+| Resolve the output of 800 consecutive Transforms | 0.760 | 0.017 | 101 |
+| Find the last reusable Transform from the middle of that chain | 1.148 | 0.013 | 101 |
+| Evaluate scalar Math on every 100th vertex | 0.056 | 0.043 | 21 |
+| Evaluate scalar Math on all 90,601 vertices | 5.650 | 4.247 | 21 |
+
+The Transform tests measure lookup in an existing graph. The Math tests change a constant operand on a 300 × 300 quad grid. These timings exclude drawing, scene construction and user input. Run the same checks from the repository root.
+
+```sh
+cargo test --locked --release --bin uv3d -- benchmark_transform_stack benchmark_graph_and_branches benchmark_grid benchmark_curve_preview --ignored --nocapture --test-threads=1
+```
+
 ## Scan processing in v0.3.0
 
 The Windows release build processed a synthetic rippled grid of 2,102,500 vertices and 4,199,202 triangles. Each first evaluation below is one CPU wall-clock measurement on this machine. The cached column averages 100 consecutive graph evaluations with unchanged inputs. It measures lookup and shared output reuse, excluding viewport preparation and drawing.

@@ -195,6 +195,27 @@ fn clamp_is_independent_of_display_limits_and_unbounded_math() {
 }
 
 #[test]
+fn majority_interpolation_keeps_weighted_ties_in_input_order() {
+    let (mut g, _, id) = field();
+    for ty in [T::String, T::Integer, T::Boolean] {
+        let mut settings = ty.settings();
+        settings.interpolation = Interpolation::Majority;
+        let a = g.attribute_mut(id).unwrap();
+        a.configure(ty, settings);
+        let [first, second] = if ty == T::String {
+            [Value::Text("Zulu".into()), Value::Text("Alpha".into())]
+        } else {
+            [Value::Number(1.), Value::Number(0.)]
+        };
+        let mut samples = vec![(first.clone(), 32.)];
+        samples.extend(std::iter::repeat_n((second.clone(), 1.), 32));
+        assert_eq!(a.interpolate(&samples), first);
+        samples.push((second.clone(), 0.5));
+        assert_eq!(a.interpolate(&samples), second);
+    }
+}
+
+#[test]
 fn subdivision_respects_continuous_discrete_and_boolean_sampling() {
     let (mut g, mesh, id) = field();
     let sub = g.add(
