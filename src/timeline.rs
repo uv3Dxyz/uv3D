@@ -808,7 +808,7 @@ impl Studio {
             let Some(n) = self.graph.get(id) else {
                 continue;
             };
-            let target = if matches!(n.kind, Kind::Transform(_) | Kind::Bone(_)) {
+            let target = if n.pose_node() || n.camera() {
                 id
             } else if let Some(transform) = self.graph.matching_transform(id, None) {
                 transform.id

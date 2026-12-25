@@ -239,7 +239,7 @@ fn pivot_can_snap_to_a_vertex_of_its_own_mesh() {
     let mut h = cube();
     let id = h.add("Transform");
     mode(&mut h, "Vertex");
-    h.key(Key::Tab, Modifiers::NONE);
+    transforms::toggle_pivot(&mut h);
     h.key(Key::G, Modifiers::NONE);
     h.click(CORNER);
     assert_eq!(result(&h).pivot, [-1., -1., 1.]);

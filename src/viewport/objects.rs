@@ -17,7 +17,7 @@ use crate::{
 };
 use eframe::egui::*;
 use glam::Vec3;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -26,6 +26,15 @@ pub enum Mode {
     Edit,
     Paint,
     Sculpt,
+}
+
+// Show new nodes and their properties immediately, while picking, snapping
+// and proportional falloff continue to use the geometry before the gesture.
+struct Activation {
+    original: Option<Box<Graph>>,
+    selected: Vec<NodeId>,
+    outputs: BTreeMap<NodeId, NodeId>,
+    previous: Vec<(NodeId, Option<Arc<Edit>>, bool)>,
 }
 
 impl Mode {
@@ -58,6 +67,8 @@ pub struct Objects {
     // MeshCache holds a weak reference. Arc::make_mut invalidates the
     // display on edits without copying an otherwise unshared selection.
     pub(super) editing: BTreeMap<NodeId, Arc<Edit>>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pivot_edits: BTreeSet<NodeId>,
     pub brushes: BTreeMap<NodeId, Brush>,
     #[serde(default)]
     pub library: super::sculpt::Library,
@@ -81,6 +92,8 @@ pub struct Objects {
     pub(super) adjustment: Option<Adjustment>,
     #[serde(skip)]
     operation: Option<Operation>,
+    #[serde(skip)]
+    activation: Option<Activation>,
     #[serde(skip)]
     pub(super) bezier: Option<super::bezier::Handle>,
     #[serde(skip)]
@@ -111,6 +124,7 @@ pub struct Objects {
 // temporary selections on each frame. Entering Paint creates a default brush.
 pub struct SavedTools {
     selection: SelectionTools,
+    pivot_edits: BTreeSet<NodeId>,
     settings: Settings,
     snapping: Snapping,
     overlays: [bool; 4],
@@ -130,6 +144,7 @@ impl SavedTools {
     pub fn capture(tools: &Objects) -> Self {
         Self {
             selection: tools.selection,
+            pivot_edits: tools.pivot_edits.clone(),
             settings: tools.settings,
             snapping: tools.snapping,
             overlays: tools.overlays.flags(),
@@ -145,6 +160,7 @@ impl SavedTools {
             && self.library == tools.library
             && self.sculpt_display == tools.sculpt_display
             && self.selection == tools.selection
+            && self.pivot_edits == tools.pivot_edits
             && self.settings == tools.settings
             && self.snapping == tools.snapping
             && self.overlays == tools.overlays.flags()
@@ -195,7 +211,8 @@ impl Objects {
         });
     }
 
-    pub fn end_interaction(&mut self) {
+    pub fn end_interaction(&mut self, graph: &mut Graph, selected: &mut Vec<NodeId>) {
+        self.restore_activation(graph, selected);
         self.cut = None;
         self.modeling = None;
         self.pie = None;
@@ -217,11 +234,7 @@ impl Objects {
             if edit.painting && graph.attribute(id).is_none() {
                 return Err("Paint mode requires an attribute.");
             }
-            if edit.sculpting
-                && !graph
-                    .get(id)
-                    .is_some_and(|n| matches!(n.kind, Kind::Sculpt(_)))
-            {
+            if edit.sculpting && !Mode::available(graph, id).contains(&Mode::Sculpt) {
                 return Err("Sculpt mode requires a Sculpt node.");
             }
             edit.validate()?;
@@ -273,10 +286,30 @@ impl Objects {
         if self.sculpt_cache.is_none() && self.sculpt_build.is_none() {
             self.sculpt_inputs = Default::default();
         }
+        self.pivot_edits
+            .retain(|&id| graph.get(id).is_some_and(|n| n.pose_node()));
         self.editing.retain(|id, edit| {
             let Some(node) = graph.get(*id) else {
                 return false;
             };
+            if node.bone() {
+                // Older projects stored rest editing as Bone Edit Mode.
+                self.pivot_edits.insert(*id);
+                return false;
+            }
+            let mode = if edit.sculpting {
+                Mode::Sculpt
+            } else {
+                Mode::Edit
+            };
+            if !Mode::available(graph, *id).contains(&mode) {
+                return false;
+            }
+            if edit.sculpting
+                && let Some(source) = Mode::source(graph, *id)
+            {
+                self.brushes.entry(source.id).or_default();
+            }
             if let Some(a) = node.kind.attribute_data() {
                 if a.domain != edit.domain {
                     let edit = Arc::make_mut(edit);
@@ -296,6 +329,28 @@ impl Objects {
 
     pub fn editing(&self, id: NodeId) -> bool {
         self.editing.contains_key(&id)
+    }
+
+    pub fn pivot_edit(&self, id: NodeId) -> bool {
+        self.pivot_edits.contains(&id)
+    }
+
+    pub fn toggle_pivot(&mut self, id: NodeId) {
+        if !self.pivot_edits.remove(&id) {
+            self.pivot_edits.insert(id);
+        }
+        self.bezier = None;
+    }
+
+    pub fn inherit_mode(&mut self, source: NodeId, output: NodeId) {
+        if source != output {
+            if let Some(state) = self.editing.get(&source) {
+                self.editing.insert(output, state.clone());
+            } else {
+                self.editing.remove(&output);
+            }
+            self.pivot_edits.remove(&output);
+        }
     }
     pub fn selecting(&self) -> bool {
         self.marquee.is_some()
@@ -354,22 +409,17 @@ impl Objects {
 
     pub fn preview_transform(&self, id: NodeId) -> Option<Transform> {
         let op = self.operation.as_ref()?;
-        let target = op
-            .frame
-            .targets
-            .iter()
-            .find(|t| t.node.as_ref().is_some_and(|node| node.id == id))?;
+        let target = op.frame.targets.iter().find(|t| {
+            t.node.as_ref().is_some_and(|node| node.id == id)
+                || self
+                    .activation
+                    .as_ref()
+                    .is_some_and(|a| a.outputs.get(&t.id) == Some(&id))
+        })?;
         Some(op.for_target(target))
     }
     pub fn domain(&self, id: NodeId) -> Element {
         self.editing.get(&id).map_or(Element::Vertex, |s| s.domain)
-    }
-
-    pub fn toggle(&mut self, id: NodeId) {
-        if self.editing.remove(&id).is_none() {
-            self.editing.insert(id, Arc::default());
-        }
-        self.marquee = None;
     }
 
     pub fn mode(&self, id: NodeId) -> Mode {
@@ -382,12 +432,15 @@ impl Objects {
     }
 
     pub fn set_mode(&mut self, graph: &Graph, id: NodeId, mode: Mode) {
+        if mode != Mode::Object && !Mode::available(graph, id).contains(&mode) {
+            return;
+        }
         self.bezier = None;
+        self.pivot_edits.remove(&id);
         if mode == Mode::Object {
             self.editing.remove(&id);
         } else {
-            // New transforms start in Object Mode. Restore the mask as the
-            // selection when the user explicitly enters pivot editing.
+            // Return to the element selection captured by a masked transform.
             if !self.editing(id)
                 && let Some(node) = graph.get(id)
                 && matches!(node.kind, Kind::Transform(_))
@@ -405,8 +458,10 @@ impl Objects {
             }
             let edit = Arc::make_mut(self.editing.entry(id).or_default());
             edit.sculpting = mode == Mode::Sculpt;
-            if edit.sculpting {
-                self.brushes.entry(id).or_default();
+            if edit.sculpting
+                && let Some(source) = Mode::source(graph, id)
+            {
+                self.brushes.entry(source.id).or_default();
             }
             if let Some(attribute) = graph.attribute(id) {
                 edit.domain = attribute.domain;
@@ -673,6 +728,74 @@ impl Objects {
         }
     }
 
+    pub(super) fn gesture_selection<'a>(&'a self, selected: &'a [NodeId]) -> &'a [NodeId] {
+        self.activation.as_ref().map_or(selected, |a| &a.selected)
+    }
+
+    pub(super) fn gesture_graph<'a>(&'a self, graph: &'a Graph) -> &'a Graph {
+        self.activation
+            .as_ref()
+            .and_then(|a| a.original.as_deref())
+            .unwrap_or(graph)
+    }
+
+    fn restore_activation(&mut self, graph: &mut Graph, selected: &mut Vec<NodeId>) {
+        if let Some(a) = self.activation.take() {
+            if let Some(original) = a.original {
+                *graph = *original;
+            }
+            *selected = a.selected;
+            for (id, edit, pivot) in a.previous {
+                self.editing.remove(&id);
+                if let Some(edit) = edit {
+                    self.editing.insert(id, edit);
+                }
+                if pivot {
+                    self.pivot_edits.insert(id);
+                }
+            }
+        }
+    }
+
+    fn activate(&mut self, graph: &mut Graph, selected: &mut [NodeId], op: &Operation) {
+        let mut a = Activation {
+            original: None,
+            selected: selected.to_vec(),
+            outputs: BTreeMap::new(),
+            previous: Vec::new(),
+        };
+        for target in op.frame.targets.iter().filter(|t| t.influence.is_none()) {
+            let id = target.id;
+            let output = if let Some(node) = target.node {
+                node.id
+            } else {
+                if a.original.is_none() {
+                    let draft = graph.clone();
+                    a.original = Some(Box::new(std::mem::replace(graph, draft)));
+                }
+                let source = graph.transform_output(id);
+                let output = graph.add_transform(source, Transform::default(), op.mask.clone());
+                graph.get_mut(output).unwrap().viewport_transform = true;
+                output
+            };
+            if id != output {
+                a.previous.push((
+                    output,
+                    self.editing.get(&output).cloned(),
+                    self.pivot_edit(output),
+                ));
+                self.inherit_mode(id, output);
+            }
+            a.outputs.insert(id, output);
+        }
+        for slot in selected {
+            if let Some(&output) = a.outputs.get(slot) {
+                *slot = output;
+            }
+        }
+        self.activation = Some(a);
+    }
+
     fn update_operation(
         &mut self,
         starting: bool,
@@ -682,7 +805,7 @@ impl Objects {
         graph: &mut Graph,
         selected: &mut Vec<NodeId>,
     ) {
-        let op = self.operation.as_mut().unwrap();
+        let mut op = self.operation.take().unwrap();
         let keys = crate::keymap::Keymap::current(ctx);
         ctx.input(|i| op.input(&i.events, starting, &mut self.settings.proportional, &keys));
         let cancel = ctx.input(|i| {
@@ -703,7 +826,7 @@ impl Objects {
                     .any(|e| matches!(e, Event::WindowFocused(false)))
             })
         {
-            self.operation = None;
+            self.restore_activation(graph, selected);
             ctx.request_repaint();
             return;
         }
@@ -712,10 +835,12 @@ impl Objects {
             ctx.input(|i| options.resize(&i.events));
         }
         let was_active = op.influence.is_some();
-        op.update_influence(*options, scene, graph, view);
-        if (starting || was_active != op.influence.is_some())
-            && let Some(mask) = &op.mask
-        {
+        op.update_influence(*options, scene, self.gesture_graph(graph), view);
+        let activate = starting || (op.mask.is_some() && was_active != op.influence.is_some());
+        if activate {
+            self.restore_activation(graph, selected);
+        }
+        if activate && let Some(mask) = &op.mask {
             // A soft selection needs its own Float attribute. Restore the
             // original selection's transform if O is toggled off mid-drag.
             let target = &mut op.frame.targets[0];
@@ -729,9 +854,17 @@ impl Objects {
             }
         }
         let snap = self.snapping.effective(ctx.input(|i| i.modifiers.ctrl));
-        op.preview(view, ctx.pointer_interact_pos(), scene, graph, snap);
+        op.preview(
+            view,
+            ctx.pointer_interact_pos(),
+            scene,
+            self.gesture_graph(graph),
+            snap,
+        );
+        if activate && op.bezier.is_none() {
+            self.activate(graph, selected, &op);
+        }
         if confirm && op.valid() {
-            let op = self.operation.take().unwrap();
             if let Some(handle) = op.bezier {
                 if let Err(message) = handle.commit(scene, graph) {
                     self.edit_warning = Some((message, ctx.input(|i| i.time) + 3.));
@@ -739,32 +872,41 @@ impl Objects {
                 ctx.request_repaint();
                 return;
             }
-            let mut outputs = Vec::new();
-            let select_outputs = op.direct_drag && op.influence.is_none();
+            let activation = self.activation.take().unwrap();
+            if let Some(original) = activation.original {
+                // Graph snapshots omit caches. Reuse the live geometry cache
+                // instead of rebuilding upstream modifiers after every move.
+                graph.models = original.models;
+            }
             for target in &op.frame.targets {
                 let id = target.id;
                 let transform = op.for_target(target);
-                if let Some(node) = &target.node {
-                    match &mut graph.get_mut(node.id).unwrap().kind {
-                        Kind::Transform(t) | Kind::Bone(t) => *t = transform,
-                        _ => unreachable!(),
-                    }
-                    if target.influence.is_none() {
-                        outputs.push(id);
-                    }
+                let Some(output) = target
+                    .node
+                    .map(|node| node.id)
+                    .or_else(|| activation.outputs.get(&id).copied())
+                else {
+                    // Proportional neighbors may change as the radius changes.
+                    let source = graph.transform_output(id);
+                    graph.add_transform(source, transform, None);
                     continue;
+                };
+                let node = graph.get_mut(output).unwrap();
+                match &mut node.kind {
+                    Kind::Transform(t) | Kind::Bone(t) => *t = transform,
+                    Kind::Camera(c) => c.transform = transform,
+                    _ => unreachable!(),
                 }
-                let source = graph.transform_output(id);
-                let output = graph.add_transform(source, transform, op.mask.clone());
-                graph.get_mut(output).unwrap().viewport_transform = !select_outputs;
-                if target.influence.is_none() {
-                    outputs.push(output);
+                if target.node.is_none()
+                    && op.influence.is_some()
+                    && let (Some(mask), Some(field)) = (&op.mask, node.inputs[1])
+                {
+                    *graph.attribute_mut(field).unwrap() = mask.clone();
                 }
-            }
-            if select_outputs {
-                *selected = outputs;
             }
             ctx.request_repaint();
+        } else {
+            self.operation = Some(op);
         }
     }
 
@@ -775,6 +917,16 @@ impl Objects {
         edit: bool,
     ) -> Target {
         let (initial, basis, parent, origin, rotation) = match node.kind {
+            Kind::Camera(c) => {
+                let t = c.transform;
+                (
+                    t,
+                    glam::Quat::IDENTITY,
+                    None,
+                    t.translation.into(),
+                    t.rotation(),
+                )
+            }
             Kind::Bone(t) => {
                 let parent = graph.bone_space(node.inputs[0], &[]);
                 let world = parent.child(if edit {
@@ -846,29 +998,27 @@ impl Objects {
         }
         let edit = self.editing.get(&id);
         let mut targets = Vec::new();
+        let pivot_edit = self.pivot_edit(id) && !drag_elements;
         for &owner in selected {
-            if edit.is_some() && owner != id {
+            if (edit.is_some() || pivot_edit) && owner != id {
                 continue;
             }
-            let direct = graph
-                .get(owner)
-                .filter(|n| matches!(n.kind, Kind::Transform(_) | Kind::Bone(_)));
-            let node = if direct.is_some() || edit.is_some() {
-                direct
-            } else {
-                graph.matching_transform(owner, None)
-            };
-            if !drag_elements && let Some(node) = node {
+            if (edit.is_none() || pivot_edit)
+                && let Some(node) = graph
+                    .get(owner)
+                    .filter(|n| n.pose_node() || n.camera())
+                    .or_else(|| graph.matching_transform(owner, None))
+            {
                 // A selected ancestor already carries the child through
                 // this gesture. Applying a second delta would move it twice.
-                if edit.is_none()
+                if !pivot_edit
                     && selected.len() > 1
                     && ((node.bone() && graph.selected_ancestor(node, selected))
                         || (node.id != owner && selected.contains(&node.id)))
                 {
                     continue;
                 }
-                targets.push(Self::node_target(graph, owner, node, edit.is_some()));
+                targets.push(Self::node_target(graph, owner, node, pivot_edit));
                 continue;
             }
             let mut parts = scene.parts.iter().filter(|p| p.owner == owner);
@@ -889,7 +1039,6 @@ impl Objects {
         }
         let active = targets.last()?;
         let local = active.rotation;
-        let pivot_edit = edit.is_some() && active.node.is_some();
         let pivot = if pivot_edit {
             active.origin
         } else if let Some(state) = edit {
@@ -944,14 +1093,10 @@ impl Objects {
             self.draw_knots(p, view, scene, id);
             return;
         }
-        let frame = if !self.busy() {
-            self.frame(
-                graph,
-                scene,
-                selected,
-                false,
-                self.selection.gizmo().unwrap_or(Tool::Move),
-            )
+        let gizmo = self.selection.gizmo();
+        let draw_pivot = selected.last().is_some_and(|&id| self.pivot_edit(id));
+        let frame = if !self.busy() && (gizmo.is_some() || draw_pivot) {
+            self.frame(graph, scene, selected, false, gizmo.unwrap_or(Tool::Move))
         } else {
             None
         };
@@ -960,13 +1105,13 @@ impl Objects {
             (view_id, view),
             frame.as_ref(),
             self.settings.orientation,
-            self.selection.gizmo(),
+            gizmo,
             self.operation.as_ref(),
         );
         if let Some(&id) = selected.last()
             && self.editing(id)
             && graph.is_curve(id)
-            && !matches!(graph.get(id).unwrap().kind, Kind::Transform(_))
+            && !self.pivot_edit(id)
         {
             self.draw_handles(p, view, scene, id);
         }
@@ -980,6 +1125,7 @@ impl Objects {
         scene: &mut Scene,
         graph: &mut Graph,
         selected: &mut Vec<NodeId>,
+        camera: Option<NodeId>,
     ) -> bool {
         let ctx = &response.ctx;
         if let Some(gesture) = &mut self.marquee {
@@ -992,12 +1138,7 @@ impl Objects {
             self.update_operation(false, ctx, view, scene, graph, selected);
             return true;
         }
-        // Bone Edit Mode operates on the rest frame. The display mesh is
-        // only a pick target, never an editable collection of vertices.
-        let edit = selected
-            .last()
-            .copied()
-            .filter(|&id| self.editing(id) && graph.get(id).is_some_and(|n| !n.bone()));
+        let edit = selected.last().copied().filter(|&id| self.editing(id));
         let attribute = edit.filter(|&id| graph.attribute(id).is_some());
         if self.bezier.is_some() && edit.and_then(|id| self.active_bezier(scene, id)).is_none() {
             self.bezier = None;
@@ -1115,7 +1256,14 @@ impl Objects {
                     SelectionCommand::Deselect => state.clear(),
                 }
             } else {
-                command.apply_to_nodes(selected, scene.parts.iter().map(|p| p.owner));
+                command.apply_to_nodes(
+                    selected,
+                    scene
+                        .parts
+                        .iter()
+                        .map(|p| p.owner)
+                        .chain(super::camera::visible(graph, camera).map(|(id, _)| id)),
+                );
             }
             ctx.request_repaint();
             return true;
@@ -1220,9 +1368,7 @@ impl Objects {
             && attribute.is_none()
             && !matches!(active, ViewportTool::Circle | ViewportTool::Lasso)
             && edit.zip(press.or(pointer)).is_some_and(|(id, pos)| {
-                graph.is_curve(id)
-                    && !matches!(graph.get(id).unwrap().kind, Kind::Transform(_))
-                    && self.pick_handle(view, scene, id, pos)
+                graph.is_curve(id) && !self.pivot_edit(id) && self.pick_handle(view, scene, id, pos)
             });
         if tip && !start {
             ctx.request_repaint();
@@ -1249,6 +1395,13 @@ impl Objects {
             self.bezier = None;
             let mesh = self.mesh(scene, edit);
             let mut picker = Picker::new(view, scene, mesh).with_xray(self.selection.xray);
+            if edit.is_none() && self.overlays.enabled {
+                for (id, camera) in super::camera::visible(graph, camera) {
+                    picker
+                        .camera_guides
+                        .extend(super::camera::guide(view, camera).map(|line| (id, line)));
+                }
+            }
             picker.whole_splines = whole;
             let tweak = active == ViewportTool::Tweak;
             let mut region = active == ViewportTool::Circle || (start && !tweak);
@@ -1380,7 +1533,6 @@ impl Objects {
                 });
             let mut op = Operation::new(frame, mask, mesh, self.settings, tool, pos, drag);
             op.bezier = bezier;
-            op.direct_drag = drag && handle.is_none();
             if let Some((_, constraint)) = handle {
                 op.constraint = constraint;
             }

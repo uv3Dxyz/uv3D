@@ -28,6 +28,23 @@ use std::{
     sync::Arc,
 };
 
+// Sculpt offsets live in part-local space. An object transform only changes
+// the model matrix. For a later vertex deformation, work on the source
+// directly so its offsets stay the last layer in the editable mesh.
+pub(super) fn display_node(graph: &Graph, active: NodeId, sculpt: NodeId) -> NodeId {
+    let mut layer = active;
+    while layer != sculpt {
+        let node = graph.get(layer).unwrap();
+        if let Kind::Transform(t) = node.kind
+            && (node.inputs[1].is_some() || t.scale.contains(&0.))
+        {
+            return sculpt;
+        }
+        layer = node.primary_input().unwrap();
+    }
+    active
+}
+
 // Snapshot only the meshes the active brush needs. Clone and CloneProject
 // share the Reference mesh until a separate Clone Source is connected.
 #[derive(Default)]

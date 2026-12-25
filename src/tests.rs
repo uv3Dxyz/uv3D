@@ -13,6 +13,7 @@ mod attributes;
 mod blend_shape;
 mod bone_deform;
 mod bones;
+mod camera;
 mod constraints;
 mod conversion;
 mod curve_primitives;
@@ -628,8 +629,7 @@ fn dragging_cube_vertices_changes_only_the_active_node_and_is_undoable() {
     assert_eq!(h.studio.graph, initial);
     h.key(Key::Y, Modifiers::COMMAND);
     assert_eq!(h.studio.graph.evaluate().parts, scene.parts);
-    assert!(!h.studio.objects.editing(output));
-    h.key(Key::Tab, Modifiers::NONE);
+    assert!(h.studio.objects.editing(output));
     h.key(Key::A, Modifiers::NONE);
     assert_eq!(h.studio.objects.count(), 8);
     h.key(Key::Tab, Modifiers::NONE);
@@ -768,8 +768,13 @@ fn modal_transforms_preview_then_create_an_attribute_and_transform_together() {
         h.key(key, Modifiers::NONE);
         assert!(h.studio.objects.busy());
         h.frame(vec![Event::PointerMoved(to)]);
-        assert_eq!(h.studio.graph, original);
+        let draft = h.studio.graph.transform_output(cube);
+        assert_ne!(draft, cube);
+        assert_eq!(h.studio.selected, [draft]);
+        assert_eq!(h.studio.objects.domain(draft), Element::Face);
+        assert!(h.studio.objects.preview_transform(draft).is_some());
         h.key(Key::Escape, Modifiers::NONE);
+        assert_eq!(h.studio.selected, [cube]);
         assert!(!h.studio.objects.busy());
         assert_eq!(h.studio.graph, original);
         h.frame(vec![Event::PointerMoved(start)]);
@@ -778,9 +783,9 @@ fn modal_transforms_preview_then_create_an_attribute_and_transform_together() {
         assert!(!h.studio.objects.busy());
         let graph = &h.studio.graph;
         assert_eq!(graph.nodes.len(), 3);
-        assert_eq!(h.studio.selected, [cube]);
-        assert!(h.studio.objects.editing(cube));
         let output = graph.transform_output(cube);
+        assert_eq!(h.studio.selected, [output]);
+        assert!(h.studio.objects.editing(cube));
         let node = graph.get(output).unwrap();
         let Kind::Transform(t) = node.kind else {
             panic!()
@@ -807,14 +812,14 @@ fn modal_transforms_preview_then_create_an_attribute_and_transform_together() {
         let mesh = h.studio.objects.mesh(&scene, Some(output));
         assert_ne!(mesh.vertices[4].position, [-1., -1., 1.]);
         assert_eq!(mesh.vertices[6].position, [-1., 1., 1.]);
-        assert!(!h.studio.objects.editing(output));
+        assert!(h.studio.objects.editing(output));
         h.key(Key::Z, Modifiers::COMMAND);
         assert_eq!(h.studio.graph, original);
         assert_eq!(h.studio.selected, [cube]);
         h.key(Key::Y, Modifiers::COMMAND);
-        assert_eq!(h.studio.selected, [cube]);
-        assert!(h.studio.objects.editing(cube));
-        assert_eq!(h.studio.objects.domain(cube), Element::Face);
+        assert_eq!(h.studio.selected, [output]);
+        assert!(h.studio.objects.editing(output));
+        assert_eq!(h.studio.objects.domain(output), Element::Face);
         assert_eq!(h.studio.objects.count(), 1);
         assert_eq!(h.studio.graph.evaluate().parts, scene.parts);
     }
@@ -835,9 +840,9 @@ fn object_shortcuts_reuse_the_unmasked_transform_and_right_click_cancels() {
         h.key(key, Modifiers::NONE);
         h.frame(vec![Event::PointerMoved(pos2(465., 500.))]);
         h.key(Key::Enter, Modifiers::NONE);
-        assert_eq!(h.studio.selected, [cube]);
-        assert!(!h.studio.objects.editing(cube));
         let output = h.studio.graph.transform_output(cube);
+        assert_eq!(h.studio.selected, [output]);
+        assert!(!h.studio.objects.editing(output));
         assert_eq!(*transform.get_or_insert(output), output);
         assert_eq!(
             h.studio.graph.get(output).unwrap().inputs,

@@ -438,15 +438,17 @@ impl Gesture {
                             selected.extend_from_slice(old);
                         }
                     }
-                    let hits = self.picker.objects_in(&self.region);
+                    let mut hits = self.picker.objects_in(&self.region);
                     if self.subtract {
                         selected.retain(|id| !hits.contains(id));
                     } else {
-                        for id in hits {
-                            if !selected.contains(&id) {
-                                selected.push(id);
+                        for id in selected.iter() {
+                            if hits.is_empty() {
+                                break;
                             }
+                            hits.remove(id);
                         }
+                        selected.extend(hits);
                     }
                 }
                 Before::Elements(id, old) => {

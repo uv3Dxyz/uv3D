@@ -278,11 +278,11 @@ impl Studio {
         editor.maximized = self.maximized.is_some();
         let changed_visibility = editor.show(
             ui,
-            area,
-            slot,
+            (area, slot),
             &mut self.graph,
             &mut self.selected,
             &mut self.objects,
+            &self.camera,
         );
         if grid != editor.grid {
             self.editor.grid = editor.grid;
@@ -293,10 +293,11 @@ impl Studio {
         // An explicit visibility choice takes priority over a local edit preview.
         if changed_visibility
             && let Some(&id) = self.selected.last()
-            && self.objects.editing(id)
+            && (self.objects.editing(id) || self.objects.pivot_edit(id))
             && self.graph.get(id).is_some_and(|n| !n.visible)
         {
-            self.objects.toggle(id);
+            self.objects
+                .set_mode(&self.graph, id, crate::viewport::Mode::Object);
         }
     }
 
@@ -467,12 +468,12 @@ impl Studio {
                         let active = self.selected.last().copied();
                         properties::show(
                             &mut child,
-                            rect,
-                            pane.slot,
+                            (rect, pane.slot),
                             &mut self.graph,
                             &mut self.selected,
                             &mut self.objects,
                             &mut self.rename,
+                            &mut self.camera,
                         );
                         if let Some(&id) = self.selected.last()
                             && Some(id) != active

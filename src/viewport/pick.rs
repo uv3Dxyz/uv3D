@@ -25,7 +25,12 @@ impl View {
     }
 
     pub fn screen(&self, world: Vec3) -> Pos2 {
-        let p = self.vp.project_point3(world);
+        let clip = self.vp * world.extend(1.);
+        // A selected camera can be at the eye of this very viewport.
+        if clip.w.abs() < 0.0001 {
+            return self.rect.center();
+        }
+        let p = clip / clip.w;
         self.rect.center() + vec2(p.x, -p.y) * self.rect.size() * 0.5
     }
 
@@ -34,7 +39,11 @@ impl View {
     pub fn axis(&self, pivot: Vec3, basis: Quat, i: usize) -> Vec2 {
         let clip = self.vp * pivot.extend(1.);
         let d = self.vp * (basis * AXES[i]).extend(0.);
-        let tangent = d - clip * (d.w / clip.w);
+        let tangent = if clip.w.abs() < 0.0001 {
+            d
+        } else {
+            d - clip * (d.w / clip.w)
+        };
         vec2(tangent.x, -tangent.y) * self.rect.size() * (self.scale * 0.5)
     }
 
@@ -72,7 +81,13 @@ impl View {
                 }
             }
         };
-        motion * self.scale_at(pivot)
+        let scale = self.scale_at(pivot);
+        motion
+            * if scale.abs() < self.scale * 0.0001 {
+                self.scale
+            } else {
+                scale
+            }
     }
 
     pub fn rotation(&self, pivot: Vec3, basis: Quat, axis: usize, start: Vec2, end: Vec2) -> f32 {
@@ -165,6 +180,7 @@ impl Path {
 }
 
 pub struct Picker {
+    pub(super) camera_guides: Vec<(NodeId, [Pos2; 2])>,
     probe: Option<sculpt::Probe>,
     paths: Vec<Path>,
     loose: Vec<[usize; 2]>,
@@ -290,6 +306,7 @@ impl Picker {
             })
             .collect();
         Self {
+            camera_guides: Vec::new(),
             probe: None,
             paths,
             loose,
@@ -397,6 +414,13 @@ impl Picker {
     }
 
     pub fn object(&self, pos: Pos2) -> Option<NodeId> {
+        for &(id, [a, b]) in &self.camera_guides {
+            let line = b - a;
+            let t = ((pos - a).dot(line) / line.length_sq()).clamp(0., 1.);
+            if pos.distance(a + line * t) <= 5. {
+                return Some(id);
+            }
+        }
         self.path_at(pos, None)
             .map(|p| p.owner)
             .or_else(|| {
@@ -630,6 +654,12 @@ impl Picker {
 
     pub fn objects_in(&self, region: &Region) -> std::collections::BTreeSet<NodeId> {
         let mut hits = std::collections::BTreeSet::new();
+        for &(id, [a, b]) in &self.camera_guides {
+            let steps = (a.distance(b) / 3.).ceil().clamp(1., 2048.) as usize;
+            if (0..=steps).any(|i| region.contains(a.lerp(b, i as f32 / steps as f32))) {
+                hits.insert(id);
+            }
+        }
         let curves: ahash::AHashSet<_> = self.paths.iter().map(|p| p.owner).collect();
         for path in &self.paths {
             if path.intersects(self, region) {

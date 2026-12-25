@@ -85,6 +85,21 @@ fn choose(h: &mut Harness, current: &str, choice: &str) {
     h.frame(vec![Event::PointerMoved(pos2(340., 410.))]);
 }
 
+pub(super) fn toggle_pivot(h: &mut Harness) {
+    let node = h
+        .studio
+        .graph
+        .get(*h.studio.selected.last().unwrap())
+        .unwrap();
+    let label = if node.bone() {
+        "Edit Rest Pose"
+    } else {
+        "Edit Pivot"
+    };
+    h.click(h.label(label));
+    h.frame(vec![Event::PointerMoved(pos2(340., 410.))]);
+}
+
 fn rotated_cube() -> Harness {
     let mut h = cube();
     begin(&mut h, Key::R, Key::Z, false);
@@ -93,13 +108,77 @@ fn rotated_cube() -> Harness {
 }
 
 #[test]
-fn transform_edit_moves_and_rotates_the_pivot_without_a_mesh_selection_or_scale() {
+fn wiring_a_transform_inherits_the_input_mode_and_selection() {
+    let mut h = cube();
+    let cube = h.studio.selected[0];
+    h.key(Key::Tab, Modifiers::NONE);
+    h.key(Key::Num2, Modifiers::NONE);
+    h.key(Key::A, Modifiers::NONE);
+    h.studio.selected.clear();
+    let transform = h.add("Transform");
+    h.frame(vec![Event::PointerMoved(pos2(340., 410.))]);
+    h.key(Key::Tab, Modifiers::NONE);
+    assert!(!h.studio.objects.editing(transform));
+    let dst = h.node(transform);
+    let socket = dst.left_top() + vec2(dst.width() / 3., 0.);
+    h.drag(PointerButton::Primary, h.node(cube).center_bottom(), socket);
+    assert_eq!(
+        h.studio.graph.get(transform).unwrap().primary_input(),
+        Some(cube)
+    );
+    assert!(h.studio.objects.editing(transform));
+    assert_eq!(h.studio.objects.domain(transform), Element::Edge);
+    assert_eq!(h.studio.objects.count(), 12);
+}
+
+#[test]
+fn transform_inherits_edit_selection_and_sculpt_mode_through_a_stack() {
+    use crate::viewport::Mode;
+    let mut h = cube();
+    h.key(Key::Tab, Modifiers::NONE);
+    h.key(Key::Num3, Modifiers::NONE);
+    h.click(pos2(415., 500.));
+    let layer = h.add("Transform");
+    assert_eq!(h.studio.objects.mode(layer), Mode::Edit);
+    assert_eq!(h.studio.objects.domain(layer), Element::Face);
+    assert_eq!(h.studio.objects.count(), 1);
+    h.frame(vec![Event::PointerMoved(pos2(340., 410.))]);
+    begin(&mut h, Key::G, Key::Z, false);
+    number(&mut h, "0.5");
+    let masked = h.studio.selected[0];
+    assert_ne!(masked, layer);
+    assert_eq!(
+        h.studio.graph.get(masked).unwrap().primary_input(),
+        Some(layer)
+    );
+    assert_eq!(result(&h).translation, [0., 0., 0.5]);
+    let sculpt = h.add("Sculpt");
+    h.add("Transform");
+    let last = h.add("Transform");
+    assert_eq!(h.studio.objects.mode(last), Mode::Sculpt);
+    h.frame(vec![Event::PointerMoved(pos2(340., 410.))]);
+    h.key(Key::Tab, Modifiers::NONE);
+    assert_eq!(h.studio.objects.mode(last), Mode::Object);
+    h.key(Key::Tab, Modifiers::NONE);
+    assert_eq!(h.studio.objects.mode(last), Mode::Sculpt);
+    assert!(h.studio.objects.brushes.contains_key(&sculpt));
+    h.studio.objects.validate(&h.studio.graph).unwrap();
+    h.studio.graph.disconnect(last, 0);
+    h.frame(vec![]);
+    h.key(Key::Tab, Modifiers::NONE);
+    assert_eq!(h.studio.objects.mode(last), Mode::Object);
+}
+
+#[test]
+fn pivot_toggle_moves_and_rotates_without_a_mesh_selection_or_scale() {
     let mut h = cube();
     let id = h.add("Transform");
     h.frame(vec![Event::PointerMoved(pos2(340., 410.))]);
     begin(&mut h, Key::G, Key::Y, false);
     number(&mut h, "0.5");
-    h.key(Key::Tab, Modifiers::NONE);
+    toggle_pivot(&mut h);
+    assert!(!h.studio.objects.editing(id));
+    assert!(h.studio.objects.pivot_edit(id));
     h.label("Pivot Location");
     h.label("Pivot Rotation");
     assert_eq!(h.studio.objects.count(), 0);
@@ -131,8 +210,6 @@ fn transform_edit_moves_and_rotates_the_pivot_without_a_mesh_selection_or_scale(
             ..Default::default()
         }
     );
-    h.key(Key::A, Modifiers::NONE);
-    assert_eq!(h.studio.objects.count(), 8);
     h.key(Key::S, Modifiers::NONE);
     assert!(!h.studio.objects.busy());
     assert_eq!(h.studio.graph, rotated);
@@ -140,7 +217,7 @@ fn transform_edit_moves_and_rotates_the_pivot_without_a_mesh_selection_or_scale(
     assert_eq!(h.studio.graph, moved);
     h.key(Key::Y, Modifiers::COMMAND);
     assert_eq!(h.studio.graph, rotated);
-    h.key(Key::Tab, Modifiers::NONE);
+    toggle_pivot(&mut h);
     // Scale along the pivot's rotated X axis, which now points along Y.
     begin(&mut h, Key::S, Key::X, false);
     h.key(Key::X, Modifiers::NONE);
@@ -203,7 +280,7 @@ fn transform_shortcuts_work_through_a_visible_consumer_and_keep_the_node_and_wir
     h.frame(vec![Event::Text("5".into())]);
     h.drag(PointerButton::Secondary, pos2(400., 410.), pos2(400., 410.));
     assert_eq!(h.studio.graph, expected);
-    h.key(Key::Tab, Modifiers::NONE);
+    toggle_pivot(&mut h);
     begin(&mut h, Key::G, Key::X, false);
     number(&mut h, "1");
     expected.get_mut(2).unwrap().kind = Kind::Transform(Transform {
@@ -231,8 +308,8 @@ fn masked_transform_keeps_its_attribute_and_selection_when_editing_the_pivot() {
     h.frame(vec![]);
     let mut expected = h.studio.graph.clone();
     assert!(expected.get(id).unwrap().inputs[1].is_some());
-    assert!(!h.studio.objects.editing(id));
-    h.key(Key::Tab, Modifiers::NONE);
+    assert!(h.studio.objects.editing(id));
+    toggle_pivot(&mut h);
     begin(&mut h, Key::G, Key::Y, false);
     number(&mut h, "2");
     begin(&mut h, Key::R, Key::X, false);
@@ -255,11 +332,11 @@ fn masked_transform_keeps_its_attribute_and_selection_when_editing_the_pivot() {
 }
 
 #[test]
-fn gizmo_drags_in_transform_edit_mode_control_only_the_pivot() {
+fn gizmo_drags_with_edit_pivot_enabled_control_only_the_pivot() {
     let mut h = cube();
     let id = h.add("Transform");
     h.frame(vec![Event::PointerMoved(pos2(340., 410.))]);
-    h.key(Key::Tab, Modifiers::NONE);
+    toggle_pivot(&mut h);
     h.drag(PointerButton::Primary, pos2(548., 535.), pos2(605., 542.));
     let t = result(&h);
     assert!(t.pivot[0] > 0.);

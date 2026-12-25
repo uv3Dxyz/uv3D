@@ -103,8 +103,8 @@ impl Preview {
 impl Viewport {
     fn cycles_camera(&self) -> Camera {
         let (r, u, b) = self.axes();
-        let eye = if self.ortho {
-            self.target + b * (4. * self.distance).max(500.)
+        let eye = if self.orthographic() {
+            self.ortho_origin() + b * (4. * self.view_distance()).max(500.)
         } else {
             self.eye()
         };
@@ -112,12 +112,12 @@ impl Viewport {
             matrix: [
                 r.x, u.x, -b.x, eye.x, r.y, u.y, -b.y, eye.y, r.z, u.z, -b.z, eye.z,
             ],
-            height: if self.ortho {
-                2. * self.distance * (Self::FOV * 0.5).tan()
+            height: if self.orthographic() {
+                self.ortho_height()
             } else {
-                Self::FOV
+                self.fov()
             },
-            ortho: self.ortho,
+            ortho: self.orthographic(),
         }
     }
 

@@ -92,6 +92,7 @@ impl Picker {
         reflection: Mat4,
     ) -> Self {
         Self {
+            camera_guides: vec![],
             paths: vec![],
             loose: vec![],
             whole_splines: false,

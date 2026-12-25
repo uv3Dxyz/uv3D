@@ -126,6 +126,51 @@ macro_rules! settings {
                     );
                 }
             }
+            Kind::Camera(c) => {
+                let _defaults = crate::graph::Camera::default();
+                $field!(Bool, "orthographic", "Orthographic", c.ortho, false);
+                $field!(
+                    Float,
+                    "field_of_view",
+                    "Field of view",
+                    c.fov,
+                    _defaults.fov,
+                    1.,
+                    175.
+                );
+                $field!(
+                    Float,
+                    "ortho_height",
+                    "Ortho height",
+                    c.height,
+                    _defaults.height,
+                    0.001,
+                    1e7
+                );
+                for (i, (axis, _label)) in [("x", "X"), ("y", "Y"), ("z", "Z")].iter().enumerate() {
+                    $field!(
+                        Float,
+                        format!("translation_{axis}"),
+                        format!("Translation {_label}"),
+                        c.transform.translation[i],
+                        _defaults.transform.translation[i]
+                    );
+                    $field!(
+                        Float,
+                        format!("rotation_{axis}"),
+                        format!("Rotation {_label}"),
+                        c.transform.rotation[i],
+                        _defaults.transform.rotation[i]
+                    );
+                    $field!(
+                        Float,
+                        format!("scale_{axis}"),
+                        format!("Scale {_label}"),
+                        c.transform.scale[i],
+                        1.
+                    );
+                }
+            }
             Kind::Transform(t) | Kind::Bone(t) => {
                 for (i, (axis, _label)) in [("x", "X"), ("y", "Y"), ("z", "Z")].iter().enumerate() {
                     $field!(

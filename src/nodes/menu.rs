@@ -103,6 +103,7 @@ pub(super) fn geometry() -> impl Iterator<Item = Kind> {
         Kind::Source(Primitive::Tube(Tube::KNOT)),
         Kind::Source(Primitive::Tube(Tube::TORUS)),
         Kind::Transform(Default::default()),
+        Kind::Camera(Default::default()),
         Kind::Bone(Default::default()),
         Kind::BoneDeform(Default::default()),
         Kind::BlendShape(Default::default()),
@@ -342,7 +343,7 @@ impl NodeMenu {
         let available = (ui.ctx().content_rect().height() - 120.).max(120.);
         let columns = if wide && count > 26 { 2 } else { 1 };
         let rows = count.div_ceil(columns);
-        let step = (available / rows as f32).clamp(22., 30.).floor();
+        let step = (available / rows as f32).clamp(21., 30.).floor();
         let height = (rows as f32 * step - 2.).min(available);
         ScrollArea::vertical()
             .min_scrolled_height(height)

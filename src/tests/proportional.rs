@@ -109,8 +109,8 @@ fn edit_move_resizes_live_and_persists_float_weights_without_changing_selection(
     h.key(Key::O, Modifiers::SHIFT);
     assert!(h.labels.iter().any(|(s, _)| s.starts_with("Sphere")));
     typed(&mut h, "2");
-    assert_eq!(h.studio.selected, [id]);
-    assert_eq!(h.studio.objects.mode(id), Mode::Edit);
+    assert_eq!(h.studio.selected, [h.studio.graph.transform_output(id)]);
+    assert_eq!(h.studio.objects.mode(h.studio.selected[0]), Mode::Edit);
     assert_eq!(h.studio.objects.count(), 1);
     let a = mask(&h);
     assert_eq!(a.data_type, AttributeType::Float);
@@ -236,7 +236,7 @@ fn object_falloff_uses_visible_origins_and_leaves_other_nodes_unselected() {
     h.studio.objects.settings.proportional.radius = 4.;
     begin(&mut h, Key::G, Key::Z, false);
     typed(&mut h, "2");
-    assert_eq!(h.studio.selected, [id]);
+    assert_eq!(h.studio.selected, [h.studio.graph.transform_output(id)]);
     assert_eq!(transforms::result(&h).translation, [0., 0., 2.]);
     for (&node, z) in others.iter().zip([1., 0.]) {
         let Kind::Transform(t) = h.studio.graph.get(node).unwrap().kind else {

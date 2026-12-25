@@ -312,7 +312,7 @@ impl Gizmo {
             p.rect(rect, 6, BAR, Stroke::new(1., LINE), StrokeKind::Inside);
             p.galley(rect.center() - text.size() * 0.5, text, TEXT);
         } else if let Some(frame) = frame
-            && view.scale_at(frame.pivot) > 0.
+            && view.scale_at(frame.pivot) > view.scale * 0.0001
         {
             if frame.pivot_edit {
                 draw_pivot(p, view, frame.pivot, frame.local);

@@ -1,5 +1,6 @@
 mod adaptive;
 mod bezier;
+mod camera;
 mod controls;
 mod cut;
 mod cycles;
@@ -58,6 +59,11 @@ fn modal_cancelled(ctx: &Context) -> bool {
 
 #[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Viewport {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) camera_node: Option<NodeId>,
+    // Resolved only while drawing a pane. Free navigation stays independent.
+    #[serde(skip)]
+    lens: Option<crate::graph::Camera>,
     yaw: f32,
     pitch: f32,
     distance: f32,
@@ -76,6 +82,8 @@ pub struct Viewport {
 impl Default for Viewport {
     fn default() -> Self {
         Self {
+            camera_node: None,
+            lens: None,
             yaw: 0.22,
             pitch: 0.255,
             distance: 9.4,
@@ -109,14 +117,20 @@ impl Viewport {
 
     fn eye(&self) -> Vec3 {
         let back = self.axes().2;
-        if self.ortho {
+        if self.orthographic() {
             back
+        } else if let Some(camera) = self.lens {
+            camera.transform.translation.into()
         } else {
             self.target + back * self.distance
         }
     }
 
     fn axes(&self) -> (Vec3, Vec3, Vec3) {
+        if let Some(camera) = self.lens {
+            let rotation = camera.transform.rotation();
+            return (rotation * Vec3::X, rotation * Vec3::Y, rotation * Vec3::Z);
+        }
         let (sy, cy) = self.yaw.sin_cos();
         let (sp, cp) = self.pitch.sin_cos();
         let back = Vec3::new(sy * cp, -cy * cp, sp);
@@ -136,22 +150,21 @@ impl Viewport {
     fn view(&self, body: Rect) -> View {
         let aspect = body.aspect_ratio();
         let (right, up, back) = self.axes();
-        let far = (self.distance * 4.).max(500.);
-        let (proj, origin) = if self.ortho {
+        let distance = self.view_distance();
+        let far = (distance * 4.).max(500.);
+        let (proj, origin) = if self.orthographic() {
             // Orthographic zoom changes the field width. Center the depth
             // range on the target so zooming in cannot slice through the front.
-            let h = self.distance * (Self::FOV * 0.5).tan();
+            let h = self.ortho_height() * 0.5;
             (
                 Mat4::orthographic_rh(-h * aspect, h * aspect, -h, h, -far, far),
-                self.target,
+                self.ortho_origin(),
             )
         } else {
-            let near = (self.distance * 0.001)
-                .min(0.01)
-                .max(self.distance * 0.00005);
+            let near = (distance * 0.001).min(0.01).max(distance * 0.00005);
             (
-                Mat4::perspective_rh(Self::FOV, aspect, near, far),
-                self.target + back * self.distance,
+                Mat4::perspective_rh(self.fov(), aspect, near, far),
+                self.eye(),
             )
         };
         let view = Mat4::look_to_rh(origin, -back, up);
@@ -165,6 +178,23 @@ impl Viewport {
     }
 
     pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        rect: Rect,
+        slot: u32,
+        graph: &mut Graph,
+        selected: &mut Vec<NodeId>,
+        objects: &mut Objects,
+    ) {
+        self.lens = self.node_camera(graph);
+        if self.lens.is_none() {
+            self.camera_node = None;
+        }
+        self.show_scene(ui, rect, slot, graph, selected, objects);
+        self.lens = None;
+    }
+
+    fn show_scene(
         &mut self,
         ui: &mut Ui,
         rect: Rect,
@@ -239,7 +269,7 @@ impl Viewport {
         {
             if let Some(key) = mode_pie::shortcut(ui) {
                 let modes = Mode::available(graph, id);
-                if !modes.is_empty()
+                if (modes.len() > 1 || graph.attribute(id).is_some())
                     && let Some(pos) = ui.ctx().pointer_interact_pos()
                 {
                     objects.pie = Some(mode_pie::ModePie::new(id, pos, key));
@@ -247,7 +277,7 @@ impl Viewport {
                 }
             } else if objects.mode(id) == Mode::Sculpt
                 || graph.is_curve(id)
-                || graph.get(id).is_some_and(|n| n.bone())
+                || graph.get(id).is_some_and(|n| n.bone() || n.camera())
             {
                 // Topology shortcuts below operate on meshes only.
             } else if Shortcut::LoopCut.take(ui.ctx())
@@ -308,26 +338,30 @@ impl Viewport {
                 "projection",
             )
             .on_hover_text("Camera projection");
-            let color = highlight(p, &projection, false);
-            label(
-                p,
-                projection.rect.left_center() + vec2(8., 0.),
-                match (self.ortho, narrow) {
+            let color = highlight(p, &projection, self.lens.is_some());
+            let at = projection.rect.left_center() + vec2(8., 0.);
+            if let Some(camera) = self.camera_node.and_then(|id| graph.get(id)) {
+                if narrow {
+                    Icon::Camera.draw(p, at + vec2(6., 0.), 14., color);
+                } else {
+                    node_label(p, at, &camera.name, 14., projection_width - 30.);
+                }
+            } else {
+                let name = match (self.ortho, narrow) {
                     (true, true) => "O",
                     (false, true) => "P",
                     (true, false) => "Orthographic",
                     (false, false) => "Perspective",
-                },
-                14.,
-                color,
-            );
+                };
+                label(p, at, name, 14., color);
+            }
             Icon::Down.draw(
                 p,
                 projection.rect.right_center() - vec2(13., 0.),
                 14.,
                 color,
             );
-            Popup::menu(&projection).show(|ui| self.projection_options(ui));
+            Popup::menu(&projection).show(|ui| self.projection_options(ui, graph));
             mode_start = projection.rect.right_top() + vec2(6., 0.);
         }
 
@@ -338,14 +372,18 @@ impl Viewport {
                     .is_some_and(|node| node.kind.attribute_filter())
             })
         });
-        let active = selected.last().copied().filter(|&id| {
-            if objects.selecting_objects() || filter_id.is_some() {
-                return false;
-            }
-            graph
-                .get(id)
-                .is_some_and(|node| node.displayable() || node.kind.attribute_data().is_some())
-        });
+        let active = objects
+            .gesture_selection(selected)
+            .last()
+            .copied()
+            .filter(|&id| {
+                if objects.selecting_objects() || filter_id.is_some() {
+                    return false;
+                }
+                graph
+                    .get(id)
+                    .is_some_and(|node| node.displayable() || node.kind.attribute_data().is_some())
+            });
         let is_attribute = active.is_some_and(|id| graph.attribute(id).is_some());
         let modes = active.map_or(&[][..], |id| Mode::available(graph, id));
         let editable = modes.contains(&Mode::Edit);
@@ -360,6 +398,14 @@ impl Viewport {
                 "Preview",
                 14.,
                 MUTED,
+            );
+        } else if active.is_some() && !editable && !is_attribute {
+            label(
+                p,
+                mode_rect.left_center() + vec2(9., 0.),
+                if narrow { "Object" } else { "Object Mode" },
+                14.,
+                LABEL,
             );
         } else {
             let button = hit(ui, mode_rect, "object mode").on_hover_text(
@@ -436,17 +482,14 @@ impl Viewport {
             objects.set_mode(graph, id, next);
             ui.ctx().request_repaint();
         }
-        let sculpt = active.filter(|_| next == Mode::Sculpt);
+        let sculpt = active
+            .filter(|_| next == Mode::Sculpt)
+            .and_then(|id| Mode::source(graph, id))
+            .map(|n| n.id);
         let edit = active.filter(|&id| editable && sculpt.is_none() && objects.editing(id));
         let attribute = edit.filter(|_| is_attribute);
         let painting = sculpt.is_some() || attribute.is_some() && next == Mode::Paint;
-        let pivot_edit = edit.is_some_and(|id| {
-            matches!(
-                graph.get(id).unwrap().kind,
-                Kind::Transform(_) | Kind::Bone(_)
-            )
-        });
-        let bone_edit = edit.is_some_and(|id| graph.get(id).unwrap().bone());
+        let pivot_edit = active.is_some_and(|id| objects.pivot_edit(id));
         let proportional = filter_id.is_none()
             && sculpt.is_none()
             && attribute.is_none()
@@ -469,17 +512,23 @@ impl Viewport {
             let node = graph.get(id).unwrap();
             (node.visible || edit == Some(id)) && matches!(node.kind, Kind::LoopCut(_))
         });
-        let (mut scene, pending) = graph.models.preview(|| {
+        let input = objects.gesture_graph(graph);
+        let (mut scene, pending) = input.models.preview(|| {
             let scene = if let Some(id) = sculpt {
-                graph.evaluate_node(id)
+                graph.evaluate_node(sculpt::display_node(graph, active.unwrap(), id))
             } else if let Some(pin) = objects.preview_output {
                 graph.attribute_preview(pin)
             } else if let Some(id) = self.texture.solo {
                 graph.evaluate_node(id)
             } else {
-                graph.interaction_scene(edit.or(filter_id), selected.iter().copied(), &[])
+                let preview = edit.or(filter_id).or(active.filter(|_| pivot_edit));
+                input.interaction_scene(
+                    preview,
+                    objects.gesture_selection(selected).iter().copied(),
+                    &[],
+                )
             };
-            (scene, graph.models.preview_incomplete())
+            (scene, input.models.preview_incomplete())
         });
         let expose = !pivot_edit
             && attribute.is_none()
@@ -509,7 +558,7 @@ impl Viewport {
                 .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
                 .show(|ui| {
                     if tiny {
-                        self.projection_options(ui);
+                        self.projection_options(ui, graph);
                         ui.separator();
                     }
                     ui.checkbox(&mut self.grid, "Grid");
@@ -605,6 +654,9 @@ impl Viewport {
         if response.hovered() && ui.is_enabled() {
             let shortcuts = !ui.ctx().egui_wants_keyboard_input();
             ui.input(|i| {
+                if i.smooth_scroll_delta().y != 0. {
+                    self.free_view();
+                }
                 self.distance =
                     (self.distance * (-i.smooth_scroll_delta().y * 0.0025).exp()).clamp(0.001, 1e7);
             });
@@ -628,6 +680,7 @@ impl Viewport {
             frame_requested = true;
         }
         if frame_requested {
+            self.free_view();
             let mesh = objects.mesh(&scene, edit.filter(|_| !painting));
             self.frame(&scene, &mesh, aspect);
         }
@@ -712,7 +765,14 @@ impl Viewport {
             objects.sculpt_interact(&response, &self.view(body), &mut scene, graph, id)
         } else {
             filter_id.is_none()
-                && objects.interact(&response, &self.view(body), &mut scene, graph, selected)
+                && objects.interact(
+                    &response,
+                    &self.view(body),
+                    &mut scene,
+                    graph,
+                    selected,
+                    self.camera_node,
+                )
         };
         if objects.sculpt.is_some()
             && let Some(cache) = &mut objects.sculpt_cache
@@ -722,6 +782,7 @@ impl Viewport {
                 .tick(&scene.parts, &cache.frozen, &cache.live, ui.ctx());
         }
         if !interacting && response.dragged_by(PointerButton::Middle) {
+            self.free_view();
             if ui.input(|i| i.modifiers.shift) {
                 let (right, up, _) = self.axes();
                 self.target += (up * delta.y - right * delta.x)
@@ -733,6 +794,7 @@ impl Viewport {
         }
 
         let p = p.with_clip_rect(body);
+        self.resolve_camera(graph, objects);
         let view = self.view(body);
         let eye = self.eye();
         let overlays = objects.overlays.enabled;
@@ -741,8 +803,8 @@ impl Viewport {
             && (sculpt.is_some() || edit.is_some_and(|id| objects.domain(id) == Element::Vertex))
             && (self.wire || scene.counts().0 <= 128);
         let visible_edit = edit
-            .or(sculpt)
-            .filter(|_| !bone_edit && overlays && (!painting || show_points));
+            .or(active.filter(|_| sculpt.is_some()))
+            .filter(|_| overlays && (!painting || show_points));
         let filtered = filter_id.and_then(|id| graph.evaluated_attribute(id).ok());
         let preview = attribute
             .and_then(|id| graph.attribute(id))
@@ -859,7 +921,7 @@ impl Viewport {
                             || (xray && edit.is_none())
                             || preview.is_some_and(|a| a.domain == Element::Edge)),
                     selected: if overlays && !painting && filter_id.is_none() {
-                        selected
+                        objects.gesture_selection(selected)
                     } else {
                         &[]
                     },
@@ -960,6 +1022,9 @@ impl Viewport {
                         .request_repaint_after(std::time::Duration::from_millis(32));
                 }
             }
+        }
+        if objects.overlays.enabled && !painting && filter_id.is_none() {
+            camera::draw(&p, &view, graph, selected, objects, self.camera_node);
         }
         if owns_tools && filter_id.is_none() && sculpt.is_none() {
             objects.overlay(&p, response.id, &view, &scene, selected, graph);
@@ -1122,7 +1187,10 @@ impl Viewport {
             objects
                 .selection
                 .toolbar(ui, tools + direction * offset, direction, edit.is_some());
-            if expose {
+            let pivot_node = active
+                .and_then(|id| graph.get(id))
+                .filter(|n| n.pose_node());
+            if expose || pivot_node.is_some() {
                 let extra = if direction == Vec2::X
                     && objects.selection.active == selection::ViewportTool::Circle
                 {
@@ -1130,19 +1198,38 @@ impl Viewport {
                 } else {
                     0.
                 };
-                let at = tools + direction * (offset + 142. + extra);
+                let at = tools + direction * (252. + extra);
                 p.rect_filled(Rect::from_center_size(at, vec2(37., 39.)), 7, BAR);
-                if tool(
-                    ui,
-                    at,
-                    Icon::ExposeKnots,
-                    &Shortcut::Expose.tooltip(ui.ctx(), "Expose NURBS knots"),
-                    objects.selection.active == selection::ViewportTool::Expose,
-                )
-                .clicked()
+                if expose
+                    && tool(
+                        ui,
+                        at,
+                        Icon::ExposeKnots,
+                        &Shortcut::Expose.tooltip(ui.ctx(), "Expose NURBS knots"),
+                        objects.selection.active == selection::ViewportTool::Expose,
+                    )
+                    .clicked()
                 {
                     objects.toggle_expose();
                     ui.ctx().request_repaint();
+                }
+                if let Some(node) = pivot_node {
+                    let at = if expose {
+                        let at = at + direction * 40.;
+                        p.rect_filled(Rect::from_center_size(at, vec2(37., 39.)), 7, BAR);
+                        at
+                    } else {
+                        at
+                    };
+                    let hint = if node.bone() {
+                        "Edit Rest Pose · Move or rotate the bone's rest frame"
+                    } else {
+                        "Edit Pivot · Move or rotate the transform's pivot"
+                    };
+                    if tool(ui, at, Icon::Pivot, hint, pivot_edit).clicked() {
+                        objects.toggle_pivot(node.id);
+                        ui.ctx().request_repaint();
+                    }
                 }
             }
             if owns_tools && (!objects.busy() || objects.selecting()) {
@@ -1185,14 +1272,15 @@ impl Viewport {
                     .map_or(node.name.as_str(), |id| graph.field_name(id));
                 let domain = field_domain.map_or(a.domain.name(), |d| d.name());
                 format!("{}   •   {}   •   {count}", name, domain)
-            } else if let Kind::Sculpt(settings) = &node.kind
-                && sculpt.is_some()
+            } else if let Some(source) = sculpt.and_then(|id| graph.get(id))
+                && let Kind::Sculpt(settings) = &source.kind
             {
                 let inactive = settings.inactive_count(&scene.parts);
-                let kind = objects.brushes[&node.id].kind;
+                let kind = objects.brushes[&source.id].kind;
                 if objects.preparing_sculpt() {
                     format!("{}   •   Preparing brush geometry…", node.name)
-                } else if kind.uses_reference(node.inputs[2].is_some()) && node.inputs[1].is_none()
+                } else if kind.uses_reference(source.inputs[2].is_some())
+                    && source.inputs[1].is_none()
                 {
                     format!("{}   •   Connect a Reference mesh", node.name)
                 } else if inactive > 0 {
@@ -1205,28 +1293,32 @@ impl Viewport {
                 } else {
                     format!("{}   •   {} sculpted vertices", node.name, settings.count())
                 }
+            } else if pivot_edit {
+                format!(
+                    "{}   •   {}",
+                    node.name,
+                    if node.bone() {
+                        "Edit Rest Pose"
+                    } else {
+                        "Edit Pivot"
+                    }
+                )
             } else if edit == Some(node.id) {
                 let info = if node.visible {
                     ""
                 } else {
                     "   •   Local preview"
                 };
-                if pivot_edit && objects.count() == 0 {
-                    format!("{}   •   Edit Pivot{info}", node.name)
+                let mode = if graph.is_curve(node.id) {
+                    "Point"
                 } else {
-                    let mode = if pivot_edit {
-                        "Edit Pivot"
-                    } else if graph.is_curve(node.id) {
-                        "Point"
-                    } else {
-                        objects.domain(node.id).name()
-                    };
-                    format!(
-                        "{}   •   {mode}   •   {} selected{info}",
-                        node.name,
-                        objects.count()
-                    )
-                }
+                    objects.domain(node.id).name()
+                };
+                format!(
+                    "{}   •   {mode}   •   {} selected{info}",
+                    node.name,
+                    objects.count()
+                )
             } else {
                 node.name.clone()
             };
@@ -1277,7 +1369,6 @@ impl Viewport {
         }
         if let Some(id) = edit
             && graph.attribute(id).is_none()
-            && !bone_edit
             && !graph.is_curve(id)
         {
             let p = ui.painter();
@@ -1416,11 +1507,6 @@ impl Viewport {
         }
     }
 
-    fn projection_options(&mut self, ui: &mut Ui) {
-        ui.selectable_value(&mut self.ortho, false, "Perspective");
-        ui.selectable_value(&mut self.ortho, true, "Orthographic");
-    }
-
     fn orientation(&mut self, ui: &Ui, p: &Painter, center: Pos2) {
         let (right, up, back) = self.axes();
         let mut axes = [
@@ -1464,6 +1550,7 @@ impl Viewport {
                 BAR,
             );
             if response.clicked() {
+                self.free_view();
                 self.yaw = yaw;
                 self.pitch = pitch;
             }

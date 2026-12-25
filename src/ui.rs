@@ -43,9 +43,10 @@ impl SelectionCommand {
         match self {
             Self::Deselect => selected.clear(),
             Self::Invert => {
-                *selected = candidates.filter(|id| !selected.contains(id)).collect();
-                // Joined parts are emitted together under one visible node.
-                selected.dedup();
+                // Multiple parts may share an owner. Keep encounter order
+                // while excluding both previous selections and duplicates.
+                let mut seen: ahash::AHashSet<_> = selected.drain(..).collect();
+                selected.extend(candidates.filter(|&id| seen.insert(id)));
             }
         }
     }
@@ -233,6 +234,8 @@ pub fn header(ui: &Ui, rect: Rect, icon: Icon, title: &str) -> Rect {
 
 #[derive(Clone, Copy)]
 pub enum Icon {
+    Camera,
+    Pivot,
     Timeline,
     Curves,
     Tweak,
@@ -324,6 +327,17 @@ impl Icon {
             );
         };
         match self {
+            Self::Camera => {
+                rect(-2., 0., 14., 12., 2);
+                path(&[(5., -2.), (10., -6.), (10., 6.), (5., 2.)]);
+            }
+            Self::Pivot => {
+                circle(0., 0., 6.);
+                circle(0., 0., 1.5);
+                for (x, y) in [(1., 0.), (-1., 0.), (0., 1.), (0., -1.)] {
+                    path(&[(x * 5., y * 5.), (x * 10., y * 10.)]);
+                }
+            }
             Self::Curves => {
                 path(&[
                     (-9., 6.),

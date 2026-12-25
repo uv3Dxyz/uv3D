@@ -18,17 +18,19 @@ fn different_selection_adds_a_layer_and_returning_to_the_first_edits_it_in_place
     let first = h.studio.graph.transform_output(source);
     let first_mask = h.studio.graph.get(first).unwrap().inputs[1].unwrap();
     let mask = h.studio.graph.attribute(first_mask).unwrap().clone();
-    assert_eq!(h.studio.selected, [source]);
-    assert_eq!(h.studio.objects.mode(source), Mode::Edit);
+    assert_eq!(h.studio.selected, [first]);
+    assert_eq!(h.studio.objects.mode(first), Mode::Edit);
     h.click(pos2(581., 432.));
     apply(&mut h, Key::G, Key::Z, "0.5");
     let second = h.studio.graph.transform_output(source);
     assert_ne!(first, second);
     assert_eq!(h.studio.graph.get(second).unwrap().inputs[0], Some(first));
     let before = h.studio.graph.clone();
-    h.studio.objects.show_selection(source, &mask);
+    assert_eq!(h.studio.selected, [second]);
+    h.studio.objects.show_selection(second, &mask);
     h.frame(vec![]);
     begin(&mut h, Key::G, Key::X, false);
+    assert_eq!(h.studio.selected, [first]);
     h.frame(vec![Event::Text("0.75".into())]);
     assert_eq!(
         h.studio
@@ -39,6 +41,7 @@ fn different_selection_adds_a_layer_and_returning_to_the_first_edits_it_in_place
         [1., 0., 0.]
     );
     h.key(Key::Escape, Modifiers::NONE);
+    assert_eq!(h.studio.selected, [second]);
     assert_eq!(h.studio.graph, before);
     apply(&mut h, Key::G, Key::X, "0.75");
     assert_eq!(h.studio.graph.nodes.len(), 5);
@@ -53,12 +56,12 @@ fn different_selection_adds_a_layer_and_returning_to_the_first_edits_it_in_place
     assert_eq!(mesh.vertices[4].position, [0., -1., 1.]);
     assert_eq!(mesh.vertices[5].position, [1., -1., 1.5]);
     assert_eq!(h.studio.objects.count(), 1);
-    assert_eq!(h.studio.selected, [source]);
+    assert_eq!(h.studio.selected, [first]);
     h.key(Key::Z, Modifiers::COMMAND);
     assert_eq!(h.studio.graph, before);
     h.key(Key::Y, Modifiers::COMMAND);
-    assert_eq!(h.studio.selected, [source]);
-    assert_eq!(h.studio.objects.mode(source), Mode::Edit);
+    assert_eq!(h.studio.selected, [first]);
+    assert_eq!(h.studio.objects.mode(first), Mode::Edit);
     h.key(Key::E, Modifiers::NONE);
     h.frame(vec![Event::Text("0.25".into())]);
     h.key(Key::Enter, Modifiers::NONE);
@@ -96,7 +99,7 @@ fn manually_connected_transform_matches_exact_domain_and_membership_only() {
         h.studio.graph.get(id).unwrap().inputs,
         [Some(source), Some(field)]
     );
-    assert_eq!(h.studio.selected, [source]);
+    assert_eq!(h.studio.selected, [id]);
     let g = &mut h.studio.graph;
     assert!(g.matching_transform(source, None).is_none());
     mask.domain = Element::Edge;
@@ -111,6 +114,29 @@ fn manually_connected_transform_matches_exact_domain_and_membership_only() {
 }
 
 #[test]
+fn transform_lookup_respects_visibility_forks_and_rewiring() {
+    let mut g = Graph::empty();
+    let source = g.add(Kind::Source(Primitive::CUBE), None);
+    let first = g.add_transform(source, Transform::default(), None);
+    let second = g.add_transform(first, Transform::default(), None);
+    let last = g.add_transform(second, Transform::default(), None);
+    assert_eq!(g.transform_output(source), last);
+    assert_eq!(g.matching_transform(first, None).unwrap().id, last);
+    g.get_mut(second).unwrap().visible = true;
+    assert_eq!(g.transform_output(source), second);
+    assert_eq!(g.matching_transform(first, None).unwrap().id, second);
+    g.get_mut(second).unwrap().visible = false;
+    let fork = g.add(Kind::Transform(Transform::default()), None);
+    assert!(g.connect(first, fork, 0));
+    assert_eq!(g.transform_output(source), first);
+    assert_eq!(g.matching_transform(source, None).unwrap().id, first);
+    assert_eq!(g.transform_output(second), last);
+    g.disconnect(fork, 0);
+    assert_eq!(g.transform_output(source), last);
+    g.validate().unwrap();
+}
+
+#[test]
 fn multiple_objects_keep_their_order_and_reuse_their_own_transforms() {
     let mut h = cube();
     let first = h.studio.selected[0];
@@ -119,7 +145,8 @@ fn multiple_objects_keep_their_order_and_reuse_their_own_transforms() {
     h.frame(vec![Event::PointerMoved(pos2(340., 410.))]);
     apply(&mut h, Key::G, Key::X, "2");
     apply(&mut h, Key::G, Key::X, "3");
-    assert_eq!(h.studio.selected, [other, first]);
+    let outputs = [other, first].map(|id| h.studio.graph.transform_output(id));
+    assert_eq!(h.studio.selected, outputs);
     assert_eq!(h.studio.graph.nodes.len(), 4);
     let scene = h.studio.graph.evaluate();
     assert_eq!(scene.parts.len(), 2);
@@ -130,7 +157,7 @@ fn multiple_objects_keep_their_order_and_reuse_their_own_transforms() {
     h.key(Key::Z, Modifiers::COMMAND);
     assert_eq!(h.studio.graph.nodes.len(), 2);
     h.key(Key::Y, Modifiers::COMMAND);
-    assert_eq!(h.studio.selected, [other, first]);
+    assert_eq!(h.studio.selected, outputs);
     assert_eq!(h.studio.graph.nodes.len(), 4);
 }
 
@@ -146,7 +173,7 @@ fn saved_mask_and_active_selection_can_be_reused_after_loading() {
     h.studio.save_project(&file).unwrap();
     h.studio.load_project(&file).unwrap();
     h.frame(vec![Event::PointerMoved(pos2(340., 410.))]);
-    assert_eq!(h.studio.selected, [source]);
+    assert_eq!(h.studio.selected, [h.studio.graph.transform_output(source)]);
     assert_eq!(h.studio.objects.count(), 8);
     apply(&mut h, Key::G, Key::X, "2");
     assert_eq!(h.studio.graph.nodes.len(), 3);

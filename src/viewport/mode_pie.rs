@@ -3,12 +3,23 @@ use crate::keymap::Action as Shortcut;
 use std::f32::consts::PI;
 
 impl Mode {
+    // Transforms preserve the geometry type, including a Sculpt input's tools.
+    pub(super) fn source(graph: &Graph, id: NodeId) -> Option<&crate::graph::Node> {
+        let mut node = graph.get(id)?;
+        while let Kind::Transform(_) | Kind::Reroute = node.kind {
+            node = graph.get(node.primary_input()?)?;
+        }
+        Some(node)
+    }
+
     // The dropdown and the pie must agree about attribute connectivity.
     pub(super) fn available(graph: &Graph, id: NodeId) -> &'static [Self] {
-        let Some(node) = graph.get(id) else {
-            return &[];
+        let Some(node) = Self::source(graph, id) else {
+            return &[Self::Object];
         };
-        if matches!(node.kind, Kind::Sculpt(_)) {
+        if node.bone() || node.camera() {
+            &[Self::Object]
+        } else if matches!(node.kind, Kind::Sculpt(_)) {
             &[Self::Object, Self::Edit, Self::Sculpt]
         } else if node.displayable() {
             &[Self::Object, Self::Edit]

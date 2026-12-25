@@ -313,7 +313,7 @@ fn both_viewports_pick_their_own_gizmos_and_keep_modal_input() {
     let left = h.rect("orbit");
     let right = copy_rect(&h, "orbit", 1);
     h.frame(vec![Event::PointerMoved(left.center())]);
-    h.key(Key::Tab, Modifiers::NONE);
+    transforms::toggle_pivot(&mut h);
     for (slot, rect) in [(0, left), (1, right)] {
         let axis = rect.center() + vec2(81.5, 44.5);
         h.drag(PointerButton::Primary, axis, axis + vec2(57., 7.));

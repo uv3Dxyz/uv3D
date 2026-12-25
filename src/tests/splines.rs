@@ -358,11 +358,11 @@ fn moving_a_curve_control_builds_a_point_mask_while_mesh_hotkeys_stay_inactive()
     transforms::begin(&mut h, Key::G, Key::Z, false);
     h.frame(vec![Event::Text("2".into())]);
     h.key(Key::Enter, Modifiers::NONE);
-    assert_eq!(h.studio.selected, [group]);
-    assert_eq!(h.studio.objects.mode(group), Mode::Edit);
     let result = h.studio.graph.transform_output(group);
+    assert_eq!(h.studio.selected, [result]);
+    assert_eq!(h.studio.objects.mode(group), Mode::Edit);
     assert!(h.studio.graph.is_curve(result));
-    assert_eq!(h.studio.objects.mode(result), Mode::Object);
+    assert_eq!(h.studio.objects.mode(result), Mode::Edit);
     let transform = h.studio.graph.get(result).unwrap();
     assert!(matches!(transform.kind, Kind::Transform(_)));
     let mask = transform.inputs[1].unwrap();
@@ -382,6 +382,6 @@ fn moving_a_curve_control_builds_a_point_mask_while_mesh_hotkeys_stay_inactive()
     assert_eq!(h.studio.graph.nodes.len(), count);
     assert_eq!(h.studio.graph.transform_output(group), result);
     assert_eq!(transforms::result(&h).translation, [0., 0., 3.]);
-    assert_eq!(h.studio.selected, [group]);
-    assert_eq!(h.studio.objects.mode(group), Mode::Edit);
+    assert_eq!(h.studio.selected, [result]);
+    assert_eq!(h.studio.objects.mode(result), Mode::Edit);
 }

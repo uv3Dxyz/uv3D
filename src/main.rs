@@ -171,32 +171,55 @@ impl Studio {
                     .filter(|node| self.graph.get(node.id).is_none())
                     .map(|node| node.id)
                     .collect();
-                let keep_selection = redo
-                    && restored
-                        .iter()
-                        .any(|&id| graph.get(id).is_some_and(|n| n.viewport_transform));
-                if !restored.is_empty() && !keep_selection {
+                let viewport_layers: Vec<_> = restored
+                    .iter()
+                    .copied()
+                    .filter(|&id| graph.get(id).is_some_and(|n| n.viewport_transform))
+                    .collect();
+                if redo && !viewport_layers.is_empty() {
+                    for id in &mut self.selected {
+                        let source = self.graph.transform_output(*id);
+                        if let Some(&output) = viewport_layers.iter().find(|&&layer| {
+                            graph.get(layer).unwrap().primary_input() == Some(source)
+                        }) {
+                            self.objects.inherit_mode(*id, output);
+                            *id = output;
+                        }
+                    }
+                } else if !restored.is_empty() {
                     self.selected = restored;
+                    if let Some(&id) = self.selected.last()
+                        && let Some(n) = graph.get(id)
+                        && matches!(n.kind, graph::Kind::Transform(_))
+                        && let Some(parent) = n.primary_input()
+                    {
+                        self.objects.inherit_mode(parent, id);
+                    }
                     if let Some(&id) = self.selected.last()
                         && let Some(n) = graph.get(id)
                         && n.kind.masked_modifier()
                         && let [Some(parent), Some(mask)] = n.inputs.as_slice()
                         && self.selected.contains(mask)
                     {
-                        if matches!(n.kind, graph::Kind::Transform(_) | graph::Kind::MeshToCurve) {
+                        if matches!(n.kind, graph::Kind::MeshToCurve) {
                             self.objects.set_mode(graph, id, viewport::Mode::Object);
-                        } else if self.objects.editing(*parent) {
+                        } else if !matches!(n.kind, graph::Kind::Transform(_))
+                            && self.objects.editing(*parent)
+                        {
                             self.objects.select_model_result(graph, id);
                         }
                         self.selected = vec![id];
                     }
-                } else if let Some(&id) = self.selected.last()
-                    && graph.get(id).is_none()
-                    && let Some(node) = self.graph.get(id)
-                    && node.kind.masked_modifier()
-                    && let Some(source) = node.inputs[0]
-                {
-                    self.selected = vec![source];
+                } else {
+                    for id in &mut self.selected {
+                        if graph.get(*id).is_none()
+                            && let Some(node) = self.graph.get(*id)
+                            && node.kind.masked_modifier()
+                            && let Some(source) = node.primary_input()
+                        {
+                            *id = source;
+                        }
+                    }
                 }
             }
             if let Some(&id) = self.selected.last()
@@ -514,17 +537,30 @@ impl Studio {
                 key(Shortcut::UvHome)
             )
         } else if let Some(&id) = self.selected.last()
-            && self.objects.editing(id)
-            && self
-                .graph
-                .get(id)
-                .is_some_and(|n| matches!(n.kind, graph::Kind::Transform(_) | graph::Kind::Bone(_)))
+            && self.objects.pivot_edit(id)
         {
             &format!(
-                "{}  Move pivot     •     {}  Rotate pivot     •     X Y Z  Lock axis     •     {}  Object Mode",
+                "{}  Move pivot     •     {}  Rotate pivot     •     X Y Z  Lock axis",
+                key(Shortcut::Move),
+                key(Shortcut::Rotate)
+            )
+        } else if let Some(node) = self.selected.last().and_then(|&id| self.graph.get(id))
+            && (node.bone()
+                || node.camera()
+                || (node.pose_node() && node.primary_input().is_none()))
+        {
+            &format!(
+                "{}  Move     •     {}  Rotate     •     {}  Scale     •     {}",
                 key(Shortcut::Move),
                 key(Shortcut::Rotate),
-                key(Shortcut::ToggleMode)
+                key(Shortcut::Scale),
+                if node.bone() {
+                    "Edit Rest Pose switches to the rest frame"
+                } else if node.camera() {
+                    "Camera View looks through this camera"
+                } else {
+                    "Edit Pivot moves the origin and axes"
+                }
             )
         } else if self
             .selected
@@ -766,7 +802,8 @@ impl eframe::App for Studio {
             for editor in self.extra_editors.values_mut() {
                 editor.cancel_placement(&mut self.graph, &mut self.selected);
             }
-            self.objects.end_interaction();
+            self.objects
+                .end_interaction(&mut self.graph, &mut self.selected);
         }
         let action = self.toolbar(ui, bar, frame).or_else(|| {
             if key_modal {
@@ -913,11 +950,12 @@ impl eframe::App for Studio {
                 ui.label("T selects Tweak, B selects Box and C selects Circle. Lasso uses Shift+L in Edit Mode and L in Object Mode.");
                 ui.label("Shift-drag adds and Ctrl-drag subtracts. Use [ and ] to resize the circle. Esc cancels a drag.");
                 ui.label("G moves, R rotates and S scales. X, Y or Z locks an axis. Shift excludes it.");
-                ui.label("G, R and S keep the active node and mode. Repeating a selection reuses its Transform.");
-                ui.label("On a Transform or Bone, Object Mode changes its transform. In Edit Mode, G and R edit the pivot.");
+                ui.label("G, R and S activate the Transform and keep the input mode. Repeating a selection reuses its Transform.");
+                ui.label("Enable Edit Pivot or Edit Rest Pose in Node Properties to move or rotate the origin and axes.");
+                ui.label("Add a Camera to capture the primary view. Choose a camera in the projection menu to look through it.");
                 ui.label("Bone Parent inherits a bone’s transform. Mesh Display supplies an optional custom shape.");
                 ui.label("Select a mesh and bones, add Automatic Weights, then add Bone Deform and click Pair by Name.");
-                ui.label("Preserve Volume reduces pinching at twisting joints. Use Edit Mode to adjust bone rest positions.");
+                ui.label("Preserve Volume reduces pinching at twisting joints. Use Edit Rest Pose to adjust bone rest positions.");
                 ui.label("Repeat the axis to switch Global / Local. A third press clears the constraint.");
                 ui.label("Type a number or expression like 360/8. Tab advances to the next axis.");
                 ui.label("Shift+Tab toggles snapping. Hold Ctrl during a transform to invert it.");

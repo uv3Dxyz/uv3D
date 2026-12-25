@@ -98,6 +98,17 @@ impl Default for Transform {
 }
 
 impl Transform {
+    fn valid(self) -> bool {
+        self.translation
+            .iter()
+            .chain(&self.rotation)
+            .chain(&self.scale)
+            .chain(&self.pivot)
+            .chain(&self.pivot_rotation)
+            .all(|v| v.is_finite())
+            && !matches!(self.orientation, Orientation::Active(q) if !q.is_normalized())
+    }
+
     fn angles(degrees: [f32; 3]) -> Quat {
         let [x, y, z] = degrees.map(f32::to_radians);
         Quat::from_euler(EulerRot::XYZ, x, y, z)
@@ -131,6 +142,30 @@ impl Transform {
             * Mat4::from_scale(self.scale.into())
             * Mat4::from_quat(axes.conjugate());
         Mat4::from_translation(pivot + translation) * linear * Mat4::from_translation(-pivot)
+    }
+}
+
+/// Camera local -Z looks forward, with +Y up. Scale sizes the viewport guide.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Camera {
+    pub transform: Transform,
+    pub ortho: bool,
+    pub fov: f32,
+    pub height: f32,
+}
+
+impl Default for Camera {
+    fn default() -> Self {
+        Self {
+            transform: Transform {
+                translation: [0., -9.4, 0.],
+                rotation: [90., 0., 0.],
+                ..Default::default()
+            },
+            ortho: false,
+            fov: 0.63_f32.to_degrees(),
+            height: 6.,
+        }
     }
 }
 
@@ -708,6 +743,7 @@ pub enum Kind {
     CurveAttribute(CurveDomain, Attribute),
     Transform(Transform),
     Bone(Transform),
+    Camera(Camera),
     Constraint(Constraint),
     BoneDeform(BoneDeform),
     BlendShape(BlendShape),
@@ -901,7 +937,11 @@ impl Kind {
     pub fn sink(&self) -> bool {
         matches!(
             self,
-            Self::SaveAttribute(_) | Self::SaveObj(_) | Self::Timeline | Self::MergeTimeline(_)
+            Self::SaveAttribute(_)
+                | Self::SaveObj(_)
+                | Self::Timeline
+                | Self::MergeTimeline(_)
+                | Self::Camera(_)
         )
     }
 
@@ -1015,6 +1055,7 @@ impl Kind {
             Self::Source(Primitive::Cube { .. }) => "Cube",
             Self::Transform(_) => "Transform",
             Self::Bone(_) => "Bone",
+            Self::Camera(_) => "Camera",
             Self::Constraint(c) => c.kind.name(),
             Self::BoneDeform(_) => "Bone Deform",
             Self::BlendShape(_) => "Blend Shape",
@@ -1082,6 +1123,7 @@ impl Kind {
             Self::Source(Primitive::Cube { .. }) => Self::Source(Primitive::CUBE),
             Self::Transform(_) => Self::Transform(Transform::default()),
             Self::Bone(_) => Self::Bone(Transform::default()),
+            Self::Camera(_) => Self::Camera(Camera::default()),
             Self::Constraint(c) => Self::Constraint(Constraint::new(c.kind)),
             Self::BoneDeform(_) => Self::BoneDeform(Default::default()),
             Self::BlendShape(_) => Self::BlendShape(Default::default()),
@@ -1230,7 +1272,7 @@ pub struct Node {
     pub outputs: Vec<AttributeOutput>,
     #[serde(default, rename = "baked", skip_serializing_if = "Vec::is_empty")]
     pub embedded: Vec<EmbeddedAttribute>,
-    // Viewport-created transforms can be redone without selecting the output.
+    // Viewport-created layers track the selection and curve edits of their source.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub viewport_transform: bool,
     // Split-view navigation is independent of the correspondence data.
@@ -1497,15 +1539,20 @@ impl Node {
     }
 
     pub fn displayable(&self) -> bool {
-        !self.constraint()
-            && !self.attribute()
-            && !self.automatic_weights()
-            && !self.kind.sink()
-            && !self.kind.point_pairs()
+        self.camera()
+            || !self.constraint()
+                && !self.attribute()
+                && !self.automatic_weights()
+                && !self.kind.sink()
+                && !self.kind.point_pairs()
     }
 
     pub fn mesh(&self) -> bool {
-        self.displayable() && !self.bone()
+        self.displayable() && !self.bone() && !self.camera()
+    }
+
+    pub fn camera(&self) -> bool {
+        matches!(self.kind, Kind::Camera(_))
     }
 
     pub fn bone(&self) -> bool {
@@ -1807,15 +1854,13 @@ impl Graph {
                     slots == 0
                 }
                 Kind::Transform(t) | Kind::Bone(t) => {
-                    (slots == 2 || (slots == 3 && node.constraint_stack().is_some()))
-                        && t.translation
-                            .iter()
-                            .chain(&t.rotation)
-                            .chain(&t.scale)
-                            .chain(&t.pivot)
-                            .chain(&t.pivot_rotation)
-                            .all(|v| v.is_finite())
-                        && !matches!(t.orientation, Orientation::Active(q) if !q.is_normalized())
+                    (slots == 2 || (slots == 3 && node.constraint_stack().is_some())) && t.valid()
+                }
+                Kind::Camera(c) => {
+                    slots == 0
+                        && c.transform.valid()
+                        && (1.0..=175.).contains(&c.fov)
+                        && (0.001..=1e7).contains(&c.height)
                 }
                 Kind::Material(m) => slots == 1 && m.valid(),
                 Kind::BlendShape(BlendShape { ref mix, .. })
@@ -2475,6 +2520,7 @@ impl Graph {
                 }
                 Kind::Source(_)
                 | Kind::Mesh(_)
+                | Kind::Camera(_)
                 | Kind::Bone(_)
                 | Kind::Spline(_)
                 | Kind::CurvePrimitive(_)
@@ -2742,6 +2788,7 @@ impl Graph {
                 self.apply_layers(scene, part, &layers);
             };
             match &node.kind {
+                Kind::Camera(_) => continue,
                 Kind::Bone(_) => {
                     self.append_bone(node, scene, evaluation, poses);
                     continue;
@@ -3180,18 +3227,27 @@ impl Graph {
 
     pub(crate) fn downstream(&self, id: NodeId) -> HashSet<NodeId> {
         let mut found = HashSet::from([id]);
+        // Appending after a leaf is common. Skip the reverse index when
+        // there are no consumers and no named outputs to visit.
+        if self.get(id).is_none_or(|n| n.outputs.is_empty())
+            && !self.nodes.iter().any(|n| n.uses(id))
+        {
+            return found;
+        }
+        let mut users = ahash::HashMap::<NodeId, smallvec::SmallVec<[NodeId; 1]>>::default();
+        for node in &self.nodes {
+            for &input in node.inputs.iter().flatten().chain(&node.attributes) {
+                users.entry(input).or_default().push(node.id);
+            }
+            for pin in &node.outputs {
+                users.entry(node.id).or_default().push(pin.id);
+            }
+        }
         let mut stack = vec![id];
         while let Some(source) = stack.pop() {
-            if let Some(node) = self.get(source) {
-                for output in &node.outputs {
-                    if found.insert(output.id) {
-                        stack.push(output.id);
-                    }
-                }
-            }
-            for node in &self.nodes {
-                if node.uses(source) && found.insert(node.id) {
-                    stack.push(node.id);
+            for &user in users.get(&source).into_iter().flatten() {
+                if found.insert(user) {
+                    stack.push(user);
                 }
             }
         }
@@ -4086,6 +4142,7 @@ impl Graph {
             }
             Kind::Timeline
             | Kind::MergeTimeline(_)
+            | Kind::Camera(_)
             | Kind::Source(_)
             | Kind::Mesh(_)
             | Kind::Spline(_)

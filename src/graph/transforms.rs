@@ -17,70 +17,113 @@ impl Attribute {
     }
 }
 
-impl Graph {
-    // Follow only the uninterrupted transform stack on the selected branch.
-    // Stop at a visible result or an ambiguous fork, never at an unrelated
-    // transform that happens to use the same vertex indices.
-    fn transform_stack(&self, source: NodeId) -> impl Iterator<Item = &Node> {
-        let mut current = self
-            .get(source)
-            .filter(|n| n.mesh() && !matches!(n.kind, Kind::Transform(_)));
-        std::iter::from_fn(move || {
-            let input = current.take().filter(|n| !n.visible)?;
-            let mut children = self
-                .nodes
-                .iter()
-                .filter(|n| matches!(n.kind, Kind::Transform(_)) && n.inputs[0] == Some(input.id));
-            let first = children.next()?;
-            if children.next().is_some() {
-                return None;
+// Build the lookup once per traversal, and only if a hidden branch needs
+// following. Keeping it local means rewiring, undo and visibility changes
+// are reflected immediately. None marks a fork with no unique continuation.
+#[derive(Default)]
+struct TransformLinks<'a> {
+    children: std::cell::OnceCell<ahash::HashMap<NodeId, Option<&'a Node>>>,
+}
+
+impl<'a> TransformLinks<'a> {
+    fn child(&self, graph: &'a Graph, node: &Node) -> Option<&'a Node> {
+        if node.visible || !node.mesh() {
+            return None;
+        }
+        let children = self.children.get_or_init(|| {
+            let mut links = ahash::HashMap::default();
+            for n in &graph.nodes {
+                if matches!(n.kind, Kind::Transform(_))
+                    && let Some(input) = n.primary_input()
+                {
+                    links
+                        .entry(input)
+                        .and_modify(|v| *v = None)
+                        .or_insert(Some(n));
+                }
             }
-            current = Some(first);
-            current
-        })
+            links
+        });
+        *children.get(&node.id)?
     }
 
+    fn output(&self, graph: &'a Graph, mut node: &'a Node) -> &'a Node {
+        while let Some(next) = self.child(graph, node) {
+            node = next;
+        }
+        node
+    }
+}
+
+impl Graph {
     pub fn transform_output(&self, source: NodeId) -> NodeId {
-        self.transform_stack(source).last().map_or(source, |n| n.id)
+        self.get(source)
+            .map_or(source, |n| TransformLinks::default().output(self, n).id)
     }
 
     pub fn matching_transform(&self, source: NodeId, mask: Option<&Attribute>) -> Option<&Node> {
-        self.transform_stack(source)
-            .filter(|node| match (node.inputs[1], mask) {
+        // Search from the output back so the last matching layer wins, even
+        // when starting in the middle. Never cross a visible parent or fork.
+        let links = TransformLinks::default();
+        let mut node = links.output(self, self.get(source)?);
+        while let Kind::Transform(_) = node.kind {
+            let matches = match (node.inputs[1], mask) {
                 (None, None) => true,
-                (Some(id), Some(selection)) => {
-                    let Some(field) = self.get(id) else {
-                        return false;
-                    };
+                (Some(id), Some(selection)) => self.get(id).is_some_and(|field| {
                     matches!(
                         field.kind,
                         Kind::Attribute(_) | Kind::CurveAttribute(CurveDomain::Point, _)
-                    ) && field.inputs[0].is_some_and(|input| self.same_topology(source, input))
-                        && self
-                            .attribute(id)
-                            .is_some_and(|a| a.matches_selection(selection))
-                }
+                    ) && self
+                        .attribute(id)
+                        .is_some_and(|a| a.matches_selection(selection))
+                        && field.inputs[0].is_some_and(|input| self.same_topology(source, input))
+                }),
                 _ => false,
-            })
-            .last()
+            };
+            if matches {
+                return Some(node);
+            }
+            let parent = self.get(node.primary_input()?)?;
+            if !matches!(parent.kind, Kind::Transform(_))
+                || links.child(self, parent)?.id != node.id
+            {
+                break;
+            }
+            node = parent;
+        }
+        None
     }
 
-    // The node editor keeps the source active. Picking and edit-state keys
-    // refer to it even when a downstream transform supplies the geometry.
+    // Keep picking and edit keys on the active layer, even when a later
+    // layer supplies the visible geometry.
     pub fn interaction_scene(
         &self,
         edit: Option<NodeId>,
         selected: impl IntoIterator<Item = NodeId>,
         preview: &[(NodeId, Transform)],
     ) -> Scene {
-        let mut scene = self.viewport_scene(edit.map(|id| self.transform_output(id)), preview);
-        for id in selected {
-            if edit.is_some_and(|e| e != id) {
-                continue;
-            }
+        if let Some(id) = edit {
             let output = self.transform_output(id);
-            if output != id {
+            let mut scene = self.viewport_scene(Some(output), preview);
+            if output != id && selected.into_iter().any(|s| s == id) {
                 for part in scene.parts.iter_mut().filter(|p| p.owner == output) {
+                    part.owner = id;
+                }
+            }
+            return scene;
+        }
+        let mut scene = self.viewport_scene(None, preview);
+        let links = TransformLinks::default();
+        let mut owners = ahash::HashMap::default();
+        for node in selected.into_iter().filter_map(|id| self.get(id)) {
+            let output = links.output(self, node).id;
+            if output != node.id {
+                owners.entry(output).or_insert(node.id);
+            }
+        }
+        if !owners.is_empty() {
+            for part in &mut scene.parts {
+                if let Some(&id) = owners.get(&part.owner) {
                     part.owner = id;
                 }
             }

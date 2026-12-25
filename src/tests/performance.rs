@@ -225,6 +225,26 @@ pub(crate) fn long_nurbs() -> Spline {
 
 #[test]
 #[ignore = "release performance measurements"]
+fn benchmark_transform_stack() {
+    let mut g = Graph::empty();
+    let root = g.add(Kind::Source(Primitive::CUBE), None);
+    let mut tip = root;
+    for _ in 0..800 {
+        tip = g.add_transform(tip, Transform::default(), None);
+    }
+    let middle = g.nodes[400].id;
+    assert_eq!(g.transform_output(root), tip);
+    assert_eq!(g.matching_transform(middle, None).unwrap().id, tip);
+    measure("800 transforms, resolve output", 101, || {
+        std::hint::black_box(g.transform_output(root));
+    });
+    measure("800 transforms, reuse from middle", 101, || {
+        std::hint::black_box(g.matching_transform(middle, None));
+    });
+}
+
+#[test]
+#[ignore = "release performance measurements"]
 fn benchmark_graph_and_branches() {
     use crate::geometry::splines::Curve as Group;
     use crate::graph::{BranchPosition, SplineBranch};

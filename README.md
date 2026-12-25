@@ -994,7 +994,7 @@ Dissolve needs one continuous boundary per region. For a closed shell or a regio
 1. In **Object Mode**, click a mesh in the viewport. The Node Editor selects the visible node that produced it. For example, clicking the starter mesh selects Material. Clicking either part of a joined mesh selects Join Mesh.
 2. Press **Tab** over the viewport to enter Edit Mode. **Ctrl+Tab** opens a pie menu with the selected node’s available modes. Meshes offer Object and Edit, and connected Attribute nodes also offer Paint. Click a mode, or hold **Ctrl+Tab**, move toward a mode and release **Tab**. Right-click or press **Esc** to dismiss the menu. In Edit Mode, choose **1** for vertices, **2** for edges or **3** for faces.
 3. Click an element, **Shift+click** to toggle individual elements, or drag a box from empty space. **Shift+drag** adds to the selection. The box selects visible vertices, edge midpoints or face centers. **A** selects all elements in the current mode except those hidden with **H** or **Shift+H**.
-4. On a mesh node other than Transform, press **G** to move the selection, **R** to rotate or **S** to scale. Move the pointer to preview the result. Left-click or press **Enter** to confirm. Right-click or press **Esc** to cancel. The active node, mode and element selection stay in place. Repeat the shortcut to adjust the same Transform.
+4. Press **G** to move the selection, **R** to rotate or **S** to scale. The Transform becomes active immediately and keeps the mode and element selection. Move the pointer to preview the result. Left-click or press **Enter** to confirm. Right-click or press **Esc** to cancel and restore the previous node. Repeat the shortcut to adjust the same Transform.
 5. In Object Mode, use the same transform shortcuts on selected visible objects. With a gizmo active, **Ctrl+drag** moves an object.
 
 ### Viewport selection tools
@@ -1113,13 +1113,22 @@ Click **Show Overlays** (the overlapping circles) to hide or restore the grid, w
 
 The transform gizmo and active snap feedback stay available with overlays hidden.
 
+### Cameras
+
+Frame a shot in the primary 3D viewport. In the Node Editor, press **Tab** and search for **Camera**. The new node captures that view. Use **Align to View** in Node Properties to capture a different angle.
+
+- Click **Camera View** in Node Properties to look through the camera in the primary viewport. You can also choose any named camera from the **Perspective / Orthographic** menu in each viewport. Split the viewport to edit a camera in one pane and watch its view in the other.
+- Click **Camera View** again to return to the previous free view. Orbiting, panning, zooming or framing also leaves camera view without moving the node.
+- Select the node or click its wire guide. **G** moves the camera, **R** rotates it and **S** resizes the guide. Adjust **Field of view** for perspective or **Ortho height** for orthographic framing. Press **I** to key the camera's transform and lens settings.
+- The eye controls the wire guide. It stays out of mesh outputs and renders.
+
 ### Bones
 
 Press **Tab** in the node editor and search for **Bone**. With nothing selected, the node displays a one-meter octahedral bone pointing along local +Y. Select a bone and add another to place a child at the parent’s tip.
 
 - Connect a blue bone output to **Bone Parent** on the left. The child inherits translation, rotation and scale, even when the parent is hidden. Transforming a selected chain moves it once.
 - Connect a mesh to the green **Mesh Display** input on the right to replace the default shape. You can also select a mesh before adding Bone. Its materials and geometry remain live. The source preview turns off so clicking the shape selects the bone. Disconnect the mesh to restore the default shape.
-- In **Object Mode**, use **G**, **R** and **S** to pose a bone. In **Edit Mode**, **G** and **R** change its rest position and axes in the parent’s space. **S** has no effect in Edit Mode. The shape is for display and picking. Use **Bone Deform** to skin a mesh.
+- Bones stay in **Object Mode**. Use **G**, **R** and **S** to pose a bone. Enable **Edit Rest Pose** in Node Properties or click the crosshair on the viewport toolbar to change its rest position with **G** and its axes with **R** in the parent’s space. **S** is disabled while editing the rest pose. Turn the toggle off to resume posing. Use **Bone Deform** to skin a mesh.
 
 ### Constraint nodes
 
@@ -1178,7 +1187,7 @@ The baked channels appear in the Timeline and Graph Editor. Constraint **Influen
 
 ### Automatic Weights
 
-1. Position the bones inside the mesh in **Edit Mode**. Each bone runs one unit along its local Y axis from its pivot. Custom display meshes only affect how the bones look.
+1. Enable **Edit Rest Pose** on each bone to position it inside the mesh. Each bone runs one unit along its local Y axis from its pivot. Custom display meshes only affect how the bones look.
 2. Select the mesh and the bones to bind. Press **Tab** and add **Automatic Weights**. The left input takes the mesh and the wide blue input takes any number of bones.
 3. Use **Preview** beside a bone in Node Properties to see its weights. Press **Esc** to exit. You can also right-click the wide orange output to expose individual Float vertex attributes. Each field follows its bone’s name.
 4. With **Automatic Weights** selected, add **Bone Deform** and click **Pair by Name**. This connects the mesh, bones and weight group. To use an existing Bone Deform, connect the same mesh and bones to it and drag the orange group output to its Vertex Attributes input.
@@ -1190,7 +1199,7 @@ Automatic Weights spreads influence from visible rest segments along connected m
 1. Make a **Vertex Attribute** on the mesh for each bone. Choose **Float** to paint smooth transitions or **Boolean** for rigid regions. For automatic pairing, set **Attribute name** to the bone’s exact name.
 2. Select the mesh, bones and attributes together and add **Bone Deform** with **Tab**. Alternatively, connect the mesh on the left, bone outputs to the wide blue middle socket and vertex attributes to the wide orange socket on the right. The orange socket also accepts whole attribute groups and uses their vertex fields.
 3. In **Node Properties → Bone Pairings**, choose a vertex attribute beside each bone. **Pair by Name** fills in exact, case-sensitive matches. Ambiguous or unmatched names keep their current assignments. Choose **Unpaired** or hover over the field and press **Backspace** to clear it. Existing pairs follow renames.
-4. Pose a bone in **Object Mode**. Its children follow, even when the parent has no weights of its own. The mesh updates from the rest pose defined by the bones’ pivot locations and rotations.
+4. Turn off **Edit Rest Pose** and pose a bone. Its children follow, even when the parent has no weights of its own. The mesh updates from the rest pose defined by the bones’ pivot locations and rotations.
 
 Each **Bone Pairings** row includes a **Weight** from 0 to 1. It starts at 1. Bone Deform first normalizes each vertex’s positive attribute values across paired bones, then scales each contribution by its row weight. For example, a weight of 0.5 applies half the bone’s translation, even when it’s the only bone. The unused influence stays in the rest pose. Hover over the weight and press **Backspace** to reset it to 1.
 
@@ -1200,20 +1209,21 @@ Bone Deform defaults to linear blend skinning. Enable **Preserve Volume** to use
 
 ### Transform nodes and masks
 
-Select a **Transform** node in the graph and move the pointer over the viewport. **Tab** switches between two sets of controls.
+**Transform** inherits the modes of its geometry input. A disconnected Transform has only Object Mode. With a mesh or curve connected, **Tab** switches between Object and Edit. With a Sculpt input, **Tab** switches between Object and Sculpt, and **Ctrl+Tab** also offers Edit. Sculpt strokes update the upstream Sculpt node. When a mask or flattened axis would distort the stroke, the viewport shows the sculpt surface before that deformation.
 
-| Mode on Transform | G | R | S |
+| Transform controls | G | R | S |
 | --- | --- | --- | --- |
 | Object Mode | Move the node's output | Rotate about the pivot | Scale about the pivot |
-| Edit Mode | Move the pivot | Rotate the pivot axes | No action |
+| Edit Mode | Move selected elements | Rotate selected elements | Scale selected elements |
+| Edit Pivot enabled | Move the pivot | Rotate the pivot axes | No action |
 
-Both modes update the same node and keep its connections, including any mask. The gizmo follows the same controls. In Edit Mode, **Pivot Location** and **Pivot Rotation** appear first in Node Properties. You can snap the pivot to the mesh itself without selecting any elements. The small colored axes show its orientation even with Global constraints.
+Enable **Edit Pivot** in Node Properties or click the crosshair on the viewport toolbar. The shortcuts and gizmo now change the pivot of the active Transform. **Pivot Location** and **Pivot Rotation** appear first in Node Properties. You can snap the pivot to the mesh without selecting any elements. The small colored axes show its orientation even with Global constraints.
 
-Pivot Location is the center before the node's translation. Pivot Rotation sets the axes for rotation and scale, in XYZ degrees. Changing either pivot field keeps the transform values and re-evaluates the mesh with the new pivot. For example, on a fresh cube Transform, press **Tab**, **G X 1 Enter**, then **Tab** and **R Z 90 Enter** to turn the cube around the center of its right face.
+Pivot Location is the center before the node's translation. Pivot Rotation sets the axes for rotation and scale, in XYZ degrees. Changing either pivot field keeps the transform values and re-evaluates the mesh with the new pivot. For example, on a fresh cube Transform, enable **Edit Pivot**, press **G X 1 Enter**, turn **Edit Pivot** off and press **R Z 90 Enter** to turn the cube around the center of its right face.
 
-When using **G**, **R**, **S** or the gizmo on a source, Join Mesh or Material, the source stays active and the viewport shows the transformed result. In Object Mode these tools reuse the unmasked **Transform** on that branch. In Edit Mode the first operation creates an **Attribute** with the selection and connects it to the orange mask input of a Transform. Selecting different elements creates a separate pair.
+Using **G**, **R**, **S** or the gizmo activates the new or existing **Transform**. In Object Mode these tools reuse the unmasked Transform on that branch when starting from a source, Join Mesh or Material. In Edit Mode the first operation creates an **Attribute** with the selection and connects it to the orange mask input of a Transform. Selecting different elements creates a separate pair.
 
-Reselect the same elements, in any order, to adjust their existing Transform. Matching checks the element domain, mesh part, topology, indices and full weights along the connected stack of Transform nodes. Fractional paint weights and unrelated branches stay untouched. Select the Transform itself and press **Tab** over the viewport to edit its pivot.
+Reselect the same elements, in any order, to adjust their existing Transform. Matching checks the element domain, mesh part, topology, indices and full weights along the connected stack of Transform nodes. Fractional paint weights and unrelated branches stay untouched.
 
 ### Attribute types and presets
 

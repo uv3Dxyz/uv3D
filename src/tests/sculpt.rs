@@ -32,6 +32,30 @@ fn positions(g: &Graph, id: NodeId) -> Vec<V3> {
 }
 
 #[test]
+fn inherited_sculpt_strokes_follow_the_transform_and_write_to_the_sculpt_node() {
+    let (mut h, _, sculpt) = setup();
+    let layer = h.add("Transform");
+    let Kind::Transform(t) = &mut h.studio.graph.get_mut(layer).unwrap().kind else {
+        panic!()
+    };
+    t.translation[0] = 2.;
+    h.frame(vec![]);
+    let start = h.rect("orbit").center() + vec2(273., 0.);
+    h.drag(PointerButton::Primary, start, start + vec2(15., 3.));
+    assert_eq!(h.studio.selected, [layer]);
+    assert!(matches!(&h.studio.graph.get(sculpt).unwrap().kind, Kind::Sculpt(s) if s.count() > 0));
+    let expected = positions(&h.studio.graph, layer);
+    let result = h.studio.objects.sculpt_preview();
+    assert!(
+        result
+            .vertices
+            .iter()
+            .zip(expected)
+            .all(|(v, p)| V3::from(v.position).abs_diff_eq(p, 1e-5))
+    );
+}
+
+#[test]
 fn sparse_preview_matches_full_evaluation_after_every_tool_and_cancel() {
     let (mut h, input, id) = setup();
     assert!(h.studio.graph.connect(input, id, 1));

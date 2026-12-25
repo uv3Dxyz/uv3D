@@ -56,12 +56,12 @@ pub fn over_curve(ui: &Ui, node: NodeId, slot: u32) -> bool {
 
 pub fn show(
     ui: &mut Ui,
-    rect: Rect,
-    slot: u32,
+    (rect, slot): (Rect, u32),
     graph: &mut Graph,
     selected: &mut Vec<NodeId>,
     objects: &mut Objects,
     rename: &mut Rename,
+    view: &mut crate::viewport::Viewport,
 ) {
     ui.painter().rect_filled(rect, 0, PANEL);
     let head = header(ui, rect, Icon::Sliders, "Node Properties");
@@ -217,7 +217,8 @@ pub fn show(
             if !graph.timeline.muted() {
                 fields.keys=crate::timeline::Buttons::new(current_node,graph);
             }
-            let show_ik = current_node.bone() && !objects.editing(current)
+            let bone = current_node.bone();
+            let show_ik = bone && !objects.pivot_edit(current)
                 && graph.stack_nodes(current_node.constraint_stack()).iter().any(|c| c.ik());
             if current_node.attribute() {
                 let field = property(ui, "Attribute name");
@@ -238,6 +239,7 @@ pub fn show(
             if show_ik {
                 constraints::stack(ui, graph, current, selected);
             }
+            let capture = graph.get(current).filter(|n| n.camera()).map(|_| view.capture_camera(graph));
             let node=graph.get_mut(current).unwrap();
             match &mut node.kind {
                 Kind::Addon(instance)=>crate::addons::properties(ui,&mut fields,instance),
@@ -332,13 +334,43 @@ pub fn show(
                 Kind::BoneDeform(_) => bone_deform::show(ui,&mut fields,graph,current),
                 Kind::BlendShape(_) => weights::show(ui, &mut fields, graph, current),
                 Kind::AutomaticWeights => bone_deform::automatic(ui,graph,objects,current),
+                Kind::Camera(camera) => {
+                    let looking = view.camera_node == Some(current);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.add(Button::selectable(looking, "Camera View")).on_hover_text("Look through this camera in the primary viewport").clicked() {
+                            view.camera_node = (!looking).then_some(current);
+                        }
+                        if ui.add_enabled(!looking, Button::new("Align to View")).clicked() {
+                            *camera = capture.unwrap();
+                        }
+                    });
+                    let defaults = crate::graph::Camera::default();
+                    property_toggle(ui, "Orthographic", &mut camera.ortho, false);
+                    if camera.ortho {
+                        fields.distance(ui, "Ortho height", &mut camera.height, defaults.height, 0.001..=1e7);
+                    } else {
+                        fields.property_number(ui, "Field of view", &mut camera.fov, defaults.fov, 1.0..=175., (0.25, 2, "°"));
+                    }
+                    let mut preview = objects.preview_transform(current);
+                    let t = preview.as_mut().unwrap_or(&mut camera.transform);
+                    fields.location_with_default(ui, "Translation", &mut t.translation, defaults.transform.translation);
+                    fields.rotation_with_default(ui, "Rotation", &mut t.rotation, defaults.transform.rotation);
+                    fields.scale(ui, &mut t.scale);
+                    ui.weak("Scale changes only the camera guide.");
+                }
                 Kind::Transform(t) | Kind::Bone(t) => {
                     let mut preview = objects.preview_transform(current);
                     let t = preview.as_mut().unwrap_or(t);
                     if let Some(message) = mask_warning {
                         ui.colored_label(PINK, message);
                     }
-                    let edit = objects.editing(current);
+                    let edit = objects.pivot_edit(current);
+                    if ui.add_enabled(objects.mode(current) != Mode::Sculpt,
+                        Button::selectable(edit, if bone { "Edit Rest Pose" } else { "Edit Pivot" }))
+                        .on_hover_text("Use G and R to move and rotate the origin and axes. Scale is disabled.")
+                        .clicked() {
+                        objects.toggle_pivot(current);
+                    }
                     let mut pivot_fields = |ui: &mut Ui, fields: &mut Parameters| {
                         fields.location(ui, "Pivot Location", &mut t.pivot);
                         fields.rotation(ui, "Pivot Rotation", &mut t.pivot_rotation);
@@ -362,20 +394,7 @@ pub fn show(
                     });
                     fields.location(ui, "Translation", &mut t.translation);
                     fields.rotation(ui, "Rotation", &mut t.rotation);
-                    fields.keys.group="Scale".into();
-                    section(ui, "Scale", |ui| {
-                        for (axis, value) in ["X", "Y", "Z"].into_iter().zip(&mut t.scale) {
-                            fields.property_number(
-                                ui,
-                                axis,
-                                value,
-                                1.,
-                                -1000.0..=1000.,
-                                (0.01, 3, ""),
-                            );
-                        }
-                    });
-                    fields.keys.group.clear();
+                    fields.scale(ui, &mut t.scale);
                     if !edit {
                         pivot_fields(ui, &mut fields);
                     }
@@ -1759,10 +1778,37 @@ impl Parameters {
     }
 
     fn rotation(&mut self, ui: &mut Ui, title: &str, values: &mut [f32; 3]) {
+        self.rotation_with_default(ui, title, values, [0.; 3]);
+    }
+
+    fn rotation_with_default(
+        &mut self,
+        ui: &mut Ui,
+        title: &str,
+        values: &mut [f32; 3],
+        defaults: [f32; 3],
+    ) {
         self.keys.group = title.to_owned();
         section(ui, title, |ui| {
+            for ((axis, value), default) in ["X", "Y", "Z"].into_iter().zip(values).zip(defaults) {
+                self.property_number(
+                    ui,
+                    axis,
+                    value,
+                    default,
+                    -360000.0..=360000.0,
+                    (0.5, 2, "°"),
+                );
+            }
+        });
+        self.keys.group.clear();
+    }
+
+    fn scale(&mut self, ui: &mut Ui, values: &mut [f32; 3]) {
+        self.keys.group = "Scale".into();
+        section(ui, "Scale", |ui| {
             for (axis, value) in ["X", "Y", "Z"].into_iter().zip(values) {
-                self.property_number(ui, axis, value, 0., -360000.0..=360000.0, (0.5, 2, "°"));
+                self.property_number(ui, axis, value, 1., -1000.0..=1000., (0.01, 3, ""));
             }
         });
         self.keys.group.clear();

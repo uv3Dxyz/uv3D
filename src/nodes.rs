@@ -35,6 +35,7 @@ impl Kind {
             Self::Source(Primitive::Cube { .. }) => (Icon::Cube, PURPLE, "Mesh primitive"),
             Self::Transform(_) => (Icon::Move, BLUE, "Geometry modifier"),
             Self::Bone(_) => (Icon::Bone, BLUE, "Rigging"),
+            Self::Camera(_) => (Icon::Camera, BLUE, "View"),
             Self::Constraint(_) => (Icon::Bone, PURPLE, "Constraint"),
             Self::BoneDeform(_) => (Icon::Bone, MINT, "Mesh deformation"),
             Self::BlendShape(_) => (Icon::BlendShape, MINT, "Mesh deformation"),
@@ -209,7 +210,7 @@ impl Socket {
         }
     }
 
-    fn connect(self, end: Self, graph: &mut Graph) {
+    fn connect(self, end: Self, graph: &mut Graph, objects: &mut Objects) {
         let (output, to, slot) = match (self.port, end.port) {
             (Port::Output | Port::Attributes | Port::Member(_), Port::Input(i)) => {
                 (self, end.node, i)
@@ -235,7 +236,10 @@ impl Socket {
         {
             return;
         }
-        graph.connect(output.node, to, slot);
+        let transform_input = slot == 0 && matches!(target.kind, Kind::Transform(_));
+        if graph.connect(output.node, to, slot) && transform_input {
+            objects.inherit_mode(output.node, to);
+        }
     }
 }
 
@@ -817,11 +821,11 @@ impl NodeEditor {
     pub fn show(
         &mut self,
         ui: &mut Ui,
-        rect: Rect,
-        slot: u32,
+        (rect, slot): (Rect, u32),
         graph: &mut Graph,
         selected: &mut Vec<NodeId>,
         objects: &mut Objects,
+        view: &crate::viewport::Viewport,
     ) -> bool {
         let (head, canvas, mut fit) = self.begin_canvas(ui, rect, slot, "Node Editor", 0.);
         let body = canvas.rect;
@@ -856,6 +860,9 @@ impl NodeEditor {
             .menu
             .show(ui, head, body, context_click, || menu::geometry().collect())
         {
+            if let Kind::Camera(camera) = &mut kind {
+                *camera = view.capture_camera(graph);
+            }
             if let Kind::Bone(t) = &mut kind
                 && selected
                     .iter()
@@ -905,6 +912,11 @@ impl NodeEditor {
             };
             if matches!(graph.get(id).unwrap().kind, Kind::Sculpt(_)) {
                 objects.set_mode(graph, id, crate::viewport::Mode::Sculpt);
+            } else if let Some(node) = graph.get(id)
+                && matches!(node.kind, Kind::Transform(_))
+                && let Some(input) = node.primary_input()
+            {
+                objects.inherit_mode(input, id);
             }
             let previous = std::mem::replace(selected, vec![id]);
             if let Some(before) = before {
@@ -1638,7 +1650,7 @@ impl NodeEditor {
             if ui.input(|i| i.pointer.button_released(PointerButton::Primary))
                 && let Some(end) = target
             {
-                start.connect(end, graph);
+                start.connect(end, graph, objects);
             }
             if ui.input(|i| !i.pointer.primary_down() || i.key_pressed(Key::Escape)) {
                 self.drag = None;
