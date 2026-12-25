@@ -23,6 +23,30 @@ fn number(x: &Value) -> f64 {
         .or_else(|| x.as_str()?.parse().ok())
         .unwrap_or_else(|| f64::from(x == true))
 }
+// Consume only a complete numeric prefix. In "12em", the e starts a unit,
+// while in "12e-3m" it starts a valid exponent.
+fn numeric_prefix(text: &str, integer_base: Option<u32>) -> &str {
+    let unsigned = |s: &str| usize::from(s.starts_with(['+', '-']));
+    let mut end = unsigned(text);
+    if let Some(base) = integer_base {
+        end += text[end..].chars().take_while(|c| c.is_digit(base)).count();
+    } else {
+        let digits = |s: &str| s.bytes().take_while(u8::is_ascii_digit).count();
+        end += digits(&text[end..]);
+        if text[end..].starts_with('.') {
+            end += 1;
+            end += digits(&text[end..]);
+        }
+        if text[end..].starts_with(['e', 'E']) {
+            let start = end + 1 + unsigned(&text[end + 1..]);
+            let n = digits(&text[start..]);
+            if n > 0 {
+                end = start + n;
+            }
+        }
+    }
+    &text[..end]
+}
 fn formatted(s: &str, items: &[String]) -> Result<String, String> {
     let mut next = 0;
     let mut result = String::new();
@@ -236,16 +260,15 @@ impl<'a> Uniforms<'a> {
             }
             "FunctionNodeFindInString" => {
                 let pattern = s("Search");
-                let mut found = text.match_indices(&pattern);
                 if key == "Count" {
-                    json!(found.count())
+                    json!(text.matches(&pattern).count())
                 } else {
                     let hit = if i("Mode") == 1 {
-                        found.last()
+                        text.rfind(&pattern)
                     } else {
-                        found.next()
+                        text.find(&pattern)
                     };
-                    json!(hit.map_or(-1, |(at, _)| text[..at].chars().count() as i64))
+                    json!(hit.map_or(-1, |at| text[..at].chars().count() as i64))
                 }
             }
             "FunctionNodeMatchString" => {
@@ -259,28 +282,15 @@ impl<'a> Uniforms<'a> {
                 })
             }
             "FunctionNodeStringToValue" => {
-                let raw = text.trim_start();
-                let mut end = 0;
-                for (offset, c) in raw.char_indices() {
-                    if c.is_digit(base)
-                        || ((c == '+' || c == '-')
-                            && (offset == 0 || raw[..offset].ends_with(['e', 'E'])))
-                        || (n.mode("data_type") != "INT" && matches!(c, '.' | 'e' | 'E'))
-                    {
-                        end = offset + c.len_utf8();
-                    } else {
-                        break;
-                    }
-                }
-                let parsed = if n.mode("data_type") == "INT" {
-                    i64::from_str_radix(&raw[..end], base)
-                        .ok()
-                        .map(|x| x as f64)
+                let int = n.mode("data_type") == "INT";
+                let raw = numeric_prefix(text.trim_start(), int.then_some(base));
+                let parsed = if int {
+                    i64::from_str_radix(raw, base).ok().map(|x| x as f64)
                 } else {
-                    raw[..end].parse::<f64>().ok().filter(|x| x.is_finite())
+                    raw.parse::<f64>().ok().filter(|x| x.is_finite())
                 };
                 if key == "Length" {
-                    json!(if parsed.is_some() { end } else { 0 })
+                    json!(if parsed.is_some() { raw.len() } else { 0 })
                 } else {
                     json!(parsed.unwrap_or_default())
                 }

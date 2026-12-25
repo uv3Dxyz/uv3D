@@ -5,6 +5,37 @@ fn output(t: &Tree, index: usize, name: &str) -> Value {
 }
 
 #[test]
+fn string_to_value_stops_at_the_end_of_a_valid_number() {
+    let mut t = graph(&["FunctionNodeStringToValue"], vec![]);
+    for (text, value, length) in [
+        ("12em", 12., 2),
+        ("-.5e+2m", -50., 6),
+        ("1.5.0", 1.5, 3),
+        ("+4e-", 4., 2),
+        ("-.", 0., 0),
+    ] {
+        t.nodes[0].inputs.insert("String".into(), json!(text));
+        assert_eq!(output(&t, 0, "Value"), json!(value), "{text}");
+        assert_eq!(output(&t, 0, "Length"), json!(length), "{text}");
+    }
+    t.nodes[0].settings.insert("data_type".into(), json!("INT"));
+    t.nodes[0].inputs.insert("Base".into(), json!(16));
+    t.nodes[0].inputs.insert("String".into(), json!("FE-2"));
+    assert_eq!(output(&t, 0, "Value"), json!(254.));
+    assert_eq!(output(&t, 0, "Length"), json!(2));
+}
+
+#[test]
+fn find_last_string_handles_overlaps_after_unicode() {
+    let mut t = graph(&["FunctionNodeFindInString"], vec![]);
+    let inputs = &mut t.nodes[0].inputs;
+    inputs.insert("String".into(), json!("λababa"));
+    inputs.insert("Search".into(), json!("aba"));
+    inputs.insert("Mode".into(), json!(1));
+    assert_eq!(output(&t, 0, "First Found"), json!(3));
+}
+
+#[test]
 fn text_to_number_chains_are_unicode_aware() {
     let mut t = graph(
         &[
