@@ -3,76 +3,157 @@ use super::*;
 use crate::render::passes::Pass;
 use std::collections::HashSet;
 
-// Store the closest opposite-class pixel. Two sweeps propagate seed coordinates
-// instead of running a neighborhood search at every pixel.
-fn nearest(
-    size: [u32; 2],
-    stop: &AtomicBool,
-    inside: impl Fn(u32, u32) -> bool,
-) -> Result<Vec<Vec2>, String> {
-    let [w, h] = size.map(|x| x as usize);
-    let mut field = vec![Vec2::splat(1e6); w * h];
-    for y in 0..h {
-        check(stop)?;
-        for x in 0..w {
-            let i = y * w + x;
-            let a = inside(x as u32, y as u32);
-            for (dx, dy) in [(0, -1), (-1, 0), (1, 0), (0, 1)] {
-                let u = x as i32 + dx;
-                let v = y as i32 + dy;
-                if (u as usize) < w && (v as usize) < h && inside(u as u32, v as u32) != a {
-                    field[i] = Vec2::new(u as f32, v as f32);
-                    break;
+use rayon::prelude::*;
+
+// Exact Euclidean distance to the nearest pixel of the other class. First
+// find the closest site of each class in every row. Each site contributes
+// (y - site_y)^2 + dx^2 to its column. The lower envelope is a stack of
+// parabolas with increasing integer start coordinates. Each is pushed and
+// popped at most once. Storage uses the compositor's 8192-pixel axis limit.
+fn distance(mask: &Image, stop: &AtomicBool) -> Result<Image, String> {
+    let (w, h) = (mask.width() as usize, mask.height() as usize);
+    let mut rows = vec![[-1i16; 2]; w * h];
+    rows.par_chunks_mut(w)
+        .enumerate()
+        .try_for_each(|(y, row)| {
+            check(stop)?;
+            let mut left = [-1i16; 2];
+            for (x, pair) in row.iter_mut().enumerate() {
+                let label = usize::from(luma(get(mask, x as u32, y as u32)) >= 0.5);
+                left[label] = x as i16;
+                *pair = left;
+            }
+            let mut right = [-1i16; 2];
+            for (x, pair) in row.iter_mut().enumerate().rev() {
+                let x = x as i16;
+                let label = usize::from(pair[1] == x);
+                right[label] = x;
+                let other = 1 - label;
+                if right[other] >= 0 && (pair[other] < 0 || right[other] - x < x - pair[other]) {
+                    pair[other] = right[other];
                 }
             }
-        }
-    }
-    for rev in [false, true] {
-        for y in 0..h {
+            Ok::<_, String>(())
+        })?;
+    let mut nearest = vec![[-1i16; 2]; w * h];
+    nearest.par_chunks_mut(h).enumerate().try_for_each_init(
+        || Vec::<(i32, i32, i32)>::with_capacity(h),
+        |envelope, (x, col)| {
             check(stop)?;
-            for x in 0..w {
-                let i = if rev {
-                    w * h - 1 - (y * w + x)
-                } else {
-                    y * w + x
-                };
-                let q = Vec2::new((i % w) as f32, (i / w) as f32);
-                if q.distance_squared(field[i]) <= 1. {
+            for label in 0..2 {
+                envelope.clear();
+                for y in 0..h {
+                    let u = rows[y * w + x][label];
+                    if u < 0 {
+                        continue;
+                    }
+                    let y = y as i32;
+                    let k = y * y + (u as i32 - x as i32).pow(2);
+                    let mut first = 0;
+                    while let Some(&(j, b, start)) = envelope.last() {
+                        first = (k - b).div_euclid(2 * (y - j)) + 1;
+                        if first > start {
+                            break;
+                        }
+                        envelope.pop();
+                    }
+                    if envelope.is_empty() {
+                        first = 0
+                    }
+                    if first < h as i32 {
+                        envelope.push((y, k, first));
+                    }
+                }
+                if envelope.is_empty() {
                     continue;
                 }
-                let mut take = |offset| {
-                    let v = field[if rev { i + offset } else { i - offset }];
-                    if q.distance_squared(v) < q.distance_squared(field[i]) {
-                        field[i] = v
+                let mut i = 0;
+                for (y, dest) in col.iter_mut().enumerate() {
+                    if i + 1 < envelope.len() && envelope[i + 1].2 <= y as i32 {
+                        i += 1;
                     }
-                };
-                if x > 0 {
-                    take(1)
-                }
-                if y > 0 {
-                    take(w);
-                    if x > 0 {
-                        take(w + 1)
-                    }
-                    if x + 1 < w {
-                        take(w - 1)
+                    if rows[y * w + x][label] != x as i16 {
+                        let j = envelope[i].0 as usize;
+                        *dest = [rows[j * w + x][label], j as i16];
                     }
                 }
             }
-        }
-    }
-    Ok(field)
-}
-fn distance(mask: &Image, stop: &AtomicBool) -> Result<Image, String> {
-    let w = mask.width();
-    let size = [w, mask.height()];
-    let inside = |x, y| luma(get(mask, x, y)) >= 0.5;
-    let field = nearest(size, stop, inside)?;
-    process(size, stop, |x, y| {
-        let q = field[(y * w + x) as usize];
-        let d = Vec2::new(x as f32, y as f32).distance(q) - 0.5;
-        Vec4::new(if inside(x, y) { d } else { -d }, q.x, q.y, 1.)
+            Ok::<_, String>(())
+        },
+    )?;
+    let diagonal = (w as f32).hypot(h as f32);
+    process([w as u32, h as u32], stop, |x, y| {
+        let [u, v] = nearest[x as usize * h + y as usize].map(f32::from);
+        let d = if u < 0. {
+            diagonal
+        } else {
+            Vec2::new(x as f32 - u, y as f32 - v).length() - 0.5
+        };
+        Vec4::new(
+            if rows[y as usize * w + x as usize][1] == x as i16 {
+                d
+            } else {
+                -d
+            },
+            u,
+            v,
+            1.,
+        )
     })
+}
+
+// A running maximum (or minimum) preserves fractional masks in Steps mode.
+// Transposing between passes keeps both sliding windows contiguous.
+fn steps(src: &Image, radius: i32, stop: &AtomicBool) -> Result<Image, String> {
+    let (w, h) = (src.width() as usize, src.height() as usize);
+    let r = radius.unsigned_abs() as usize;
+    let pass = |w: usize,
+                h: usize,
+                at: &(dyn Fn(usize, usize) -> f32 + Sync)|
+     -> Result<Vec<f32>, String> {
+        let mut output = vec![0.; w * h];
+        output.par_chunks_mut(w).enumerate().try_for_each_init(
+            std::collections::VecDeque::<(usize, f32)>::new,
+            |queue, (y, row)| {
+                check(stop)?;
+                queue.clear();
+                let mut next = 0;
+                for (x, dst) in row.iter_mut().enumerate() {
+                    while next < w && next <= x + r {
+                        let v = at(next, y);
+                        while queue.back().is_some_and(|&(_, last)| {
+                            if radius > 0 { last <= v } else { last >= v }
+                        }) {
+                            queue.pop_back();
+                        }
+                        queue.push_back((next, v));
+                        next += 1;
+                    }
+                    while queue[0].0 + r < x {
+                        queue.pop_front();
+                    }
+                    *dst = queue[0].1;
+                }
+                Ok::<_, String>(())
+            },
+        )?;
+        Ok(output)
+    };
+    let a = pass(w, h, &|x, y| luma(get(src, x as u32, y as u32)))?;
+    let b = pass(h, w, &|y, x| a[y * w + x])?;
+    process([w as u32, h as u32], stop, |x, y| {
+        gray(b[x as usize * h + y as usize])
+    })
+}
+fn falloff(t: f32, mode: &str) -> f32 {
+    match mode {
+        "Smooth" => t * t * (3. - 2. * t),
+        "Sphere" => (1. - (t - 1.).powi(2)).sqrt(),
+        "Root" => t.sqrt(),
+        "Sharp" => t * t,
+        "Inverse Square" => t * (2. - t),
+        _ => t,
+    }
 }
 fn channel(s: &str) -> usize {
     match s {
@@ -278,7 +359,10 @@ impl Args<'_> {
             let field = distance(&mask, self.stop)?;
             let r = p.f(12).abs();
             mask = process(self.size, self.stop, |x, y| {
-                gray(ramp(get(&field, x, y).x + p.f(11), -r, r))
+                gray(falloff(
+                    ramp(get(&field, x, y).x + p.f(11), -r, r),
+                    self.text(13),
+                ))
             })?;
         }
         process(self.size, self.stop, |x, y| {
@@ -309,13 +393,30 @@ impl Args<'_> {
             | "CompositorNodeDilateErode"
             | "CompositorNodeInpaint"
             | "CompositorNodeDoubleEdgeMask" => {
+                if self.id == "CompositorNodeInpaint" && self.fixed(1, 0.) {
+                    return Ok(self.inputs[0].clone());
+                }
+                if self.id == "CompositorNodeDilateErode" && self.fixed(1, 0.) && self.fixed(3, 0.)
+                {
+                    return self.scalar(|p| p.f(0));
+                }
                 let src = self.image(0)?;
+                if self.id == "CompositorNodeDilateErode"
+                    && self.text(2) == "Steps"
+                    && self.uniform(1)
+                {
+                    return steps(&src, self.first().int(1), self.stop).map(Signal::Image);
+                }
                 let m = if self.id == "CompositorNodeInpaint" {
                     process(self.size, self.stop, |x, y| gray(get(&src, x, y).w))?
                 } else {
                     src.clone()
                 };
-                let field = distance(&m, self.stop)?;
+                let field = self
+                    .cache
+                    .image
+                    .get_or_init(|| distance(&m, self.stop))
+                    .clone()?;
                 let inner = if self.id == "CompositorNodeDoubleEdgeMask" {
                     Some(distance(
                         &process(self.size, self.stop, |x, y| gray(self.pixel(x, y).f(1)))?,
@@ -333,11 +434,22 @@ impl Args<'_> {
                             if self.out == 0 {
                                 gray(d)
                             } else {
-                                Vec4::new(v.y, v.z, 0., 1.)
+                                Vec4::new(
+                                    v.y,
+                                    if v.z < 0. {
+                                        -1.
+                                    } else {
+                                        self.size[1] as f32 - 1. - v.z
+                                    },
+                                    0.,
+                                    1.,
+                                )
                             }
                         }
                         "CompositorNodeInpaint" => {
                             if d < 0.
+                                && v.y >= 0.
+                                && v.z >= 0.
                                 && -d <= p.f(1)
                                 && v.y < self.size[0] as f32
                                 && v.z < self.size[1] as f32
@@ -365,15 +477,13 @@ impl Args<'_> {
                                 return gray(p.f(0));
                             }
                             let r = p.f(3).abs();
-                            let t = ramp(d + p.f(1), -r, r);
-                            gray(match self.text(4) {
-                                "Smooth" => t * t * (3. - 2. * t),
-                                "Sphere" => (1. - (t - 1.).powi(2)).sqrt(),
-                                "Root" => t.sqrt(),
-                                "Sharp" => t * t,
-                                "Inverse Square" => t * (2. - t),
-                                _ => t,
-                            })
+                            let size = p.f(1);
+                            if self.text(2) == "Feather" && size != 0. {
+                                let t = ramp(d, -size.max(0.), (-size).max(0.));
+                                gray(falloff(t, self.text(4)))
+                            } else {
+                                gray(falloff(ramp(d + size, -r, r), self.text(4)))
+                            }
                         }
                     }
                 })

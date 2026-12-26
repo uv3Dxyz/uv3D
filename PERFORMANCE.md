@@ -299,6 +299,43 @@ The final phase changes 128 adjacent vertex weights each frame. Skipping unchang
 
 After timing, the viewport test reads pixels to check orthographic occlusion, a selected vertex-only object, spline overlays and independent viewport rendering. The UV test checks the checker texture and UV overlay. The sculpt gallery test checks the material preview, reference overlay and brush picker. The large sculpt test measures strokes on 2,102,500 vertices. The regular test suite also validates the shader and its buffer layouts without a GPU.
 
+## Native compositor
+
+Run the CPU benchmark in PowerShell with other builds and renders idle.
+
+```powershell
+$env:RAYON_NUM_THREADS = '6'
+cargo test --release --locked --bin uv3d -- compositor_timings --ignored --nocapture --test-threads=1
+```
+
+The table shows median milliseconds for one output after one warm-up and nine timed evaluations per node. The same probe ran on the original code at `27fa7c3` and on the updated code. Each evaluation starts with a fresh intermediate cache. The test uses a 640 × 360 linear RGBA image with red and green gradients, a deterministic noise channel and opaque alpha. Exposure uses +1.25 stops. The other nodes use catalog defaults. Times exclude file I/O, graph setup, scene rendering and viewer uploads.
+
+| Node | Before (ms) | After (ms) |
+| --- | ---: | ---: |
+| Exposure | 0.764 | 0.298 |
+| Invert Color | 0.735 | 0.305 |
+| Sepia | 0.793 | 0.321 |
+| Color Balance | 1.961 | &lt;0.001 |
+| RGB Curves | 1.979 | &lt;0.001 |
+| Glare | 18.096 | 4.816 |
+| Vector Blur | 13.624 | &lt;0.001 |
+| Denoise | 9.175 | 5.375 |
+| Dilate/Erode | 4.967 | 0.505 |
+| Mask To SDF | 4.746 | 1.285 |
+| Rotate | 1.079 | &lt;0.001 |
+| Translate | 1.021 | &lt;0.001 |
+| Flip | 0.972 | &lt;0.001 |
+| Noise Texture | 13.332 | 3.605 |
+| Voronoi Texture | 5.045 | 2.015 |
+| Math | 0.747 | 0.604 |
+| Mix Color | 1.800 | 0.780 |
+| Map Range | 2.880 | 0.826 |
+| Levels | 0.315 | 0.061 |
+| Normalize | 0.675 | 0.436 |
+
+Color Balance and RGB Curves are neutral here. Vector Blur has zero motion, Rotate and Translate have no displacement and both Flip switches are off. These cases reuse the input buffer. Dilate/Erode has radius zero and still converts the image to a scalar mask. Changing those parameters exercises different code. The comparison includes corrections to the algorithms, so pixel values can change between versions.
+
+
 ## Interactive Vulkan viewport
 
 A separate run used the NVIDIA GeForce RTX 4090, solid shading and 1180 × 806 viewport regions. The camera orbited the same grid by 0.01 radians per frame at a pitch of 0.85 radians. Each phase ran for 72 frames, with the first 12 excluded.

@@ -1,7 +1,12 @@
 use super::*;
 
-pub(super) fn camera(g: &Graph, root: NodeId) -> Camera {
-    for node in g.get(root).into_iter().chain(g.nodes.iter()) {
+pub(super) fn camera(g: &Graph, order: &[NodeId]) -> Camera {
+    for node in order
+        .iter()
+        .copied()
+        .chain(g.active_render())
+        .filter_map(|id| g.get(id))
+    {
         if let Kind::Render(s) = &node.kind {
             if let Some(n) = node.inputs[0].and_then(|id| g.get(id))
                 && let Kind::Camera(c) = n.kind
@@ -174,14 +179,6 @@ impl Args<'_> {
             )),
             "FunctionNodeEulerToRotation" => Rotation(euler(p.v(0))),
             "FunctionNodeInvertRotation" => Rotation(self.rotation(0).conjugate()),
-            "ShaderNodeMix:ROTATION" => Rotation(self.rotation(1).slerp(
-                self.rotation(2),
-                if self.flag("clamp_factor") {
-                    p.f(0).clamp(0., 1.)
-                } else {
-                    p.f(0)
-                },
-            )),
             "FunctionNodeQuaternionToRotation" => {
                 let q = Quat::from_xyzw(p.f(1), p.f(2), p.f(3), p.f(0));
                 Rotation(if q.length_squared() < 1e-12 {
@@ -276,7 +273,7 @@ impl Args<'_> {
                 match o {
                     0 => Matrix(m),
                     1 => vec(t),
-                    2 => Rotation(q),
+                    2 => Rotation(if q.is_finite() { q } else { Quat::IDENTITY }),
                     3 => vec(s),
                     _ => Text(name.into()),
                 }

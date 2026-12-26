@@ -223,7 +223,160 @@ fn correct(p: Pixel, i: usize, c: Vec3) -> Vec3 {
         + p.f(i + 4)
 }
 impl Args<'_> {
+    pub(super) fn mix(&self) -> ResultNode {
+        let slot = |key: &str| {
+            self.spec
+                .inputs
+                .iter()
+                .position(|f| f.key == key)
+                .expect("mix socket")
+        };
+        let (a, b) = match self.spec.outputs[self.out].kind.as_str() {
+            "RGBA" => (slot("A_Color"), slot("B_Color")),
+            "VECTOR" => (slot("A_Vector"), slot("B_Vector")),
+            "ROTATION" => (slot("A_Rotation"), slot("B_Rotation")),
+            _ => (slot("A_Float"), slot("B_Float")),
+        };
+        let clamp = self.flag("clamp_factor");
+        let result = self.flag("clamp_result");
+        let fac = |t: f32| if clamp { t.clamp(0., 1.) } else { t };
+        let bound = |t: f32| if result { t.clamp(0., 1.) } else { t };
+        let mode = self.mode("blend_type");
+        match self.spec.outputs[self.out].kind.as_str() {
+            "ROTATION" => Ok(Rotation(
+                self.rotation(a)
+                    .slerp(self.rotation(b), fac(self.first().f(0))),
+            )),
+            "VECTOR" => {
+                let multi = self.mode("factor_mode") == "NON_UNIFORM";
+                self.map(|p| {
+                    let t = if multi {
+                        p.v(3).map(fac)
+                    } else {
+                        Vec3::splat(fac(p.f(0)))
+                    };
+                    (p.v(a) + t * (p.v(b) - p.v(a))).map(bound).extend(1.)
+                })
+            }
+            "RGBA" => self.map(|p| {
+                let color = p.c(a);
+                let mixed = blend(color.truncate(), p.v(b), mode);
+                color
+                    .truncate()
+                    .lerp(mixed, fac(p.f(0)))
+                    .map(bound)
+                    .extend(color.w)
+            }),
+            _ => self.scalar(|p| bound(p.f(a) + (p.f(b) - p.f(a)) * fac(p.f(0)))),
+        }
+    }
+    // Only reuse an image when all controls involved are uniform. A factor
+    // image can have a neutral first pixel and a non-neutral remainder.
+    fn neutral_color(&self) -> bool {
+        if self.inputs[1..]
+            .iter()
+            .any(|v| matches!(v, Signal::Image(_)))
+        {
+            return false;
+        }
+        let p = self.first();
+        match self.id {
+            "CompositorNodeBrightContrast" => p.f(1) == 0. && p.f(2) == 0.,
+            "ShaderNodeGamma" => p.f(1) == 1.,
+            "CompositorNodeExposure" => p.f(1) == 0.,
+            "CompositorNodeHueSat" => {
+                p.f(4) == 0. || (p.f(1) == 0.5 && p.f(2) == 1. && p.f(3) == 1.)
+            }
+            "CompositorNodeCurveRGB" => {
+                p.f(1) == 0.
+                    || (p.v(2) == Vec3::ZERO
+                        && p.v(3) == Vec3::ONE
+                        && self
+                            .p
+                            .curves
+                            .iter()
+                            .all(|points| points.iter().all(|[x, y]| x == y)))
+            }
+            "CompositorNodeHueCorrect" => {
+                p.f(1) == 0. || self.p.curves.iter().flatten().all(|v| v[1] == 0.5)
+            }
+            "CompositorNodeColorBalance" => {
+                p.f(1) == 0.
+                    || (self.text(2) == "Lift/Gamma/Gain"
+                        && p.f(3) == 0.
+                        && p.f(5) == 1.
+                        && p.f(7) == 1.
+                        && [4, 6, 8].iter().all(|&i| p.v(i) == Vec3::ONE))
+            }
+            "CompositorNodeColorCorrection" => {
+                p.f(1) == 0.
+                    || [2, 7, 12, 17]
+                        .iter()
+                        .all(|&k| (k..k + 4).all(|i| p.f(i) == 1.) && p.f(k + 4) == 0.)
+            }
+            "CompositorNodeInvert" => p.f(1) == 0. || (!p.b(2) && !p.b(3)),
+            "CompositorNodeConvertColorSpace" => {
+                self.mode("from_color_space") == self.mode("to_color_space")
+            }
+            _ => false,
+        }
+    }
+    // Prepare uniform controls once and read aligned pixels directly. A
+    // connected mask or parameter image still uses normalized sampling.
+    fn adjust<T: Sync>(
+        &self,
+        prepare: impl Fn(Pixel) -> T + Sync,
+        apply: impl Fn(Vec4, &T) -> Vec4 + Sync,
+    ) -> ResultNode {
+        if let Signal::Image(src) = &self.inputs[0]
+            && (1..self.inputs.len()).all(|i| self.uniform(i))
+        {
+            let controls = prepare(self.first());
+            return process(self.size, self.stop, |x, y| {
+                apply(get(src, x, y), &controls)
+            })
+            .map(Signal::Image);
+        }
+        self.map(|p| apply(p.c(0), &prepare(p)))
+    }
     pub(super) fn color(&self) -> ResultNode {
+        if matches!(self.inputs[0], Signal::Image(_) | Constant(_)) && self.neutral_color() {
+            return Ok(self.inputs[0].clone());
+        }
+        match self.id {
+            "CompositorNodeExposure" => {
+                return self.adjust(
+                    |p| p.f(1).exp2(),
+                    |a, &gain| (a.truncate() * gain).extend(a.w),
+                );
+            }
+            "CompositorNodeInvert" => {
+                return self.adjust(
+                    |p| (p.f(1), p.b(2), p.b(3)),
+                    |a, &(factor, rgb, alpha)| {
+                        let v = if rgb { 1. - a.truncate() } else { a.truncate() };
+                        a.lerp(v.extend(if alpha { 1. - a.w } else { a.w }), factor)
+                    },
+                );
+            }
+            "CompositorNodeGroup:Sepia" => {
+                return self.adjust(
+                    |p| {
+                        let tint = Vec3::new(1. + 0.7 * p.f(2), 1.05, 1. - 0.5 * p.f(2));
+                        (1. + p.f(1), Vec3::ONE.lerp(tint, p.f(3)))
+                    },
+                    |a, &(contrast, tint)| (tint * ((luma(a) - 0.5) * contrast + 0.5)).extend(a.w),
+                );
+            }
+            "CompositorNodeRGBToBW" => return self.adjust(|_| (), |a, _| gray(luma(a))),
+            _ => (),
+        }
+        let white = |key| from_json(self.setting(key)).pixel(Vec2::ZERO).truncate();
+        let whites = if self.id == "CompositorNodeColorBalance" && self.text(2) == "White Point" {
+            (white("input_whitepoint"), white("output_whitepoint"))
+        } else {
+            (Vec3::ONE, Vec3::ONE)
+        };
         let mode = self.mode("mode");
         let bt = self.mode("ycc_mode") != "ITUBT709";
         if self.id == "CompositorNodeConvertColorSpace" {
@@ -262,14 +415,10 @@ impl Args<'_> {
                         "White Point" => {
                             let from = blackbody(p.f(15))
                                 * Vec3::new(1., 1. + p.f(16) * 0.001, 1.)
-                                * from_json(self.setting("input_whitepoint"))
-                                    .pixel(Vec2::ZERO)
-                                    .truncate();
+                                * whites.0;
                             let to = blackbody(p.f(17))
                                 * Vec3::new(1., 1. + p.f(18) * 0.001, 1.)
-                                * from_json(self.setting("output_whitepoint"))
-                                    .pixel(Vec2::ZERO)
-                                    .truncate();
+                                * whites.1;
                             c * to / from.max(Vec3::splat(1e-5))
                         }
                         "Offset/Power/Slope (ASC-CDL)" => Vec3::from(std::array::from_fn(|i| {
@@ -301,7 +450,6 @@ impl Args<'_> {
                         |i| if p.b(24 + i) { t[i] } else { c[i] },
                     ))
                 }
-                "CompositorNodeExposure" => c * p.f(1).exp2(),
                 "ShaderNodeGamma" => c.map(|x| if x > 0. { x.powf(p.f(1)) } else { x }),
                 "CompositorNodeHueCorrect" => {
                     let mut h = split(c, "HSV", false);
@@ -345,24 +493,27 @@ impl Args<'_> {
                 }
                 "CompositorNodeAlphaOver" => {
                     let fg = p.c(1);
-                    let alpha = fg.w * p.f(2);
+                    let factor = p.f(2).clamp(0., 1.);
+                    let alpha = fg.w * factor;
                     let k = match self.text(3) {
                         "Disjoint Over" => a.w.min(1. - alpha),
                         "Conjoint Over" => (a.w - alpha).max(0.),
                         _ => a.w * (1. - alpha),
                     };
                     let w = alpha + k;
-                    return ((c * k + fg.truncate() * alpha) * div(1., w)).extend(w);
+                    let weight = if p.b(4) { alpha } else { factor };
+                    return ((c * k + fg.truncate() * weight) * div(1., w)).extend(w);
                 }
                 "ShaderNodeBlackbody" => blackbody(p.f(0)),
                 "ShaderNodeValToRGB" => {
                     let stops = &self.p.ramp;
+                    let value = p.f(0);
                     let i = stops
-                        .partition_point(|(x, _)| *x < p.f(0))
+                        .partition_point(|(x, _)| *x < value)
                         .clamp(1, stops.len() - 1);
                     let (x, a) = stops[i - 1];
                     let (y, b) = stops[i];
-                    let rgba = Vec4::from(a).lerp(b.into(), ramp(p.f(0), x, y));
+                    let rgba = Vec4::from(a).lerp(b.into(), ramp(value, x, y));
                     return if self.out == 0 { rgba } else { gray(rgba.w) };
                 }
                 "CompositorNodeCombineColor" => {
@@ -371,45 +522,43 @@ impl Args<'_> {
                 "CompositorNodeConvertToDisplay" => transfer(c, p.b(1), 0.),
                 "CompositorNodeZcombine" => {
                     let b = p.c(2);
-                    let (front, back) = if p.f(1) <= p.f(3) { (a, b) } else { (b, a) };
+                    let (za, zb) = (p.f(1), p.f(3));
                     if self.out == 1 {
-                        return gray(p.f(1).min(p.f(3)));
+                        return gray(za.min(zb));
                     }
-                    if !p.b(4) {
-                        return front;
-                    }
-                    let k = back.w * (1. - front.w);
-                    let w = front.w + k;
-                    return ((front.truncate() * front.w + back.truncate() * k) * div(1., w))
-                        .extend(w);
-                }
-                "CompositorNodeInvert" => {
-                    return a.lerp(
-                        (if p.b(2) { 1. - c } else { c }).extend(if p.b(3) {
-                            1. - a.w
-                        } else {
-                            a.w
-                        }),
-                        p.f(1),
-                    );
-                }
-                "ShaderNodeMix:RGBA" => {
-                    let t = if self.flag("clamp_factor") {
-                        p.f(0).clamp(0., 1.)
-                    } else {
-                        p.f(0)
+                    let alpha = p.b(4);
+                    let composite = |front: Vec4, back: Vec4| {
+                        if !alpha {
+                            return front;
+                        }
+                        let k = back.w * (1. - front.w);
+                        let w = front.w + k;
+                        ((front.truncate() * front.w + back.truncate() * k) * div(1., w)).extend(w)
                     };
-                    let v = p
-                        .v(1)
-                        .lerp(blend(p.v(1), p.v(2), self.mode("blend_type")), t);
-                    return (if self.flag("clamp_result") {
-                        v.clamp(Vec3::ZERO, Vec3::ONE)
-                    } else {
-                        v
-                    })
-                    .extend(p.c(1).w);
+                    let (front, back) = if za <= zb { (a, b) } else { (b, a) };
+                    let color = composite(front, back);
+                    if !p.b(5) || (self.uniform(1) && self.uniform(3)) {
+                        return color;
+                    }
+                    // Smooth coverage only where the depth ordering changes.
+                    let step = dims(self.size).recip();
+                    let mut edges = 0;
+                    for offset in [Vec2::X, Vec2::Y, Vec2::NEG_X, Vec2::NEG_Y] {
+                        let q = Pixel {
+                            uv: p.uv + offset * step,
+                            ..p
+                        };
+                        edges += i32::from((q.f(1) <= q.f(3)) != (za <= zb));
+                    }
+                    if edges == 0 {
+                        return color;
+                    }
+                    let other = composite(back, front);
+                    let t = edges as f32 * 0.125;
+                    let w = color.w + (other.w - color.w) * t;
+                    let rgb = (color.truncate() * color.w).lerp(other.truncate() * other.w, t);
+                    return (rgb * div(1., w)).extend(w);
                 }
-                "CompositorNodeRGBToBW" => return gray(y),
                 "CompositorNodeSeparateColor" => {
                     return gray(split(c, mode, bt).extend(a.w)[self.out]);
                 }
@@ -423,13 +572,6 @@ impl Args<'_> {
                 "CompositorNodePosterize" => {
                     let n = p.f(1).max(2.) - 1.;
                     (c * n).round() / n
-                }
-                "CompositorNodeGroup:Sepia" => {
-                    let v = (y - 0.5) * (1. + p.f(1)) + 0.5;
-                    Vec3::splat(v).lerp(
-                        Vec3::new(1. + 0.7 * p.f(2), 1.05, 1. - 0.5 * p.f(2)) * v,
-                        p.f(3),
-                    )
                 }
                 "CompositorNodeGroup:Split Toning" => {
                     let t = ramp(y, p.f(5) - p.f(6), p.f(5) + p.f(6));

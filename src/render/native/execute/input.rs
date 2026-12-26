@@ -40,7 +40,14 @@ pub(super) struct Clip {
     tracks: HashMap<String, BTreeMap<i32, Track>>,
 }
 impl Clip {
-    pub(super) fn load(a: &Args) -> Result<Self, String> {
+    pub(super) fn load<'a>(a: &'a Args) -> Result<&'a Self, String> {
+        a.cache
+            .clip
+            .get_or_init(|| Self::read(a))
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+    fn read(a: &Args) -> Result<Self, String> {
         let path = if a.id == "CompositorNodeMovieClip" {
             let Some(path) = a.p.tracking.as_deref() else {
                 return Ok(Self::default());
@@ -66,8 +73,11 @@ impl Clip {
         Ok(clip)
     }
     pub(super) fn at(&self, frame: f32) -> Track {
-        let before = self.frames.range(..=frame.floor() as i32).next_back();
-        let after = self.frames.range(frame.ceil() as i32..).next();
+        Self::sample(&self.frames, frame)
+    }
+    fn sample(frames: &BTreeMap<i32, Track>, frame: f32) -> Track {
+        let before = frames.range(..=frame.floor() as i32).next_back();
+        let after = frames.range(frame.ceil() as i32..).next();
         let (Some((&i, a)), Some((&j, b))) = (before, after) else {
             return before.or(after).map(|(_, v)| *v).unwrap_or_default();
         };
@@ -185,8 +195,6 @@ impl Args<'_> {
             let t = Clip::load(self)?.at(self.frame as f32);
             return Ok(num([t.offset.x, t.offset.y, t.scale, t.angle][self.out - 2]));
         }
-        let mut c = Compositor::new(Op::Image);
-        c.path = self.sequence_path(index);
         let ext = self
             .c
             .path
@@ -194,16 +202,21 @@ impl Args<'_> {
             .unwrap_or_default()
             .to_string_lossy()
             .to_ascii_lowercase();
-        let src = match ext.as_str() {
-            "gif" => gif_image(&self.c.path, index, self.stop)?,
+        let decode = |index| match ext.as_str() {
+            "gif" => gif_image(&self.c.path, index, self.stop),
             #[cfg(windows)]
             "mp4" | "mov" | "avi" | "mkv" | "webm" | "wmv"
                 if self.id == "CompositorNodeMovieClip" =>
             {
-                video::frame(&self.c.path, index, self.stop)?
+                video::frame(&self.c.path, index, self.stop)
             }
-            _ => composite::apply(&c, &[], self.size, self.stop)?,
+            _ => {
+                let mut c = Compositor::new(Op::Image);
+                c.path = self.sequence_path(index);
+                composite::apply(&c, &[], self.size, self.stop)
+            }
         };
+        let src = self.cache.image.get_or_init(|| decode(index)).clone()?;
         if self.id == "CompositorNodeMask" {
             let p = self.first();
             let size = if self.text(0) == "Scene Size" {
@@ -211,14 +224,67 @@ impl Args<'_> {
             } else {
                 checked(Vec2::new(p.f(1), p.f(2)))?
             };
-            let scale = Vec2::new(src.width() as f32, src.height() as f32) / dims(size);
-            let alpha = src.pixels().any(|c| c[3] < 1.);
-            return process(size, self.stop, |x, y| {
-                let v = sample(&src, (Vec2::new(x as f32, y as f32) + 0.5) * scale - 0.5);
-                let m = if alpha { v.w } else { luma(v) };
-                gray(if p.b(3) { m } else { f32::from(m >= 0.5) })
-            })
-            .map(Signal::Image);
+            // A sequence is sampled linearly in time. Merge contributions
+            // before decoding so each frame is loaded at most once.
+            let mut weights = BTreeMap::<u32, f32>::new();
+            let samples = if p.b(4) { p.int(5).clamp(1, 64) } else { 1 };
+            let shutter = p.f(6).clamp(0., 64.);
+            for i in 0..samples {
+                let t = ((i as f32 + 0.5) / samples as f32 - 0.5) * shutter;
+                let lo = t.floor() as i32;
+                let f = t - t.floor();
+                for (offset, weight) in [(lo, 1. - f), (lo + 1, f)] {
+                    if weight == 0. {
+                        continue;
+                    }
+                    let key = index.saturating_add_signed(offset);
+                    *weights.entry(key).or_default() += weight / samples as f32;
+                }
+            }
+            if weights.len() > 1 && ext != "gif" {
+                let current = self.sequence_path(index);
+                let mut missing = 0.;
+                weights.retain(|&key, weight| {
+                    if key != index {
+                        let path = self.sequence_path(key);
+                        if path == current || !path.is_file() {
+                            missing += *weight;
+                            return false;
+                        }
+                    }
+                    true
+                });
+                if missing > 0. {
+                    *weights.entry(index).or_default() += missing;
+                }
+            }
+            let mut result: Option<Image> = None;
+            let feather = p.b(3);
+            for (key, weight) in weights {
+                check(self.stop)?;
+                let frame = if key == index {
+                    src.clone()
+                } else {
+                    decode(key)?
+                };
+                let extent = Vec2::new(frame.width() as f32, frame.height() as f32);
+                let scale = extent / dims(size);
+                let alpha = frame.pixels().any(|c| c[3] < 1.);
+                result = Some(process(size, self.stop, |x, y| {
+                    let v = if scale == Vec2::ONE {
+                        get(&frame, x, y)
+                    } else {
+                        let pos = (Vec2::new(x as f32, y as f32) + 0.5) * scale - 0.5;
+                        sample(&frame, pos.clamp(Vec2::ZERO, extent - 1.))
+                    };
+                    let m = if alpha { v.w } else { luma(v) };
+                    let value = if feather { m } else { f32::from(m >= 0.5) };
+                    gray(result.as_ref().map_or(0., |img| get(img, x, y).x) + weight * value)
+                })?);
+            }
+            return result
+                .map(Signal::Image)
+                .ok_or_else(|| "Mask has no samples".into());
         }
         if self.out == 1 {
             return process([src.width(), src.height()], self.stop, |x, y| {
@@ -230,21 +296,51 @@ impl Args<'_> {
     }
     fn draw_text(&self) -> ResultNode {
         let p = self.first();
-        let font = if self.text(1).is_empty() {
-            Font::from_bytes(epaint_default_fonts::UBUNTU_LIGHT, Default::default())
-        } else {
-            Font::from_bytes(read(Path::new(self.text(1)), 32 << 20)?, Default::default())
+        if self.text(0).len() > 65536 {
+            return Err("Text exceeds 64 KiB".into());
         }
-        .map_err(str::to_string)?;
+        static BUNDLED: std::sync::OnceLock<Result<Font, &'static str>> =
+            std::sync::OnceLock::new();
+        let custom;
+        let font = if self.text(1).is_empty() {
+            BUNDLED
+                .get_or_init(|| {
+                    Font::from_bytes(epaint_default_fonts::UBUNTU_LIGHT, Default::default())
+                })
+                .as_ref()
+                .map_err(|e| e.to_string())?
+        } else {
+            custom = Font::from_bytes(read(Path::new(self.text(1)), 32 << 20)?, Default::default())
+                .map_err(str::to_string)?;
+            &custom
+        };
+        let px = p.f(2).clamp(1., 1024.);
         let [w, h] = self.size;
         let mut layout = Layout::new(CoordinateSystem::PositiveYDown);
         let width = if p.b(5) {
             p.f(6).clamp(1., w as f32)
         } else {
-            w as f32
+            // Lay out a whole line before clipping it to the canvas.
+            self.text(0)
+                .lines()
+                .map(|line| {
+                    line.chars()
+                        .map(|c| font.metrics(c, px).advance_width.ceil())
+                        .sum::<f32>()
+                })
+                .fold(w as f32, f32::max)
         };
         layout.reset(&LayoutSettings {
-            x: (w as f32 - width) * 0.5,
+            x: (w as f32 - width)
+                * if p.b(5) {
+                    0.5
+                } else {
+                    match self.text(3) {
+                        "Left" => 0.,
+                        "Right" => 1.,
+                        _ => 0.5,
+                    }
+                },
             max_height: Some(h as f32),
             max_width: Some(width),
             horizontal_align: match self.text(3) {
@@ -259,17 +355,16 @@ impl Args<'_> {
             },
             ..Default::default()
         });
-        if self.text(0).len() > 65536 {
-            return Err("Text exceeds 64 KiB".into());
-        }
-        layout.append(
-            &[&font],
-            &TextStyle::new(self.text(0), p.f(2).clamp(1., 1024.), 0),
-        );
+        layout.append(&[font], &TextStyle::new(self.text(0), px, 0));
         let mut mask = image::GrayImage::new(w, h);
         for glyph in layout.glyphs() {
             check(self.stop)?;
-            if glyph.width == 0 || glyph.y > h as f32 || glyph.y + (glyph.height as f32) < 0. {
+            if glyph.width == 0
+                || glyph.x >= w as f32
+                || glyph.x + glyph.width as f32 <= 0.
+                || glyph.y > h as f32
+                || glyph.y + (glyph.height as f32) < 0.
+            {
                 continue;
             }
             let (_, bitmap) = font.rasterize_config(glyph.key);
@@ -310,6 +405,7 @@ impl Args<'_> {
                         }),
                         _ => Value::from(&**s),
                     },
+                    Signal::Integer(i) => Value::from(*i),
                     _ => Value::from(self.first().f(i)),
                 };
                 (key, v)
@@ -321,6 +417,11 @@ impl Args<'_> {
             self.mode("data_type"),
             &args,
         )?;
+        if self.spec.outputs[self.out].kind == "INT"
+            || (self.id == "FunctionNodeStringToValue" && self.mode("data_type") == "INT")
+        {
+            return Ok(Signal::Integer(v.as_f64().unwrap_or_default() as i32));
+        }
         Ok(from_json(&v))
     }
     pub(super) fn input(&self, g: &Graph) -> ResultNode {
@@ -329,7 +430,12 @@ impl Args<'_> {
         let d = dims(self.size);
         let result = match self.id {
             "FunctionNodeInputBool" => num(f32::from(self.flag("boolean"))),
-            "FunctionNodeInputInt" => num(self.number("integer")),
+            "FunctionNodeInputInt" => Signal::Integer(
+                self.setting("integer")
+                    .as_i64()
+                    .unwrap_or_default()
+                    .clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+            ),
             "FunctionNodeInputIntVector" | "FunctionNodeInputVector" => {
                 from_json(self.setting("vector"))
             }
@@ -360,7 +466,10 @@ impl Args<'_> {
             }
             "CompositorNodeStringToImage" => return self.draw_text(),
             "CompositorNodeBlankImage" => {
-                return process(checked(p.xy(1))?, self.stop, |_, _| p.c(0)).map(Signal::Image);
+                return process(checked(p.xy(1))?, self.stop, |x, y| {
+                    self.inputs[0].pixel((Vec2::new(x as f32, y as f32) + 0.5) / p.xy(1).round())
+                })
+                .map(Signal::Image);
             }
             "CompositorNodeImageCoordinates" => {
                 return self.raster(|p| {
@@ -408,7 +517,8 @@ impl Args<'_> {
                     let tracks = clip
                         .tracks
                         .values()
-                        .filter_map(|t| t.range(..=self.frame).next_back().map(|(_, v)| *v))
+                        .filter(|t| !t.is_empty())
+                        .map(|t| Clip::sample(t, frame))
                         .collect::<Vec<_>>();
                     if tracks.is_empty() {
                         vec(track.color)
@@ -487,11 +597,16 @@ impl Args<'_> {
             }
             "NodeImplicitConversion" => match self.mode("data_type") {
                 "FLOAT" => return self.scalar(|p| p.f(0)),
-                "INT" => return self.scalar(|p| p.f(0).trunc()),
+                "INT" => return self.integer(|p| p.int(0)),
+                "INT_VECTOR" => return self.map(|p| p.v(0).trunc().extend(1.)),
                 "BOOLEAN" => return self.scalar(|p| f32::from(p.b(0))),
                 "ROTATION" => Rotation(self.rotation(0)),
                 "MATRIX" => Matrix(self.mat(0)),
-                "STRING" => Text(p.f(0).to_string().into()),
+                "STRING" => match &self.inputs[0] {
+                    Text(t) => Text(t.clone()),
+                    Signal::Integer(v) => Text(v.to_string().into()),
+                    _ => Text(p.f(0).to_string().into()),
+                },
                 "VECTOR" => return self.map(|p| p.v(0).extend(1.)),
                 _ => self.inputs[0].clone(),
             },

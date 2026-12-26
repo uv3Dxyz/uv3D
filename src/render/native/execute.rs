@@ -31,6 +31,7 @@ mod warp;
 enum Signal {
     Image(Image),
     Constant(Vec4),
+    Integer(i32),
     Text(Arc<str>),
     Matrix(Mat4),
     Rotation(Quat),
@@ -84,6 +85,7 @@ impl Signal {
     fn image(&self, size: [u32; 2], stop: &AtomicBool) -> Result<Image, String> {
         match self {
             Self::Image(im) => Ok(im.clone()),
+            Self::Integer(i) => process(size, stop, |_, _| gray(*i as f32)),
             Constant(v) => process(size, stop, |_, _| *v),
             _ => Err(
                 "Convert the selected socket to a color, vector or number for image preview".into(),
@@ -98,6 +100,7 @@ impl Signal {
                     .to_array();
                 get(im, x.min(im.width() - 1), y.min(im.height() - 1))
             }
+            Self::Integer(i) => gray(*i as f32),
             Constant(v) => *v,
             Rotation(q) => Vec4::from(q.to_array()),
             Matrix(m) => m.w_axis,
@@ -130,6 +133,7 @@ pub(in crate::render) struct Frame<'a> {
     size: [u32; 2],
     stop: &'a AtomicBool,
     depth: usize,
+    camera: Camera,
     pub(in crate::render) index_pass: Option<Image>,
 }
 impl<'a> Frame<'a> {
@@ -146,6 +150,7 @@ impl<'a> Frame<'a> {
             size,
             stop,
             depth: 0,
+            camera: space::camera(g, order),
             index_pass: None,
         };
         for &id in order {
@@ -201,7 +206,6 @@ impl<'a> Frame<'a> {
         g: &Graph,
         n: &Node,
         c: &Compositor,
-        root: NodeId,
     ) -> Result<(), String> {
         check(self.stop)?;
         let links = n
@@ -223,11 +227,6 @@ impl<'a> Frame<'a> {
                     .transpose()
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let size = links
-            .iter()
-            .flatten()
-            .find_map(Signal::size)
-            .unwrap_or(self.size);
         let mut outputs = BTreeMap::new();
         if n.muted || c.op.is_pass() || (c.op.backend().is_some() && !c.op.has_controls()) {
             outputs.insert(
@@ -239,28 +238,34 @@ impl<'a> Frame<'a> {
                     .ok_or_else(|| format!("Connect an image to {}", n.name))?,
             );
         } else if let Some(entry) = c.op.backend() {
-            let mut args = Args::new(c, entry.spec(), links, size, self.stop);
-            args.render_size = self.size;
+            let mut args = Args::new(c, entry.spec(), links, self.size, self.stop);
             args.index_pass = self.index_pass.take();
             args.frame = g.timeline.frame;
-            args.camera = space::camera(g, root);
-            for out in self
+            args.camera = self.camera;
+            let requested = self
                 .requested
                 .remove(&n.id)
-                .unwrap_or_else(|| BTreeSet::from([0]))
+                .unwrap_or_else(|| BTreeSet::from([0]));
+            if requested
+                .last()
+                .is_some_and(|&i| i >= args.spec.outputs.len())
             {
-                args.out = out;
-                if out >= args.spec.outputs.len() {
-                    return Err(format!("Invalid output on {}", n.name));
+                return Err(format!("Invalid output on {}", n.name));
+            }
+            if args.id == "CompositorNodeGroup" {
+                outputs = self.group(&args, &requested)?;
+            } else {
+                for out in requested {
+                    args.out = out;
+                    outputs.insert(out, args.evaluate(g)?);
                 }
-                let value = if args.id == "CompositorNodeGroup" {
-                    self.group(&args)?
-                } else {
-                    args.evaluate(g)?
-                };
-                outputs.insert(out, value);
             }
         } else {
+            let size = links
+                .iter()
+                .flatten()
+                .find_map(Signal::size)
+                .unwrap_or(self.size);
             let inputs = links
                 .iter()
                 .map(|s| s.as_ref().map(|s| s.image(size, self.stop)).transpose())
@@ -273,7 +278,11 @@ impl<'a> Frame<'a> {
         self.values.insert(n.id, outputs);
         Ok(())
     }
-    fn group(&self, a: &Args) -> ResultNode {
+    fn group(
+        &self,
+        a: &Args,
+        requested: &BTreeSet<usize>,
+    ) -> Result<BTreeMap<usize, Signal>, String> {
         if self.depth >= 8 {
             return Err("Compositor group nesting exceeds eight projects".into());
         }
@@ -294,10 +303,11 @@ impl<'a> Frame<'a> {
                 .collect::<Vec<_>>()
         };
         let inputs = endpoints("NodeGroupInput");
-        let target = *endpoints("NodeGroupOutput")
-            .get(a.out)
-            .ok_or("Missing Group Output in linked uv3D project")?;
-        let order = job::order(&graph, target, &[])?;
+        let targets = endpoints("NodeGroupOutput");
+        if requested.last().is_some_and(|&i| i >= targets.len()) {
+            return Err("Missing Group Output in linked uv3D project".into());
+        }
+        let order = job::order_outputs(&graph, requested.iter().map(|&i| targets[i]))?;
         let mut frame = Self::new(&graph, &order, a.size, self.stop);
         frame.depth = self.depth + 1;
         for id in order {
@@ -314,15 +324,27 @@ impl<'a> Frame<'a> {
                     )]),
                 );
             } else {
-                frame.evaluate(&graph, n, c, target)?;
+                frame.evaluate(&graph, n, c)?;
             }
             frame.release(n);
         }
-        frame.result(target).cloned()
+        requested
+            .iter()
+            .map(|&i| Ok((i, frame.result(targets[i])?.clone())))
+            .collect()
     }
 }
 
+// Per invocation, shared across the requested sockets of a single node.
+#[derive(Default)]
+struct Intermediates {
+    clip: std::sync::OnceLock<Result<input::Clip, String>>,
+    image: std::sync::OnceLock<Result<Image, String>>,
+    glow: std::sync::OnceLock<Result<Image, String>>,
+    levels: std::sync::OnceLock<Result<[f32; 4], String>>,
+}
 struct Args<'a> {
+    cache: Intermediates,
     id: &'static str,
     spec: &'static Spec,
     p: &'a Parameters,
@@ -353,7 +375,18 @@ impl Pixel<'_> {
         self.v(i).truncate()
     }
     fn f(self, i: usize) -> f32 {
-        luma(self.c(i))
+        let v = self.c(i);
+        if v.x == v.y && v.x == v.z {
+            v.x
+        } else {
+            luma(v)
+        }
+    }
+    fn int(self, i: usize) -> i32 {
+        match self.inputs[i] {
+            Signal::Integer(v) => v,
+            _ => self.f(i) as i32,
+        }
     }
     fn b(self, i: usize) -> bool {
         self.f(i) != 0.
@@ -370,13 +403,30 @@ impl<'a> Args<'a> {
         size: [u32; 2],
         stop: &'a AtomicBool,
     ) -> Self {
+        let render_size = size;
+        let size = links
+            .iter()
+            .flatten()
+            .find_map(Signal::size)
+            .unwrap_or(size);
         let p = c.catalog.as_deref().unwrap();
         let linked = links.iter().map(Option::is_some).collect::<Vec<_>>();
         let mut inputs = spec
             .inputs
             .iter()
             .zip(links)
-            .map(|(f, l)| l.unwrap_or_else(|| from_json(p.inputs.get(&f.key).unwrap_or(&f.value))))
+            .map(|(f, l)| {
+                l.unwrap_or_else(|| {
+                    let v = p.inputs.get(&f.key).unwrap_or(&f.value);
+                    if f.kind == "INT"
+                        && let Some(i) = v.as_i64()
+                    {
+                        Signal::Integer(i.clamp(i32::MIN as i64, i32::MAX as i64) as i32)
+                    } else {
+                        from_json(v)
+                    }
+                })
+            })
             .collect::<Vec<_>>();
         if !spec.constant {
             for ((slot, ..), &value) in c.op.catalog_channels().zip(&c.scalar_inputs) {
@@ -386,6 +436,7 @@ impl<'a> Args<'a> {
             }
         }
         Self {
+            cache: Default::default(),
             id: &spec.id,
             spec,
             p,
@@ -394,7 +445,7 @@ impl<'a> Args<'a> {
             linked,
             out: p.output,
             size,
-            render_size: size,
+            render_size,
             stop,
             frame: 1,
             camera: Camera::default(),
@@ -457,6 +508,19 @@ impl<'a> Args<'a> {
     fn image(&self, i: usize) -> Result<Image, String> {
         self.inputs[i].image(self.size, self.stop)
     }
+    fn uniform(&self, i: usize) -> bool {
+        !matches!(self.inputs[i], Signal::Image(_))
+    }
+    fn fixed(&self, i: usize, value: f32) -> bool {
+        self.uniform(i) && self.first().f(i) == value
+    }
+    fn integer(&self, f: impl Fn(Pixel) -> i32 + Sync) -> ResultNode {
+        if self.inputs.iter().any(|v| matches!(v, Signal::Image(_))) {
+            self.raster(|p| gray(f(p) as f32))
+        } else {
+            Ok(Signal::Integer(f(self.first())))
+        }
+    }
     fn raster(&self, f: impl Fn(Pixel) -> Vec4 + Sync) -> ResultNode {
         process(self.size, self.stop, |x, y| f(self.pixel(x, y))).map(Signal::Image)
     }
@@ -481,9 +545,16 @@ impl<'a> Args<'a> {
             .clamp(1, points.len() - 1);
         let [a, b] = points[k - 1];
         let [c, d] = points[k];
-        b + (d - b) * ramp(x, a, c)
+        // RGB and numeric curves extrapolate their end segments for HDR inputs.
+        b + (d - b)
+            * if a == c {
+                ramp(x, a, c)
+            } else {
+                (x - a) / (c - a)
+            }
     }
     fn evaluate(&self, g: &Graph) -> ResultNode {
+        check(self.stop)?;
         if self.spec.constant {
             let f = &self.spec.outputs[self.out];
             return Ok(if let Some(&v) = self.c.scalar_inputs.first() {
@@ -491,6 +562,9 @@ impl<'a> Args<'a> {
             } else {
                 from_json(self.p.outputs.get(&f.key).unwrap_or(&f.value))
             });
+        }
+        if self.id.starts_with("ShaderNodeMix:") {
+            return self.mix();
         }
         match self.id {
             "CompositorNodeBrightContrast"
@@ -511,7 +585,6 @@ impl<'a> Args<'a> {
             | "CompositorNodeConvertToDisplay"
             | "CompositorNodeZcombine"
             | "CompositorNodeInvert"
-            | "ShaderNodeMix:RGBA"
             | "CompositorNodeRGBToBW"
             | "CompositorNodeSeparateColor"
             | "CompositorNodeSetAlpha"
@@ -609,13 +682,11 @@ impl<'a> Args<'a> {
             | "FunctionNodeIntegerMath"
             | "ShaderNodeMapRange"
             | "ShaderNodeMath"
-            | "ShaderNodeMix:FLOAT"
             | "FunctionNodeRandomValue"
             | "CompositorNodeRelativeToPixel"
             | "ShaderNodeCombineXYZ"
             | "FunctionNodeGetVectorComponent"
             | "ShaderNodeMapRange:VECTOR"
-            | "ShaderNodeMix:VECTOR"
             | "ShaderNodeRadialTiling"
             | "ShaderNodeSeparateXYZ"
             | "ShaderNodeVectorCurve"
@@ -647,7 +718,6 @@ impl<'a> Args<'a> {
             | "FunctionNodeAxisAngleToRotation"
             | "FunctionNodeEulerToRotation"
             | "FunctionNodeInvertRotation"
-            | "ShaderNodeMix:ROTATION"
             | "FunctionNodeQuaternionToRotation"
             | "FunctionNodeRotateRotation"
             | "FunctionNodeRotateVector"

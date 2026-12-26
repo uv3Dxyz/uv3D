@@ -46,15 +46,14 @@ pub(super) struct Field {
 }
 impl Field {
     fn accepts(&self, value: &Value) -> bool {
+        let finite = |v: &Value| v.as_f64().is_some_and(|x| (x as f32).is_finite());
         match (&self.value, value) {
             (Value::Bool(_), Value::Bool(_)) => true,
             (Value::String(_), Value::String(s)) => {
                 self.options.is_empty() || self.options.contains(s)
             }
-            (Value::Number(_), Value::Number(_)) => true,
-            (Value::Array(a), Value::Array(b)) => {
-                a.len() == b.len() && b.iter().all(Value::is_number)
-            }
+            (Value::Number(_), Value::Number(_)) => finite(value),
+            (Value::Array(a), Value::Array(b)) => a.len() == b.len() && b.iter().all(finite),
             _ => false,
         }
     }

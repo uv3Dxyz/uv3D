@@ -92,6 +92,11 @@ fn invalid_properties_and_socket_overrides_are_rejected() {
         .insert("name".into(), json!("invalid"));
     assert!(g.validate().is_err());
     params(&mut g, b).settings.clear();
+    params(&mut g, b)
+        .inputs
+        .insert("Image".into(), json!([1e100, 0, 1, 1]));
+    assert!(g.validate().is_err());
+    params(&mut g, b).inputs.clear();
     params(&mut g, b).links.insert(0, 1);
     let other = add(&mut g, "CompositorNodeRGB", None);
     assert!(g.connect(other, b, 0));
@@ -181,10 +186,7 @@ fn cancel_native_compositor() {
     let Kind::Compositor(c) = &node.kind else {
         unreachable!()
     };
-    assert_eq!(
-        frame.evaluate(&g, node, c, n).unwrap_err(),
-        "Render cancelled"
-    );
+    assert_eq!(frame.evaluate(&g, node, c).unwrap_err(), "Render cancelled");
 }
 
 #[test]

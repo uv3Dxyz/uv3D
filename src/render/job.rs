@@ -136,18 +136,18 @@ pub(super) fn target(graph: &Graph, root: NodeId) -> NodeId {
         .map_or(root, |v| v.0)
 }
 
-pub(super) fn order(
+fn order(g: &Graph, output: NodeId, files: &[(NodeId, Format)]) -> Result<Vec<NodeId>, String> {
+    order_outputs(
+        g,
+        std::iter::once(output).chain(files.iter().map(|&(id, _)| id).filter(|&id| id != output)),
+    )
+}
+
+pub(super) fn order_outputs(
     g: &Graph,
-    output: NodeId,
-    files: &[(NodeId, Format)],
+    outputs: impl Iterator<Item = NodeId>,
 ) -> Result<Vec<NodeId>, String> {
-    let mut stack = vec![(output, false)];
-    stack.extend(
-        files
-            .iter()
-            .filter(|(id, _)| *id != output)
-            .map(|&(id, _)| (id, false)),
-    );
+    let mut stack = outputs.map(|id| (id, false)).collect::<Vec<_>>();
     let mut active = HashSet::new();
     let mut done = HashSet::new();
     let mut result = Vec::new();
@@ -427,7 +427,7 @@ impl Worker<'_> {
                         frame.index_pass = c
                             .crypto_pass()
                             .and_then(|pass| layers.get(&(n.inputs[0]?, pass)).cloned());
-                        frame.evaluate(g, n, c, root)?;
+                        frame.evaluate(g, n, c)?;
                     }
                     if let Some((path, format)) = files.get(&id) {
                         save(path, *format, &frame.image(id)?, None, &self.control.stop)?;

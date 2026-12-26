@@ -85,10 +85,42 @@ fn integer(op: &str, a: i32, b: i32, c: i32) -> i32 {
         "MULTIPLY_ADD" => a.wrapping_mul(b).wrapping_add(c),
         "DIVIDE" => a.checked_div(b).unwrap_or_default(),
         "NEGATE" => a.wrapping_neg(),
-        "POWER" => a.wrapping_pow(b.max(0) as u32),
-        "DIVIDE_ROUND" => div(a as f32, b as f32).round() as i32,
-        "DIVIDE_FLOOR" => div(a as f32, b as f32).floor() as i32,
-        "DIVIDE_CEIL" => div(a as f32, b as f32).ceil() as i32,
+        "POWER" if b < 0 => match a {
+            1 => 1,
+            -1 => {
+                if b & 1 == 0 {
+                    1
+                } else {
+                    -1
+                }
+            }
+            _ => 0,
+        },
+        "POWER" => a.wrapping_pow(b as u32),
+        "ABSOLUTE" => a.wrapping_abs(),
+        "MINIMUM" => a.min(b),
+        "MAXIMUM" => a.max(b),
+        "SIGN" => a.signum(),
+        "MODULO" => a.checked_rem(b).unwrap_or(0),
+        "FLOORED_MODULO" => {
+            let rem = a.checked_rem(b).unwrap_or(0);
+            if rem != 0 && (rem < 0) != (b < 0) {
+                rem + b
+            } else {
+                rem
+            }
+        }
+        "DIVIDE_ROUND" | "DIVIDE_FLOOR" | "DIVIDE_CEIL" => {
+            if b == 0 {
+                return 0;
+            }
+            let q = f64::from(a) / f64::from(b);
+            (match op {
+                "DIVIDE_ROUND" => q.round(),
+                "DIVIDE_FLOOR" => q.floor(),
+                _ => q.ceil(),
+            }) as i32
+        }
         "GCD" | "LCM" => {
             let (mut x, mut y) = (a.unsigned_abs(), b.unsigned_abs());
             while y != 0 {
@@ -118,7 +150,7 @@ impl Args<'_> {
         let op = self.mode("operation");
         match self.id {
             "FunctionNodeBitMath" | "FunctionNodeIntegerMath" => {
-                self.scalar(|p| integer(op, p.f(0) as i32, p.f(1) as i32, p.f(2) as i32) as f32)
+                self.integer(|p| integer(op, p.int(0), p.int(1), p.int(2)))
             }
             "FunctionNodeBooleanMath" => self.scalar(|p| {
                 let (a, b) = (p.b(0), p.b(1));
@@ -142,36 +174,55 @@ impl Args<'_> {
                     p.f(0).max(a).min(b)
                 }
             }),
-            "FunctionNodeCompare" => self.scalar(|p| {
-                let mut ord = p.f(0).total_cmp(&p.f(1));
-                if matches!(self.mode("data_type"), "STRING" | "OBJECT" | "FONT") {
-                    ord = self.text(0).cmp(self.text(1))
-                }
-                if matches!(self.mode("data_type"), "VECTOR" | "RGBA") {
-                    let (a, b) = (p.v(0), p.v(1));
-                    ord = match self.mode("mode") {
-                        "LENGTH" => a.length().total_cmp(&b.length()),
-                        "AVERAGE" => a.element_sum().total_cmp(&b.element_sum()),
-                        "DOT_PRODUCT" => a.dot(b).total_cmp(&0.),
-                        "DIRECTION" => a
-                            .normalize_or_zero()
-                            .dot(b.normalize_or_zero())
-                            .total_cmp(&1.),
-                        _ => a
-                            .to_array()
-                            .partial_cmp(&b.to_array())
-                            .unwrap_or(std::cmp::Ordering::Equal),
-                    };
-                }
-                f32::from(match op {
+            "FunctionNodeCompare" => {
+                let kind = self.mode("data_type");
+                let mode = self.mode("mode");
+                let compare = |ord: std::cmp::Ordering| match op {
                     "LESS_THAN" => ord.is_lt(),
                     "LESS_EQUAL" => ord.is_le(),
                     "GREATER_THAN" => ord.is_gt(),
                     "GREATER_EQUAL" => ord.is_ge(),
                     "EQUAL" => ord.is_eq(),
                     _ => ord.is_ne(),
+                };
+                self.scalar(|p| {
+                    let ord = match kind {
+                        "STRING" | "OBJECT" | "FONT" => self.text(0).cmp(self.text(1)),
+                        "INT" => p.int(0).cmp(&p.int(1)),
+                        "VECTOR" | "RGBA" => {
+                            let (a, b) = (p.v(0), p.v(1));
+                            match mode {
+                                "LENGTH" => a.length().total_cmp(&b.length()),
+                                "AVERAGE" => a.element_sum().total_cmp(&b.element_sum()),
+                                "DOT_PRODUCT" => a.dot(b).total_cmp(&self.number("threshold")),
+                                "DIRECTION" => {
+                                    a.angle_between(b).total_cmp(&self.number("threshold"))
+                                }
+                                _ => {
+                                    let (a, b) = (p.c(0), p.c(1));
+                                    let n = if kind == "RGBA" { 4 } else { 3 };
+                                    let result = if op == "NOT_EQUAL" {
+                                        (0..n).any(|i| a[i] != b[i])
+                                    } else {
+                                        (0..n).all(|i| {
+                                            compare(
+                                                a[i].partial_cmp(&b[i])
+                                                    .unwrap_or(std::cmp::Ordering::Equal),
+                                            )
+                                        })
+                                    };
+                                    return f32::from(result);
+                                }
+                            }
+                        }
+                        _ => p
+                            .f(0)
+                            .partial_cmp(&p.f(1))
+                            .unwrap_or(std::cmp::Ordering::Equal),
+                    };
+                    f32::from(compare(ord))
                 })
-            }),
+            }
             "ShaderNodeFloatCurve" => {
                 self.scalar(|p| p.f(1) + (self.curve(0, p.f(1)) - p.f(1)) * p.f(0))
             }
@@ -181,9 +232,10 @@ impl Args<'_> {
                 "TRUNCATE" => p.f(0).trunc(),
                 _ => p.f(0).round(),
             }),
-            "FunctionNodeHashValue" => self.scalar(|p| {
-                let seed = hash(p.f(1).to_bits());
+            "FunctionNodeHashValue" => self.integer(|p| {
+                let seed = hash(p.int(1) as u32);
                 let h = match &self.inputs[0] {
+                    Signal::Integer(i) => hash(seed ^ *i as u32),
                     Text(t) => t.bytes().fold(seed, |h, b| hash(h ^ u32::from(b))),
                     Matrix(m) => m
                         .to_cols_array()
@@ -195,65 +247,89 @@ impl Args<'_> {
                         .into_iter()
                         .fold(seed, |h, v| hash(h ^ v.to_bits())),
                 };
-                h as i32 as f32
+                h as i32
             }),
-            "ShaderNodeMapRange" | "ShaderNodeMapRange:VECTOR" => self.map(|p| {
-                let steps = if self.id.ends_with("VECTOR") { 11 } else { 5 };
-                let v = Vec3::from(std::array::from_fn(|i| {
-                    let mut t = div(p.v(0)[i] - p.v(1)[i], p.v(2)[i] - p.v(1)[i]);
-                    let mode = self.mode("interpolation_type");
-                    if self.flag("clamp") || mode.starts_with("SMOOTH") {
+            "ShaderNodeMapRange" | "ShaderNodeMapRange:VECTOR" => {
+                let vector = self.spec.outputs[self.out].kind == "VECTOR";
+                let base = if self.out == 0 {
+                    0
+                } else if vector {
+                    6
+                } else {
+                    5
+                };
+                let steps = if vector {
+                    11
+                } else if base == 0 {
+                    5
+                } else {
+                    10
+                };
+                let mode = self.mode("interpolation_type");
+                let clamp = self.flag("clamp");
+                let map = |a: f32, b: f32, c: f32, d: f32, e: f32, n: f32| {
+                    let mut t = div(a - b, c - b);
+                    if mode.starts_with("SMOOTH") {
                         t = t.clamp(0., 1.);
                     }
                     t = match mode {
-                        "STEPPED" => {
-                            let n = p.v(steps)[i];
-                            div((t * (n + 1.)).floor(), n)
-                        }
+                        "STEPPED" => div((t * (n + 1.)).floor(), n),
                         "SMOOTHSTEP" => t * t * (3. - 2. * t),
                         "SMOOTHERSTEP" => t * t * t * (t * (t * 6. - 15.) + 10.),
                         _ => t,
                     };
-                    if self.flag("clamp") {
+                    if clamp {
                         t = t.clamp(0., 1.)
                     }
-                    p.v(3)[i] + (p.v(4)[i] - p.v(3)[i]) * t
-                }));
-                v.extend(1.)
-            }),
-            "ShaderNodeMath" => self.scalar(|p| {
-                let v = binary(op, p.f(0), p.f(1), p.f(2));
-                if self.flag("use_clamp") {
-                    v.clamp(0., 1.)
-                } else {
-                    v
-                }
-            }),
-            "ShaderNodeMix:FLOAT" | "ShaderNodeMix:VECTOR" => self.map(|p| {
-                let mut t = if self.mode("factor_mode") == "NON_UNIFORM" {
-                    p.v(3)
-                } else {
-                    Vec3::splat(p.f(0))
+                    d + (e - d) * t
                 };
-                if self.flag("clamp_factor") {
-                    t = t.clamp(Vec3::ZERO, Vec3::ONE)
+                if !vector {
+                    return self.scalar(|p| {
+                        map(
+                            p.f(base),
+                            p.f(base + 1),
+                            p.f(base + 2),
+                            p.f(base + 3),
+                            p.f(base + 4),
+                            p.f(steps),
+                        )
+                    });
                 }
-                let v = p.v(1) + t * (p.v(2) - p.v(1));
-                (if self.flag("clamp_result") {
-                    v.clamp(Vec3::ZERO, Vec3::ONE)
-                } else {
-                    v
+                self.map(|p| {
+                    let (a, b, c, d, e, n) = (
+                        p.v(base),
+                        p.v(base + 1),
+                        p.v(base + 2),
+                        p.v(base + 3),
+                        p.v(base + 4),
+                        p.v(steps),
+                    );
+                    Vec3::from(std::array::from_fn(|i| {
+                        map(a[i], b[i], c[i], d[i], e[i], n[i])
+                    }))
+                    .extend(1.)
                 })
-                .extend(1.)
+            }
+            "ShaderNodeMath" => {
+                let clamp = self.flag("use_clamp");
+                self.scalar(|p| {
+                    let v = binary(op, p.f(0), p.f(1), p.f(2));
+                    if clamp { v.clamp(0., 1.) } else { v }
+                })
+            }
+            "FunctionNodeRandomValue" if self.mode("data_type") == "INT" => self.integer(|p| {
+                let (a, b) = (i64::from(p.int(0)), i64::from(p.int(1)));
+                let rng = hash(hash(p.int(2) as u32) ^ p.int(3) as u32);
+                let span = a.abs_diff(b) + 1;
+                (a.min(b) + ((u64::from(rng) * span) >> 32) as i64) as i32
             }),
             "FunctionNodeRandomValue" => self.map(|p| {
-                let seed = hash(p.f(2).to_bits()) ^ p.f(3).to_bits();
+                let seed = hash(p.int(2) as u32) ^ p.int(3) as u32;
                 let r = random(seed);
                 let a = p.f(0);
                 let b = p.f(1);
                 match self.mode("data_type") {
                     "BOOLEAN" => gray(f32::from(r < a)),
-                    "INT" => gray((a.min(b) + r * ((a - b).abs() + 1.)).floor()),
                     "FLOAT_VECTOR" => (p.v(0)
                         + Vec3::new(r, random(seed ^ 1), random(seed ^ 2)) * (p.v(1) - p.v(0)))
                     .extend(1.),

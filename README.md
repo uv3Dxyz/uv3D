@@ -47,6 +47,9 @@ Choose **Add → Full Catalog** for 205 native entries, including 18 preset effe
 Connect **Render → Kuwahara → Sepia → Composite** and press **F12**. The render job evaluates the graph in memory. **Esc** cancels the job. The Render Viewer shows the result. **Render Layers** reads the connected render pass. **Viewer**, **Group Output** and **File Output** use the same preview and export controls as the quick-access nodes.
 
 - Edit unconnected defaults in Node Properties. Scalar sockets accept keyframes. Choose **Output** on a source or **Source output** on a connected input to change just that wire. Convert strings, rotations, matrices and bundles to numbers, vectors or colors before previewing them.
+- **Alpha Over** expects straight alpha by default. Disable **Straight Alpha** for a premultiplied foreground. A float **Convolve** kernel applies the same weights to color and alpha. Use a color kernel for independent channel weights.
+- **Blur** accepts a varying size image. Disable **Separable** for an elliptical footprint. **Extend Bounds** on Blur and Bokeh Blur adds room at the edges for the largest supplied radius.
+- **Mask** motion blur interpolates numbered images or GIF frames across the shutter interval. **Samples** controls how many times the mask is sampled in that interval. Missing neighboring files use the current frame.
 - Use **Image**, **Movie Clip** or **Mask** for local images, numbered image sequences or animated GIFs. Select the first numbered file. Set the duration on **Image** for a sequence. **Mask** uses alpha when present and luminance otherwise. On Windows, **Movie Clip** also reads MP4, MOV, AVI, MKV, WebM and WMV files using installed system codecs. Use numbered frames on other platforms or for unsupported codecs. **String to Image** renders a grayscale mask using the bundled font or a linked font.
 - **Object** refers to a uv3D node by name. Leave it empty for the render camera. **Bone Info** reads the current bone pose. **Scene Time** follows the active timeline. **Cryptomatte** accepts a directly connected Render with object names or numeric indices, or a multilayer EXR with named ID and coverage pairs.
 - For a reusable **Group**, save up to eight **Group Input** and **Group Output** nodes in a separate `.uv` project and link it from the parent graph. Socket order follows node creation order. Feed renders through Group Input and place File Output in the parent. Groups can nest eight levels deep.
@@ -67,7 +70,9 @@ Connect **Render → Kuwahara → Sepia → Composite** and press **F12**. The r
 }
 ```
 
-Older projects retain their node identifiers, links and edited values. Replace any external library links with native assets. The CPU filters, textures, color management and preset effects use uv3D algorithms and can produce different pixels from earlier releases. The catalog and its socket definitions ship with the application. Run `cargo test --bin uv3d -- render::native` to check the catalog and native evaluation.
+Older projects retain their node identifiers, links and edited values. Replace any external library links with native assets. The CPU filters, textures, color management and preset effects use uv3D algorithms and can produce different pixels from earlier releases. The catalog and its socket definitions ship with the application.
+
+Run `cargo test --locked --bin uv3d -- render::native:: --nocapture` to check native evaluation. The catalog test checks a reference value or output relationship for each node, evaluates every declared output and varies supported menu options and toggles one at a time. See [compositor measurements](PERFORMANCE.md#native-compositor) for the release benchmark.
 
 ## Viewport rendering
 

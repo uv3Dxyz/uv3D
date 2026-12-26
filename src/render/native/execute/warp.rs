@@ -75,7 +75,45 @@ impl Args<'_> {
                 }
             });
         }
+        // Preserve the original pixels (including HDR and edge alpha) when
+        // a uniform transform is the identity. Never infer this from pixel 0.
+        let identity = match self.id {
+            "CompositorNodeRotate" => self.fixed(1, 0.),
+            "CompositorNodeFlip" | "CompositorNodeTranslate" => {
+                self.fixed(1, 0.) && self.fixed(2, 0.)
+            }
+            "CompositorNodeTransform" => {
+                self.fixed(1, 0.) && self.fixed(2, 0.) && self.fixed(3, 0.) && self.fixed(4, 1.)
+            }
+            "CompositorNodeScale" => {
+                self.text(1) == "Relative" && self.fixed(2, 1.) && self.fixed(3, 1.)
+            }
+            "CompositorNodeLensdist" => self.fixed(2, 0.) && self.fixed(3, 0.),
+            "CompositorNodeDisplace" => self.uniform(1) && p.xy(1) == Vec2::ZERO,
+            "CompositorNodeGroup:Chromatic Aberration" => self.fixed(3, 0.),
+            "CompositorNodeCornerPin" => {
+                self.out == 0
+                    && (1..=4).all(|i| self.uniform(i))
+                    && [p.xy(1), p.xy(2), p.xy(3), p.xy(4)]
+                        == [Vec2::Y, Vec2::ONE, Vec2::ZERO, Vec2::X]
+            }
+            _ => false,
+        };
+        if identity && let Signal::Image(_) = &self.inputs[0] {
+            return Ok(self.inputs[0].clone());
+        }
         let src = self.image(0)?;
+        if self.id == "CompositorNodeFlip" && self.uniform(1) && self.uniform(2) {
+            let (fx, fy) = (p.b(1), p.b(2));
+            return process(self.size, self.stop, |x, y| {
+                get(
+                    &src,
+                    if fx { src.width() - 1 - x } else { x },
+                    if fy { src.height() - 1 - y } else { y },
+                )
+            })
+            .map(Signal::Image);
+        }
         let d = dims(self.size);
         let option = |key: &str| {
             self.spec
@@ -96,6 +134,7 @@ impl Args<'_> {
         let mut planes = vec![];
         let mut track = input::Track::default();
         match self.id {
+            "CompositorNodeMapUV" => size = self.inputs[1].size().unwrap_or(size),
             "CompositorNodeCornerPin" => planes.push(pin([p.xy(1), p.xy(2), p.xy(3), p.xy(4)])?),
             "CompositorNodePlaneTrackDeform"
             | "CompositorNodeMovieDistortion"
@@ -123,7 +162,7 @@ impl Args<'_> {
             "CompositorNodeScale" => {
                 let v = Vec2::new(p.f(2), p.f(3));
                 size = match self.text(1) {
-                    "Relative" => checked((v * d).max(Vec2::ONE))?,
+                    "Relative" => checked((v.abs() * d).max(Vec2::ONE))?,
                     "Absolute" => checked(v)?,
                     _ => self.render_size,
                 };
@@ -210,7 +249,14 @@ impl Args<'_> {
                 ),
                 "CompositorNodeMapUV" => p.xy(1),
                 "CompositorNodeRotate" => Vec2::from_angle(-p.f(1)).rotate(q * d) / d + 0.5,
-                "CompositorNodeScale" => q * aspect + 0.5,
+                "CompositorNodeScale" => {
+                    let sign = if self.text(1) == "Relative" {
+                        Vec2::new(p.f(2), p.f(3)).signum()
+                    } else {
+                        Vec2::ONE
+                    };
+                    q * aspect * sign + 0.5
+                }
                 "CompositorNodeTransform" => {
                     Vec2::from_angle(-p.f(3)).rotate(q * d - Vec2::new(p.f(1), p.f(2)))
                         * div(1., p.f(4))

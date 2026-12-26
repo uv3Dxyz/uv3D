@@ -2,6 +2,68 @@ use super::*;
 
 use crate::render::native::tests::add;
 use serde_json::json;
+mod contracts;
+mod regression;
+
+#[test]
+#[ignore = "release compositor timing probe"]
+fn compositor_timings() {
+    use std::{hint::black_box, time::Instant};
+    let g = Graph::default();
+    let stop = false.into();
+    let size = [640, 360];
+    let input = process(size, &stop, |x, y| {
+        let t = math::random(x + y * size[0]);
+        Vec4::new(x as f32 / 320., y as f32 / 360., t, 1.)
+    })
+    .unwrap();
+    for (name, slot, out) in [
+        ("CompositorNodeExposure", 0, 0),
+        ("CompositorNodeInvert", 0, 0),
+        ("CompositorNodeGroup:Sepia", 0, 0),
+        ("CompositorNodeColorBalance", 0, 0),
+        ("CompositorNodeCurveRGB", 0, 0),
+        ("CompositorNodeGlare", 0, 0),
+        ("CompositorNodeVecBlur", 0, 0),
+        ("CompositorNodeDenoise", 0, 0),
+        ("CompositorNodeDilateErode", 0, 0),
+        ("CompositorNodeMaskToSDF", 0, 0),
+        ("CompositorNodeRotate", 0, 0),
+        ("CompositorNodeTranslate", 0, 0),
+        ("CompositorNodeFlip", 0, 0),
+        ("ShaderNodeTexNoise", 0, 0),
+        ("ShaderNodeTexVoronoi", 0, 0),
+        ("ShaderNodeMath", 0, 0),
+        ("ShaderNodeMix:RGBA", 1, 0),
+        ("ShaderNodeMapRange", 0, 0),
+        ("CompositorNodeLevels", 0, 0),
+        ("CompositorNodeNormalize", 0, 0),
+    ] {
+        let entry = Entry::lookup(name).unwrap();
+        let mut c = Compositor::new(Op::Catalog(entry));
+        if name == "CompositorNodeExposure" {
+            c.scalar_inputs[0] = 1.25
+        }
+        let mut links = vec![None; entry.spec().inputs.len()];
+        links[slot] = Some(Signal::Image(input.clone()));
+        let mut args = Args::new(&c, entry.spec(), links, size, &stop);
+        args.out = out;
+        let mut render = || {
+            // The cache belongs to one node invocation, never reuse it across frames.
+            args.cache = Default::default();
+            black_box(args.evaluate(&g).unwrap())
+        };
+        drop(render());
+        let mut times = [0.; 9];
+        for t in &mut times {
+            let begin = Instant::now();
+            drop(render());
+            *t = begin.elapsed().as_secs_f64() * 1000.;
+        }
+        times.sort_by(f64::total_cmp);
+        println!("{name} {:.3} ms", times[4]);
+    }
+}
 
 fn example() -> Image {
     process([8, 6], &false.into(), |x, y| {
@@ -113,7 +175,7 @@ fn every_catalog_entry_evaluates_in_process() {
     studio.graph.validate().unwrap();
     studio.write_project_copy(&group).unwrap();
     let stop = false.into();
-    let mut count = 0;
+    let (mut count, mut modes, mut sockets) = (0, 0, 0);
     for op in catalog() {
         let entry = op.backend().unwrap();
         let kind = entry.identifier();
@@ -157,15 +219,21 @@ fn every_catalog_entry_evaluates_in_process() {
             unreachable!()
         };
         let mut frame = Frame::new(&g, &[source, id], [8, 6], &stop);
-        frame.insert(source, example());
+        frame.insert(
+            source,
+            process([8, 6], &stop, |_, _| Vec4::new(0.25, 0.5, 0.25, 1.)).unwrap(),
+        );
         frame.index_pass = Some(example());
         let outputs = spec.outputs.len().max(1);
         frame.requested.insert(id, (0..outputs).collect());
         frame
-            .evaluate(&g, n, c, id)
+            .evaluate(&g, n, c)
             .unwrap_or_else(|e| panic!("{kind} · {e}"));
         let result = &frame.values[&id];
         assert_eq!(result.len(), outputs, "{kind}");
+        contracts::check_entry(kind, result, &g);
+        sockets += spec.outputs.len();
+        modes += contracts::check_modes(&g, n, c, spec, source);
         for v in result.values() {
             match v {
                 Signal::Image(i) => assert!(i.as_raw().iter().all(|v| v.is_finite()), "{kind}"),
@@ -181,6 +249,7 @@ fn every_catalog_entry_evaluates_in_process() {
         }
         count += 1;
     }
+    println!("Checked {count} nodes, {sockets} sockets, and {modes} additional settings");
     assert_eq!(count, 205);
 }
 
