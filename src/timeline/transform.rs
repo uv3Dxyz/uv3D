@@ -389,7 +389,7 @@ impl Studio {
         point: impl Fn(Pos2) -> Point,
     ) {
         if !ui.is_enabled()
-            || !ui.rect_contains_pointer(area)
+            || !crate::keymap::search::hot(ui, area)
             || self.playback.transform.is_some()
             || ui.ctx().egui_wants_keyboard_input()
             || Popup::is_any_open(ui.ctx())

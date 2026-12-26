@@ -420,7 +420,7 @@ impl Editor {
         let r = ui.interact(rect, Id::unique("uv-3d"), Sense::click_and_drag());
         let mesh = self.cache.update(scene, None);
         if self.frame
-            || (r.hovered()
+            || (crate::keymap::search::hovered(&r)
                 && !ui.ctx().egui_wants_keyboard_input()
                 && Shortcut::UvFrame.take(ui.ctx()))
         {

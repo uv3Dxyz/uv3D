@@ -168,7 +168,7 @@ impl Editor {
         let r = ui.interact(rect, Id::unique("uv-canvas"), Sense::click_and_drag());
         let shift = ui.input(|i| i.modifiers.shift);
         let pointer = r.interact_pointer_pos().or_else(|| r.hover_pos());
-        if r.hovered()
+        if crate::keymap::search::hovered(&r)
             && self.drag.is_none()
             && !ui.ctx().egui_wants_keyboard_input()
             && !Popup::is_any_open(ui.ctx())

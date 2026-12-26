@@ -3,6 +3,7 @@ use eframe::egui::*;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 mod editor;
+pub(crate) mod search;
 pub(crate) use editor::{open, show, startup};
 #[cfg(test)]
 mod tests;
@@ -151,10 +152,17 @@ actions! {
     Undo, "Application", MAIN, "Undo", [Z+CTRL];
     Redo, "Application", MAIN, "Redo", [Y+CTRL, Z+CTRL+SHIFT];
     Help, "Application", MAIN, "Show Controls", [F1];
+    CommandSearch, "Application", MAIN, "Command Search", [F3];
+    RenderImage, "Application", MAIN, "Render Image", [F12];
+    RenderAnimation, "Application", MAIN, "Render Animation", [F12+CTRL];
+    RenderViewer, "Application", MAIN, "Render Viewer", [F11];
+    CancelRender, "Application", MAIN, "Cancel Render", [];
     Maximize, "Application", MAIN, "Maximize Panel", [Space+CTRL];
     ShowTimeline, "Application", MAIN, "Toggle Timeline", [];
     ShowGraph, "Application", MAIN, "Toggle Graph Editor", [F6+SHIFT];
     ShowDrivers, "Application", MAIN, "Toggle Driver Editor", [F7+SHIFT];
+    Profiler, "Application", MAIN, "Performance Profiler", [];
+    MissingAssets, "Application", MAIN, "Missing Assets", [];
     Addons, "Application", MAIN, "Manage Add-ons", [];
     Preferences, "Application", MAIN, "Edit Keymap", [];
     ResetCamera, "Application", MAIN, "Reset Camera", [];
@@ -337,6 +345,17 @@ impl Keymap {
             return Err("Unsupported keymap version.".into());
         }
         let mut map = Self::default();
+        // Before Command Search, users could assign F3 to any action. Keep
+        // these maps usable and let the user bind search via the Edit menu.
+        if !file.overrides.contains_key(&Action::CommandSearch)
+            && file
+                .overrides
+                .values()
+                .flatten()
+                .any(|b| *b == Binding::new(Key::F3, 0))
+        {
+            map.set(Action::CommandSearch, vec![]);
+        }
         for (action, bindings) in file.overrides {
             map.set(action, bindings);
         }
@@ -402,10 +421,13 @@ impl Action {
 
     pub(crate) fn pressed(self, ctx: &Context) -> bool {
         let map = Keymap::current(ctx);
-        ctx.input(|i| map.pressed(self, i))
+        self.invoked(ctx) || ctx.input(|i| map.pressed(self, i))
     }
 
     pub(crate) fn presses(self, ctx: &Context) -> usize {
+        if self.invoked(ctx) {
+            return 1;
+        }
         let map = Keymap::current(ctx);
         ctx.input(|i| {
             i.events
@@ -437,6 +459,6 @@ impl Action {
     }
 
     pub(crate) fn take(self, ctx: &Context) -> bool {
-        self.take_key(ctx).is_some()
+        self.take_invocation(ctx) || self.take_key(ctx).is_some()
     }
 }

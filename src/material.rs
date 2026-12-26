@@ -10,7 +10,7 @@ pub(crate) mod native;
 pub(crate) mod tests;
 mod uniform;
 use crate::{graph::Material, *};
-pub(crate) use editor::Editor;
+pub(crate) use editor::{Editor, Entry, catalog};
 pub(crate) use library::{Job, ResultFile};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

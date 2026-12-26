@@ -6,7 +6,7 @@ use std::ops::RangeInclusive;
 
 fn targeted(ui: &Ui, rect: Rect) -> bool {
     ui.is_enabled()
-        && ui.rect_contains_pointer(rect)
+        && crate::keymap::search::hot(ui, rect)
         && !ui.ctx().egui_wants_keyboard_input()
         && (!Popup::is_any_open(ui.ctx()) || ui.layer_id().order == Order::Foreground)
         && !ui.input(|i| i.pointer.any_down())

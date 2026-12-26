@@ -19,8 +19,9 @@ pub(super) use symmetry::{Dab, Mirrors};
 // A click-only button above the viewport can share hover with the canvas,
 // which is still the drag target. Don't begin a stroke underneath that button.
 pub(super) fn over_canvas(response: &Response) -> bool {
-    response.hovered()
-        && response.ctx.interaction_snapshot(|s| s.hovered.len() == 1)
+    crate::keymap::search::hovered(response)
+        && (crate::keymap::search::origin(&response.ctx).is_some()
+            || response.ctx.interaction_snapshot(|s| s.hovered.len() == 1))
         && !Popup::is_any_open(&response.ctx)
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]

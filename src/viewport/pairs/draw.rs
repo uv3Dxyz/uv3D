@@ -269,7 +269,7 @@ impl Editor {
                 self.finish();
                 return;
             }
-            if r.hovered() && Shortcut::PairDraw.take(ui.ctx()) {
+            if crate::keymap::search::hovered(r) && Shortcut::PairDraw.take(ui.ctx()) {
                 self.finish();
                 self.samples = !self.samples;
             }

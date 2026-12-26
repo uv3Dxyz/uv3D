@@ -13,7 +13,7 @@ impl Mode {
     }
 
     // The dropdown and the pie must agree about attribute connectivity.
-    pub(super) fn available(graph: &Graph, id: NodeId) -> &'static [Self] {
+    pub(crate) fn available(graph: &Graph, id: NodeId) -> &'static [Self] {
         let Some(node) = Self::source(graph, id) else {
             return &[Self::Object];
         };
@@ -53,36 +53,29 @@ impl Mode {
     }
 }
 
-pub(super) fn shortcut(ui: &Ui) -> Option<Key> {
-    let pressed = Shortcut::ModePie.take_key(ui.ctx());
-    if pressed.is_some() {
+pub(super) fn shortcut(ui: &Ui, id: NodeId) -> Option<ModePie> {
+    let start = ui.ctx().pointer_interact_pos()?;
+    let key = Shortcut::ModePie.take_key(ui.ctx());
+    if key.is_some() || Shortcut::ModePie.take_invocation(ui.ctx()) {
         ui.memory_mut(|m| {
             m.move_focus(FocusDirection::None);
             if let Some(id) = m.focused() {
                 m.surrender_focus(id);
             }
         });
+        Some(ModePie { id, start, key })
+    } else {
+        None
     }
-    pressed
 }
 
 pub(super) struct ModePie {
     id: NodeId,
     start: Pos2,
-    held: bool,
-    key: Key,
+    key: Option<Key>,
 }
 
 impl ModePie {
-    pub fn new(id: NodeId, start: Pos2, key: Key) -> Self {
-        Self {
-            id,
-            start,
-            held: true,
-            key,
-        }
-    }
-
     pub fn show(mut self, ui: &Ui, body: Rect, graph: &Graph, objects: &mut Objects) {
         let ctx = ui.ctx();
         let modes = Mode::available(graph, self.id);
@@ -96,20 +89,22 @@ impl ModePie {
         let point = ctx.pointer_interact_pos().unwrap_or(self.start);
         let inner = radius * 0.215;
         let gesture = point - self.start;
-        let released = self.held && ctx.input(|i| i.key_released(self.key));
+        let released = self
+            .key
+            .is_some_and(|key| ctx.input(|i| i.key_released(key)));
         let flick = released && gesture.length() > inner * 0.8;
         if released {
-            self.held = false;
+            self.key = None;
         }
         // A tap leaves the menu open for a click. A directional gesture
         // selects on release, even if the pointer has passed the outer rim.
-        let delta = if self.held || flick {
+        let delta = if self.key.is_some() || flick {
             gesture
         } else {
             point - center
         };
         let hot = if delta.length() > inner * 0.8
-            && (self.held || flick || delta.length() <= radius + 6.)
+            && (self.key.is_some() || flick || delta.length() <= radius + 6.)
         {
             modes.iter().copied().max_by(|a, b| {
                 let score = |m: Mode| delta.dot(Vec2::angled(m.direction(count)));

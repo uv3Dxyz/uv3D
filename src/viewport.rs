@@ -5,6 +5,7 @@ mod controls;
 mod cut;
 mod cycles;
 mod edit_menu;
+pub(crate) use edit_menu::Action as EditAction;
 mod elements;
 pub(crate) use elements::{FieldChanges, MeshCache, ranges};
 mod field_display;
@@ -114,6 +115,17 @@ impl Viewport {
     }
 
     const FOV: f32 = 0.63;
+
+    pub(crate) fn render_camera(
+        camera: crate::graph::Camera,
+        rect: Rect,
+    ) -> (Mat4, Vec3, crate::renderer::cycles::Camera) {
+        let view = Self {
+            lens: Some(camera),
+            ..Default::default()
+        };
+        (view.view(rect).vp, view.eye(), view.cycles_camera())
+    }
 
     fn eye(&self) -> Vec3 {
         let back = self.axes().2;
@@ -261,18 +273,16 @@ impl Viewport {
         if ui.is_enabled()
             && objects.preview_output.is_none()
             && !objects.busy()
-            && ui.rect_contains_pointer(body)
+            && crate::keymap::search::hot(ui, body)
             && !ui.ctx().egui_wants_keyboard_input()
             && !Popup::is_any_open(ui.ctx())
             && ui.input(|i| !i.pointer.any_down())
             && let Some(&id) = selected.last()
         {
-            if let Some(key) = mode_pie::shortcut(ui) {
+            if let Some(pie) = mode_pie::shortcut(ui, id) {
                 let modes = Mode::available(graph, id);
-                if (modes.len() > 1 || graph.attribute(id).is_some())
-                    && let Some(pos) = ui.ctx().pointer_interact_pos()
-                {
-                    objects.pie = Some(mode_pie::ModePie::new(id, pos, key));
+                if modes.len() > 1 || graph.attribute(id).is_some() {
+                    objects.pie = Some(pie);
                     ui.ctx().request_repaint();
                 }
             } else if objects.mode(id) == Mode::Sculpt
@@ -443,7 +453,7 @@ impl Viewport {
             });
         }
         let shortcuts = ui.is_enabled()
-            && ui.rect_contains_pointer(rect)
+            && crate::keymap::search::hot(ui, rect)
             && !Popup::is_any_open(ui.ctx())
             && !ui.ctx().text_edit_focused();
         let snap_toggle = owns_tools
@@ -456,7 +466,7 @@ impl Viewport {
             ui.ctx().request_repaint();
         }
         let mode_toggle = shortcuts
-            && ui.rect_contains_pointer(body)
+            && crate::keymap::search::hot(ui, body)
             && !ui.input(|i| i.pointer.any_down())
             && Shortcut::ToggleMode.take(ui.ctx());
         if snap_toggle || mode_toggle {
@@ -498,6 +508,10 @@ impl Viewport {
                 .iter()
                 .any(|&id| graph.get(id).is_some_and(|n| n.bone()));
         if proportional && shortcuts && !objects.busy() {
+            objects
+                .settings
+                .proportional
+                .command(|a| a.take_invocation(ui.ctx()), edit.is_some());
             let keys = crate::keymap::Keymap::current(ui.ctx());
             ui.input(|i| {
                 for event in &i.events {
@@ -542,7 +556,7 @@ impl Viewport {
         if expose
             && shortcuts
             && !objects.busy()
-            && ui.rect_contains_pointer(body)
+            && crate::keymap::search::hot(ui, body)
             && !ui.input(|i| i.pointer.any_down())
             && Shortcut::Expose.take(ui.ctx())
         {
@@ -651,7 +665,7 @@ impl Viewport {
                     selection::ViewportTool::Circle | selection::ViewportTool::Lasso
                 )
                 && response.double_clicked());
-        if response.hovered() && ui.is_enabled() {
+        if crate::keymap::search::hovered(&response) && ui.is_enabled() {
             let shortcuts = !ui.ctx().egui_wants_keyboard_input();
             ui.input(|i| {
                 if i.smooth_scroll_delta().y != 0. {

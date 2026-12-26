@@ -12,6 +12,8 @@ use eframe::egui::*;
 #[derive(Default)]
 pub(crate) struct NodeMenu {
     query: String,
+    images: bool,
+    blender: bool,
     index: usize,
     at: Option<Pos2>,
 }
@@ -33,19 +35,59 @@ fn add_width(head: Rect) -> f32 {
 }
 
 pub(crate) trait MenuItem: Clone {
+    fn blender(&self) -> bool {
+        false
+    }
+    fn compositor(&self) -> bool {
+        false
+    }
     fn name(&self) -> &str;
     fn style(&self) -> (Icon, Color32, &'static str);
     fn alias(&self, query: &str) -> bool;
+    fn for_query(self, _query: &str) -> Self {
+        self
+    }
     fn tooltip(&self) -> Option<String> {
         None
     }
 }
 
 impl MenuItem for Kind {
+    fn blender(&self) -> bool {
+        matches!(self,Kind::Compositor(c) if matches!(c.op,crate::render::Op::Blender(_)))
+    }
+    fn compositor(&self) -> bool {
+        matches!(self, Kind::Compositor(_))
+    }
+    fn for_query(mut self, query: &str) -> Self {
+        use crate::modeling::{Process, process::BooleanOp};
+        if let Kind::Process(Process::Boolean(op)) = &mut self
+            && !query.is_empty()
+        {
+            if "union".starts_with(query) {
+                *op = BooleanOp::Union;
+            } else if "intersection".starts_with(query) {
+                *op = BooleanOp::Intersection;
+            }
+        }
+        self
+    }
     fn name(&self) -> &str {
         self.name()
     }
     fn tooltip(&self) -> Option<String> {
+        if let Kind::Compositor(c) = self
+            && let crate::render::Op::Blender(id) = c.op
+        {
+            return Some(format!(
+                "Blender 5.3 · {}\n{}",
+                id.identifier(),
+                id.summary()
+            ));
+        }
+        if matches!(self, Kind::Process(crate::modeling::Process::Boolean(_))) {
+            return Some("Select two closed meshes in order. Difference cuts the second mesh out of the first. Choose Union or Intersection in Node Properties.".into());
+        }
         if let Kind::Constraint(c) = self {
             return Some(if c.kind == ConstraintKind::Ik {
                 "Select a target, optionally a pole, then the last bone in the chain. Rotate the chain to reach the target."
@@ -70,6 +112,19 @@ impl MenuItem for Kind {
         self.style()
     }
     fn alias(&self, query: &str) -> bool {
+        if self.image_node() {
+            return "compositor".starts_with(query)
+                || match self {
+                    Kind::Render(_) => "renderlayers".starts_with(query),
+                    Kind::Compositor(c) => c.op.alias(query),
+                    _ => false,
+                };
+        }
+        if matches!(self, Kind::Process(crate::modeling::Process::Boolean(_))) {
+            return ["union", "difference", "subtract", "intersection", "csg"]
+                .iter()
+                .any(|name| name.starts_with(query));
+        }
         if let Kind::Constraint(c) = self {
             return "constraint".starts_with(query)
                 || (c.kind == ConstraintKind::Ik && "ikconstraint".starts_with(query))
@@ -96,7 +151,7 @@ impl MenuItem for Kind {
     }
 }
 
-pub(super) fn geometry() -> impl Iterator<Item = Kind> {
+pub(crate) fn geometry() -> impl Iterator<Item = Kind> {
     [
         Kind::Source(Primitive::CUBE),
         Kind::Mesh(None),
@@ -104,6 +159,7 @@ pub(super) fn geometry() -> impl Iterator<Item = Kind> {
         Kind::Source(Primitive::Tube(Tube::TORUS)),
         Kind::Transform(Default::default()),
         Kind::Camera(Default::default()),
+        Kind::Render(Default::default()),
         Kind::Bone(Default::default()),
         Kind::BoneDeform(Default::default()),
         Kind::BlendShape(Default::default()),
@@ -176,6 +232,7 @@ pub(super) fn geometry() -> impl Iterator<Item = Kind> {
     .chain(crate::modeling::Process::ALL.map(Kind::Process))
     .chain(ConstraintKind::ALL.map(|kind| Kind::Constraint(Constraint::new(kind))))
     .chain(crate::addons::catalog())
+    .chain(crate::render::catalog())
 }
 
 impl NodeMenu {
@@ -231,7 +288,7 @@ impl NodeMenu {
         }
 
         let by_tab = ui.is_enabled()
-            && ui.rect_contains_pointer(body)
+            && crate::keymap::search::hot(ui, body)
             && !ui.ctx().text_edit_focused()
             && !Popup::is_any_open(ui.ctx())
             && !ui.input(|i| i.pointer.any_down())
@@ -243,6 +300,8 @@ impl NodeMenu {
         let opening = at_pointer || add.clicked();
         if opening {
             self.query.clear();
+            self.images = false;
+            self.blender = false;
             self.index = 0;
             self.at = if at_pointer {
                 ui.ctx().pointer_interact_pos()
@@ -281,15 +340,34 @@ impl NodeMenu {
         if opening || up || down {
             ui.memory_mut(|m| m.move_focus(FocusDirection::None));
         }
-        let search = ui.add(
-            TextEdit::singleline(&mut self.query)
-                .id(field)
-                .hint_text("Search nodes…")
-                .font(FontId::proportional(15.))
-                .margin(Margin::symmetric(9, 7))
-                .desired_width(f32::INFINITY),
-        );
-        if opening || up || down {
+        let catalog = catalog();
+        let tabs = catalog.iter().any(MenuItem::compositor);
+        let mut tab_changed = false;
+        let search = ui
+            .horizontal(|ui| {
+                if tabs && ui.toggle_value(&mut self.images, "Compositor").clicked() {
+                    self.blender = false;
+                    tab_changed = true;
+                    self.query.clear();
+                    self.index = 0;
+                }
+                if tabs && ui.toggle_value(&mut self.blender, "Blender 5.3").clicked() {
+                    self.images = false;
+                    tab_changed = true;
+                    self.query.clear();
+                    self.index = 0;
+                }
+                ui.add(
+                    TextEdit::singleline(&mut self.query)
+                        .id(field)
+                        .hint_text("Search nodes…")
+                        .font(FontId::proportional(15.))
+                        .margin(Margin::symmetric(9, 7))
+                        .desired_width(f32::INFINITY),
+                )
+            })
+            .inner;
+        if opening || up || down || tab_changed {
             search.request_focus();
         }
         if search.changed() {
@@ -303,15 +381,28 @@ impl NodeMenu {
             .replace('-', "")
             .split_whitespace()
             .collect::<String>();
-        let mut results = catalog()
+        let mut results = catalog
             .into_iter()
             .filter(|item| {
+                if query.is_empty() {
+                    return if self.blender {
+                        item.blender()
+                    } else {
+                        !item.blender() && item.compositor() == self.images
+                    };
+                }
+                if self.blender && !item.blender()
+                    || self.images && (!item.compositor() || item.blender())
+                {
+                    return false;
+                }
                 let name = item
                     .name()
                     .to_lowercase()
                     .replace('é', "e")
                     .replace('-', "");
-                item.alias(&query)
+                item.blender() && format!("blender{}", name.replace(' ', "")).contains(&query)
+                    || item.alias(&query)
                     || name.replace(' ', "").contains(&query)
                     || self
                         .query
@@ -367,10 +458,17 @@ impl NodeMenu {
                     let (icon, accent, category) = item.style();
                     highlight(p, &row, self.index == index);
                     icon.draw(p, r.left_center() + vec2(17., 0.), 17., accent);
+                    let category = if item.blender() && !self.blender {
+                        "Blender"
+                    } else {
+                        category
+                    };
                     let tag = right(p, r.right_center() - vec2(9., 0.), category, 12., MUTED);
                     let at = r.left_center() + vec2(34., 0.);
                     node_label(p, at, item.name(), 14., tag.left() - at.x - 6.);
-                    if self.index == index && (up || down || opening || search.changed()) {
+                    if self.index == index
+                        && (up || down || opening || tab_changed || search.changed())
+                    {
                         row.scroll_to_me(None);
                     }
                     if row.hovered()
@@ -387,6 +485,6 @@ impl NodeMenu {
             search.surrender_focus();
             ui.close();
         }
-        choice
+        choice.map(|item| item.for_query(&query))
     }
 }

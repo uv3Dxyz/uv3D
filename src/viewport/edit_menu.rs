@@ -3,7 +3,7 @@ use crate::keymap::Action as Shortcut;
 use crate::modeling::{Delete, Dissolve, DissolveMode, Merge, MergeMode};
 
 #[derive(Clone, Copy)]
-pub(super) enum Action {
+pub(crate) enum Action {
     Delete(Delete),
     Dissolve(DissolveMode),
     Merge(MergeMode),
@@ -18,6 +18,37 @@ pub(super) enum Action {
 }
 
 impl Action {
+    pub(crate) fn commands(domain: Element) -> impl Iterator<Item = Self> {
+        [
+            Self::GridFill,
+            Self::PokeFaces,
+            Self::Solidify,
+            Self::Subset,
+            Self::Bridge,
+        ]
+        .into_iter()
+        .chain(Self::deletions())
+        .chain(Self::merges(domain))
+    }
+
+    fn deletions() -> impl Iterator<Item = Self> {
+        Delete::OPTIONS.into_iter().skip(1).map(Self::Delete).chain(
+            DissolveMode::OPTIONS
+                .into_iter()
+                .skip(1)
+                .map(Self::Dissolve),
+        )
+    }
+
+    fn merges(domain: Element) -> impl Iterator<Item = Self> {
+        MergeMode::OPTIONS
+            .into_iter()
+            .filter(move |m| {
+                domain == Element::Vertex || !matches!(m, MergeMode::First | MergeMode::Last)
+            })
+            .map(Self::Merge)
+    }
+
     pub(super) fn shortcut(ctx: &Context) -> Option<Self> {
         if Shortcut::Fill.take(ctx) {
             Some(Self::Fill)
@@ -30,7 +61,7 @@ impl Action {
         }
     }
 
-    fn row(self) -> (&'static str, Icon, Color32) {
+    pub(crate) fn row(self) -> (&'static str, Icon, Color32) {
         match self {
             Self::Delete(mode) => (mode.name(), Icon::Delete, PINK),
             Self::Dissolve(mode) => (mode.name(), Icon::Dissolve, MINT),
@@ -46,7 +77,7 @@ impl Action {
         }
     }
 
-    pub(super) fn apply(
+    pub(crate) fn apply(
         self,
         ctx: &Context,
         graph: &mut Graph,
@@ -215,17 +246,7 @@ impl EditMenu {
             }
             Some((actions, 0))
         } else if Shortcut::Dissolve.take(ui.ctx()) {
-            let actions = Delete::OPTIONS
-                .into_iter()
-                .skip(1)
-                .map(Action::Delete)
-                .chain(
-                    DissolveMode::OPTIONS
-                        .into_iter()
-                        .skip(1)
-                        .map(Action::Dissolve),
-                )
-                .collect();
+            let actions = Action::deletions().collect();
             Some((
                 actions,
                 match domain {
@@ -235,13 +256,7 @@ impl EditMenu {
                 },
             ))
         } else if Shortcut::Merge.take(ui.ctx()) {
-            let actions = MergeMode::OPTIONS
-                .into_iter()
-                .filter(|m| {
-                    domain == Element::Vertex || !matches!(m, MergeMode::First | MergeMode::Last)
-                })
-                .map(Action::Merge)
-                .collect();
+            let actions = Action::merges(domain).collect();
             Some((actions, 0))
         } else {
             None

@@ -132,7 +132,10 @@ impl Node {
     }
 
     pub(crate) fn has_output_port(&self) -> bool {
-        matches!(self.kind, Kind::Timeline) || (!self.kind.sink() && !self.automatic_weights())
+        self.camera()
+            || self.kind.timeline_node()
+            || self.kind.image_output()
+            || (!self.kind.sink() && !self.automatic_weights())
     }
 
     pub(crate) fn clear_mix(&mut self) {

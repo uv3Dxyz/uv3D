@@ -101,7 +101,7 @@ impl Preview {
 }
 
 impl Viewport {
-    fn cycles_camera(&self) -> Camera {
+    pub(super) fn cycles_camera(&self) -> Camera {
         let (r, u, b) = self.axes();
         let eye = if self.orthographic() {
             self.ortho_origin() + b * (4. * self.view_distance()).max(500.)

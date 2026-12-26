@@ -1,7 +1,150 @@
 use super::*;
+use crate::modeling::process::BooleanOp;
 use crate::{geometry::Primitive, graph::Part};
 use glam::{Mat4, Vec3};
 use smallvec::smallvec;
+
+fn boolean_pair(offset: f32, scale: [f32; 3]) -> (Graph, NodeId, NodeId, NodeId) {
+    let (mut g, base) = cube();
+    let second = g.add(Kind::Source(Primitive::CUBE), None);
+    let cutter = g.add(
+        Kind::Transform(crate::graph::Transform {
+            translation: [offset, 0., 0.],
+            scale,
+            ..Default::default()
+        }),
+        Some(second),
+    );
+    let id = g.add_from_selection(
+        Kind::Process(Process::Boolean(BooleanOp::Difference)),
+        &[base, cutter],
+    );
+    assert_eq!(g.get(id).unwrap().inputs, [Some(base), Some(cutter)]);
+    assert!(!g.get(base).unwrap().visible && !g.get(cutter).unwrap().visible);
+    g.validate().unwrap();
+    (g, base, cutter, id)
+}
+
+fn volume(g: &Graph, id: NodeId) -> f64 {
+    let scene = g.evaluate_node(id);
+    assert_eq!(g.models.error(id, 0), None);
+    let o = obj(&scene);
+    assert!(!o.has_open_edges());
+    o.topology
+        .faces
+        .iter()
+        .map(|f| {
+            assert_eq!(f.len(), 3);
+            let [a, b, c] = [0, 1, 2].map(|i| Vec3::from(o.positions[f[i] as usize]).as_dvec3());
+            a.dot(b.cross(c)) / 6.
+        })
+        .sum()
+}
+
+#[test]
+fn boolean_coplanar_cubes_update_both_operands_and_round_trip() {
+    let (mut g, base, cutter, id) = boolean_pair(1., [-1., 1., 1.]);
+    for (op, expected) in [
+        (BooleanOp::Difference, 4.),
+        (BooleanOp::Union, 12.),
+        (BooleanOp::Intersection, 4.),
+    ] {
+        g.get_mut(id).unwrap().kind = Kind::Process(Process::Boolean(op));
+        assert!((volume(&g, id) - expected).abs() < 1e-6);
+        let a = obj(&g.evaluate_node(id));
+        assert!(Arc::ptr_eq(&a, &obj(&g.evaluate_node(id))));
+    }
+    let Kind::Transform(t) = &mut g.get_mut(cutter).unwrap().kind else {
+        unreachable!()
+    };
+    t.translation[0] = 0.5;
+    assert!((volume(&g, id) - 6.).abs() < 1e-6);
+    g.get_mut(base).unwrap().kind = Kind::Source(Primitive::Cube { size: 4. });
+    let g: Graph = serde_json::from_slice(&serde_json::to_vec(&g).unwrap()).unwrap();
+    g.validate().unwrap();
+    assert!((volume(&g, id) - 8.).abs() < 1e-6);
+}
+
+#[test]
+fn boolean_curved_cutter_conserves_volume_and_bypass_skips_the_cut() {
+    let (mut g, base) = cube();
+    let tube = g.add(
+        Kind::Source(Primitive::Tube(crate::geometry::Tube {
+            segments: 32,
+            sides: 12,
+            ..crate::geometry::Tube::TORUS
+        })),
+        None,
+    );
+    let cutter = g.add(
+        Kind::Transform(crate::graph::Transform {
+            translation: [0.2, 0.1, -0.05],
+            rotation: [13., 27., 42.],
+            ..Default::default()
+        }),
+        Some(tube),
+    );
+    let id = g.add_from_selection(
+        Kind::Process(Process::Boolean(BooleanOp::Difference)),
+        &[base, cutter],
+    );
+    let outside = volume(&g, id);
+    assert!(outside > 0. && outside < 8.);
+    g.get_mut(id).unwrap().kind = Kind::Process(Process::Boolean(BooleanOp::Intersection));
+    assert!((volume(&g, id) + outside - 8.).abs() < 1e-5);
+    g.get_mut(id).unwrap().muted = true;
+    let scene = g.evaluate_node(id);
+    assert_eq!(scene.parts.len(), 1);
+    assert_eq!(scene.parts[0].shape, Primitive::CUBE);
+}
+
+#[test]
+fn boolean_empty_results_and_nested_shells() {
+    let (g, _, _, id) = boolean_pair(0., [0.5; 3]);
+    assert!((volume(&g, id) - 7.).abs() < 1e-6);
+    for (x, op) in [
+        (0., BooleanOp::Difference),
+        (4., BooleanOp::Intersection),
+        (2., BooleanOp::Intersection),
+    ] {
+        let (mut g, base, _, id) = boolean_pair(x, [1.; 3]);
+        g.get_mut(id).unwrap().kind = Kind::Process(Process::Boolean(op));
+        assert!(obj(&g.evaluate_node(id)).positions.is_empty());
+        assert_eq!(g.models.error(id, 0), None);
+        let union = g.add_from_selection(
+            Kind::Process(Process::Boolean(BooleanOp::Union)),
+            &[base, id],
+        );
+        assert!((volume(&g, union) - 8.).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn boolean_bad_input_displays_error_preserves_first_mesh_and_recovers() {
+    let (mut g, base) = cube();
+    let id = g.add(
+        Kind::Process(Process::Boolean(BooleanOp::Difference)),
+        Some(base),
+    );
+    let triangle = ObjMesh::generated(
+        vec![[0.; 3], [1., 0., 0.], [0., 1., 0.]],
+        vec![smallvec![0, 1, 2]],
+        vec![],
+        vec![],
+        vec![],
+    )
+    .unwrap();
+    let b = g.add(Kind::Source(Primitive::Obj(Some(triangle.into()))), None);
+    for i in 0..2 {
+        assert_eq!(g.evaluate_node(id).parts[0].shape, Primitive::CUBE);
+        assert!(g.models.error(id, 0).unwrap().contains("Mesh B"));
+        if i == 0 {
+            g.connect(b, id, 1);
+        }
+    }
+    g.get_mut(b).unwrap().kind = Kind::Source(Primitive::Cube { size: 1. });
+    assert!((volume(&g, id) - 7.).abs() < 1e-6);
+}
 
 fn cube() -> (Graph, NodeId) {
     let mut g = Graph::empty();

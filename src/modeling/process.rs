@@ -3,6 +3,8 @@ use super::*;
 use crate::graph::{Graph, MaterialRange, MeshData, PaintField};
 use rayon::prelude::*;
 use surface_map::{Surface, evaluated};
+mod boolean;
+pub use boolean::BooleanOp;
 mod clean;
 mod voxel;
 
@@ -31,6 +33,7 @@ impl Frozen {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Process {
     Analysis,
+    Boolean(BooleanOp),
     Repair {
         weld: f32,
         fill: u32,
@@ -65,8 +68,9 @@ pub enum Process {
 }
 
 impl Process {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Analysis,
+        Self::Boolean(BooleanOp::Difference),
         Self::Repair {
             weld: 0.,
             fill: 0,
@@ -100,6 +104,7 @@ impl Process {
     pub fn name(&self) -> &'static str {
         match self {
             Self::Analysis => "Mesh Analysis",
+            Self::Boolean(_) => "Boolean",
             Self::Repair { .. } => "Mesh Repair",
             Self::Decimate { .. } => "Decimate",
             Self::Voxel { .. } => "Voxel Remesh",
@@ -115,7 +120,7 @@ impl Process {
             .unwrap()
     }
     pub fn inputs(&self) -> usize {
-        if matches!(self, Self::Register { .. }) {
+        if matches!(self, Self::Register { .. } | Self::Boolean(_)) {
             2
         } else {
             1
@@ -126,7 +131,7 @@ impl Process {
     }
     pub fn valid(&self) -> bool {
         match *self {
-            Self::Analysis => true,
+            Self::Analysis | Self::Boolean(_) => true,
             Self::Repair { weld, fill, .. } => weld.is_finite() && weld >= 0. && fill <= 64,
             Self::Decimate { ratio, error, .. } => {
                 ratio > 0. && ratio <= 1. && (0.0..=1.).contains(&error)
@@ -275,6 +280,9 @@ impl ModelCache {
             // The geometry cache does not depend on surface wiring. Rebind
             // the current graphs in exactly the slot order used by run().
             let mut shaders = Vec::new();
+            if matches!(s, Process::Boolean(_)) {
+                shaders.push(parts[0].shader.clone());
+            }
             if matches!(s, Process::Cache { .. } | Process::Unwrap { .. }) {
                 for src in parts.iter().filter(|p| p.shape.counts().0 > 0) {
                     shaders.push(src.shader.clone());
@@ -321,6 +329,9 @@ fn run(id: NodeId, s: &Process, a: &[Part], b: &[Part]) -> Output {
             ),
         ));
     }
+    if let Process::Boolean(op) = *s {
+        return boolean::run(id, op, a, b);
+    }
     let (mesh, points) = evaluated(a)?;
     background::progress(0.1);
     if background::cancelled() {
@@ -329,6 +340,7 @@ fn run(id: NodeId, s: &Process, a: &[Part], b: &[Part]) -> Output {
     let mut paint = PaintField::default();
     let (obj, report) = match *s {
         Process::Analysis => return clean::analysis(a, &mesh, &points),
+        Process::Boolean(_) => unreachable!(),
         Process::Repair {
             weld,
             fill,
@@ -735,6 +747,24 @@ pub(crate) fn properties(ui: &mut eframe::egui::Ui, graph: &mut Graph, id: NodeI
     };
     ui.strong(s.name());
     match s {
+        Process::Boolean(op) => {
+            ui.label("Operation");
+            ui.horizontal_wrapped(|ui| {
+                for choice in [
+                    BooleanOp::Difference,
+                    BooleanOp::Union,
+                    BooleanOp::Intersection,
+                ] {
+                    ui.selectable_value(op, choice, choice.name());
+                }
+            });
+            ui.small(match op {
+                BooleanOp::Difference => "Cut mesh B out of mesh A.",
+                BooleanOp::Union => "Combine the volumes of A and B.",
+                BooleanOp::Intersection => "Keep only the volume shared by A and B.",
+            });
+            ui.small("Use closed meshes. The result uses material A and new triangles without UVs or paint.");
+        }
         Process::Analysis => {
             ui.label("Orange · boundary\nRed · non-manifold or degenerate\nViolet · flipped winding\nBlue · isolated");
         }

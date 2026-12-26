@@ -52,7 +52,7 @@ impl Editor {
             enabled && !ui.ctx().egui_wants_keyboard_input() && !ui.input(|i| i.pointer.any_down());
         view.cut.update(ui, body, enabled && self.linking.is_none());
         let cutting = view.cut.active();
-        let hover = ui.rect_contains_pointer(body);
+        let hover = crate::keymap::search::hot(ui, body);
         let target = self.target;
         let id = |index: usize| panel_id(slot, ("material node", target, index));
         let context_click = enabled
@@ -66,8 +66,15 @@ impl Editor {
                         .is_some_and(|r| r.secondary_clicked())
                 }));
         let prior = self.active();
-        if let Some((entry, interactive)) =
-            view.nodes.menu.show(ui, head, body, context_click, catalog)
+        if let Some((entry, interactive)) = view
+            .nodes
+            .menu
+            .show(ui, head, body, context_click, catalog)
+            .or_else(|| {
+                self.add_command
+                    .take_if(|(target, _)| *target == slot)
+                    .map(|(_, entry)| (entry, false))
+            })
         {
             self.add(tree, entry, slot, interactive, view.nodes.grid);
             fit |= !interactive;

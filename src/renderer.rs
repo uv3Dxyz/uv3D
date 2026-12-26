@@ -23,6 +23,7 @@ pub(crate) mod cycles;
 mod matcap;
 pub use matcap::MatCap;
 mod nodes;
+pub(crate) mod offscreen;
 mod passes;
 pub(crate) mod texture;
 pub(crate) mod workbench;
@@ -32,6 +33,7 @@ pub use workbench::Workbench;
 
 #[derive(Clone, Default)]
 pub(crate) struct Shading {
+    pub transparent: bool,
     pub nodes: Option<crate::material::native::Frame>,
     pub texture: Option<texture::TextureMap>,
     pub sculpt: bool,
@@ -212,7 +214,11 @@ pub fn paint_live(
             .extend(if xray { workbench.xray_opacity } else { 1. })
             .to_array(),
         settings: [
-            grid as u8 as f32,
+            if shading.transparent {
+                -1.
+            } else {
+                grid as u8 as f32
+            },
             if wireframe { 2. } else { f32::from(wire) },
             2. / rect.width(),
             2. / rect.height(),

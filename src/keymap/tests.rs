@@ -26,6 +26,7 @@ fn keymap_round_trip_overrides_conflicts_and_invalid_imports() {
     map.set(Action::ModePie, vec![alt]);
     map.set(Action::AddNode, vec![alt]);
     map.set(Action::Help, vec![]);
+    map.set(Action::CommandSearch, vec![]);
     let mut undo = Action::Undo.defaults().to_vec();
     undo[0].enabled = false;
     undo.push(Binding::new(Key::F3, 0));
@@ -76,6 +77,8 @@ fn native_clipboard_events_obey_the_binding_and_ignore_repeats() {
 fn example_node_shortcuts_include_alternates_and_keep_edit_mode_delete_independent() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/Node-Shortcuts.json");
     let map = Keymap::read(&path).unwrap();
+    assert!(map.label(Action::CommandSearch).is_empty());
+    assert_eq!(Keymap::default().label(Action::CommandSearch), "F3");
     assert_eq!(map.label(Action::AddNode), "Shift+A / F3 / Tab");
     assert_eq!(map.label(Action::FrameNodes), "Home / F");
     assert_eq!(map.label(Action::Delete), "Delete / X");

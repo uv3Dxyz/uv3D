@@ -442,7 +442,7 @@ impl Studio {
         }
         let response = ui.interact(body, id, Sense::click_and_drag());
         let pointer = ui.input(|i| i.pointer.hover_pos());
-        if response.hovered()
+        if crate::keymap::search::hovered(&response)
             && let Some(pos) = pointer
         {
             let scroll = ui.input(|i| i.smooth_scroll_delta);

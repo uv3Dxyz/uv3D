@@ -73,6 +73,7 @@ fn grid(xy: vec2f, pixel: vec2f) -> f32 {
 
 @fragment
 fn background_fs(input: Screen) -> @location(0) vec4f {
+    if scene.settings.x < 0. { return vec4f(0.); }
     let ndc = input.ndc;
     let glow = max(0.0, 1.0 - 0.48 * dot(ndc, ndc) - ndc.y * 0.3);
     var color = vec3f(0.124, 0.134, 0.162) + vec3f(0.066, 0.072, 0.09) * glow;

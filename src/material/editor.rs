@@ -49,6 +49,7 @@ pub(crate) struct Editor {
     warning: Option<String>,
     close: bool,
     pending: Option<Placement>,
+    pub(crate) add_command: Option<(u32, Entry)>,
     pub(crate) duplicate: Option<u32>,
     pub(crate) delete: bool,
     preview: crate::viewport::MaterialPreview,
@@ -90,7 +91,7 @@ fn socket_color(kind: &str) -> Color32 {
 }
 
 #[derive(Clone, Copy)]
-struct Entry {
+pub(crate) struct Entry {
     spec: &'static Spec,
     preset: Option<(&'static str, &'static str)>,
 }
@@ -111,7 +112,7 @@ impl MenuItem for Entry {
     }
 }
 
-fn catalog() -> Vec<Entry> {
+pub(crate) fn catalog() -> Vec<Entry> {
     let mut items: Vec<_> = CATALOG
         .iter()
         .map(|spec| Entry { spec, preset: None })
@@ -286,6 +287,7 @@ impl Editor {
             warning: None,
             close: false,
             pending: None,
+            add_command: None,
             duplicate: None,
             delete: false,
             preview: Default::default(),

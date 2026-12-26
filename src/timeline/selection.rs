@@ -274,7 +274,7 @@ impl Studio {
         visible: impl Fn(NodeId, &str) -> bool,
     ) {
         if !ui.is_enabled()
-            || !ui.rect_contains_pointer(area)
+            || !crate::keymap::search::hot(ui, area)
             || ui.ctx().egui_wants_keyboard_input()
             || Popup::is_any_open(ui.ctx())
             || ui.input(|i| i.pointer.any_down())
@@ -354,17 +354,19 @@ impl Studio {
 
     pub(super) fn key_selection_shortcuts(&mut self, ctx: &Context) {
         let map = crate::keymap::Keymap::current(ctx);
-        let paste = ctx.input(|i| {
-            i.events.iter().any(|e| {
-                map.event(Shortcut::PasteKeys, e)
-                    && match e {
-                        Event::Paste(text) => {
-                            self.key_clipboard.count > 0 && *text == self.key_clipboard.summary()
+        let paste = Shortcut::PasteKeys.invoked(ctx)
+            || ctx.input(|i| {
+                i.events.iter().any(|e| {
+                    map.event(Shortcut::PasteKeys, e)
+                        && match e {
+                            Event::Paste(text) => {
+                                self.key_clipboard.count > 0
+                                    && *text == self.key_clipboard.summary()
+                            }
+                            _ => true,
                         }
-                        _ => true,
-                    }
-            })
-        });
+                })
+            });
         if Shortcut::CopyKeys.take(ctx) {
             self.copy_keys(ctx);
         } else if paste && Shortcut::PasteKeys.take(ctx) {

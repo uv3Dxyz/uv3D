@@ -410,7 +410,7 @@ impl View {
 
     fn header(&mut self, app: &mut Studio, ui: &mut Ui, area: Rect, rows: &[ChannelRow]) {
         let shortcuts = ui.is_enabled()
-            && ui.rect_contains_pointer(area)
+            && crate::keymap::search::hot(ui, area)
             && !ui.ctx().egui_wants_keyboard_input()
             && !Popup::is_any_open(ui.ctx())
             && !ui.input(|i| i.pointer.any_down());
@@ -796,7 +796,7 @@ impl Studio {
             );
         }
         let hot = ui.is_enabled()
-            && ui.rect_contains_pointer(body)
+            && crate::keymap::search::hot(ui, body)
             && !ui.ctx().egui_wants_keyboard_input()
             && !Popup::is_any_open(ui.ctx())
             && !ui.input(|i| i.pointer.any_down());

@@ -47,6 +47,73 @@ fn choice<T: serde::Serialize>(value: T) -> String {
 macro_rules! settings {
     ($kind:expr, $field:ident) => {
         match $kind {
+            Kind::Render(s) => {
+                $field!(
+                    Float,
+                    "exposure",
+                    "Exposure",
+                    s.shading.exposure,
+                    0.,
+                    -6.,
+                    6.
+                );
+                $field!(Float, "sun", "Sun", s.shading.sunlight, 3.2, 0., 16.);
+                $field!(
+                    Float,
+                    "environment",
+                    "Environment",
+                    s.shading.environment,
+                    0.8,
+                    0.,
+                    4.
+                );
+                $field!(
+                    Integer,
+                    "samples",
+                    "Samples",
+                    s.shading.cycles_samples,
+                    128,
+                    1,
+                    4096
+                );
+                $field!(
+                    Integer,
+                    "bounces",
+                    "Bounces",
+                    s.shading.cycles_bounces,
+                    6,
+                    0,
+                    32
+                );
+            }
+            Kind::Compositor(c) => {
+                for (i, (slot, _name, _default)) in
+                    c.op.blender_channels()
+                        .enumerate()
+                        .take(c.scalar_inputs.len())
+                {
+                    $field!(
+                        Float,
+                        format!("socket_{slot}"),
+                        _name,
+                        c.scalar_inputs[i],
+                        _default,
+                        f32::MIN,
+                        f32::MAX
+                    );
+                }
+                for (i, &(_name, _default, _lo, _hi)) in c.op.controls().iter().enumerate() {
+                    $field!(
+                        Float,
+                        format!("control_{i}"),
+                        _name,
+                        c.values[i],
+                        _default,
+                        _lo,
+                        _hi
+                    );
+                }
+            }
             Kind::Constraint(c) => {
                 $field!(Float, "influence", "Influence", c.influence, 1., 0., 1.);
                 if c.kind == crate::graph::ConstraintKind::Ik {
@@ -397,6 +464,16 @@ macro_rules! settings {
                     s.projection,
                     modeling::uv::Projection::Auto,
                     ["Auto", "Box", "XY", "XZ", "YZ", "Faces"]
+                );
+            }
+            Kind::Process(modeling::Process::Boolean(operation)) => {
+                $field!(
+                    Choice,
+                    "operation",
+                    "Operation",
+                    *operation,
+                    modeling::process::BooleanOp::Difference,
+                    ["Difference", "Union", "Intersection"]
                 );
             }
             Kind::Process(modeling::Process::Repair {

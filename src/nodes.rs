@@ -5,7 +5,7 @@ pub(crate) use inspect::viewer;
 pub(crate) use tools::{copy_nodes, paste_nodes, properties as container_properties};
 mod menu;
 pub(crate) use cut::WireCut;
-pub(crate) use menu::MenuItem;
+pub(crate) use menu::{MenuItem, geometry};
 
 use crate::keymap::Action as Shortcut;
 use crate::{
@@ -36,6 +36,8 @@ impl Kind {
             Self::Transform(_) => (Icon::Move, BLUE, "Geometry modifier"),
             Self::Bone(_) => (Icon::Bone, BLUE, "Rigging"),
             Self::Camera(_) => (Icon::Camera, BLUE, "View"),
+            Self::Render(_) => (Icon::Camera, GOLD, "Rendering"),
+            Self::Compositor(c) => (Icon::Material, GOLD, c.op.category()),
             Self::Constraint(_) => (Icon::Bone, PURPLE, "Constraint"),
             Self::BoneDeform(_) => (Icon::Bone, MINT, "Mesh deformation"),
             Self::BlendShape(_) => (Icon::BlendShape, MINT, "Mesh deformation"),
@@ -109,6 +111,12 @@ fn node_size(node: &Node) -> Vec2 {
     vec2(base.x, base.y + inspect::extra_height(node))
 }
 fn base_size(node: &Node) -> Vec2 {
+    if matches!(&node.kind,Kind::Compositor(c) if matches!(c.op,crate::render::Op::Blender(_))) {
+        return vec2(
+            216_f32.max((node.inputs.len() + 1) as f32 * 25.),
+            NODE_SIZE.y,
+        );
+    }
     if matches!(node.kind, Kind::MergeTimeline(_)) {
         return vec2(
             248_f32.max((node.inputs.len() + 1) as f32 * 28.),
@@ -765,7 +773,7 @@ impl NodeEditor {
         }
         let pointer = ui.input(|i| i.pointer.interact_pos());
         if ui.is_enabled()
-            && ui.rect_contains_pointer(body)
+            && crate::keymap::search::hot(ui, body)
             && !cutting
             && !ui.ctx().egui_wants_keyboard_input()
             && !menu_open
@@ -817,6 +825,92 @@ impl NodeEditor {
         origin
     }
 
+    // Tab can start interactive placement. Command Search and the Add button
+    // use the same initialization but place the node immediately.
+    pub(crate) fn add_choice(
+        &mut self,
+        ctx: &Context,
+        (mut kind, interactive): (Kind, bool),
+        graph: &mut Graph,
+        selected: &mut Vec<NodeId>,
+        objects: &mut Objects,
+        view: &crate::viewport::Viewport,
+    ) {
+        if let Kind::Camera(camera) = &mut kind {
+            *camera = view.capture_camera(graph);
+        }
+        if let Kind::Render(s) = &mut kind {
+            s.camera = view.capture_camera(graph);
+        }
+        if let Kind::Bone(t) = &mut kind
+            && selected
+                .iter()
+                .any(|&id| graph.get(id).is_some_and(Node::bone))
+        {
+            // Place a new child at the tip of the unit parent shape.
+            t.pivot = [0., 1., 0.];
+        }
+        let before = interactive.then(|| graph.clone());
+        let curve = kind.curve_domain().is_some();
+        let whole = kind.spline_field();
+        if let Kind::Attribute(attribute) | Kind::CurveAttribute(_, attribute) = &mut kind
+            && let Some(&id) = selected.last()
+            && graph.get(id).is_some_and(Node::mesh)
+            && objects.editing(id)
+            && graph.is_curve(id) == curve
+            && objects.domain(id) == attribute.domain
+        {
+            let (_, scene) = graph.edit_input(id);
+            *attribute = objects.capture(&scene, id, false);
+            if whole {
+                attribute.select_splines(&scene);
+            }
+        }
+        if let Kind::LoopCut(cut) = &mut kind
+            && let Some(&id) = selected.last()
+            && graph.get(id).is_some_and(Node::mesh)
+            && let Some((part, edge)) = objects.active_edge(&graph.edit_input(id).1, id)
+        {
+            cut.part = part;
+            cut.edge = edge;
+        }
+        let id = if matches!(kind, Kind::Subset | Kind::MeshToCurve)
+            && let Some(&id) = selected.last()
+            && graph.get(id).is_some_and(Node::mesh)
+            && !graph.is_curve(id)
+            && objects.editing(id)
+            && Some(objects.domain(id)) == kind.mask_domain()
+            && let (source, scene) = graph.edit_input(id)
+            && objects.can_capture(&scene, id)
+        {
+            let mask = objects.capture(&scene, id, false);
+            let selection = graph.add(Kind::Attribute(mask), Some(source));
+            graph.add(kind, Some(selection))
+        } else {
+            graph.add_from_selection(kind, selected)
+        };
+        if matches!(graph.get(id).unwrap().kind, Kind::Sculpt(_)) {
+            objects.set_mode(graph, id, crate::viewport::Mode::Sculpt);
+        } else if let Some(node) = graph.get(id)
+            && matches!(node.kind, Kind::Transform(_))
+            && let Some(input) = node.primary_input()
+        {
+            objects.inherit_mode(input, id);
+        }
+        let previous = std::mem::replace(selected, vec![id]);
+        if let Some(before) = before {
+            self.start_placement(before, previous, graph, selected);
+        } else {
+            let node = graph.get_mut(id).unwrap();
+            node.position = self.grid.snap(node.position.into());
+            let timeline = node.kind.timeline_node();
+            tools::space_nodes(graph, &[id], self.grid);
+            if timeline {
+                crate::timeline::request_panel(ctx);
+            }
+        }
+    }
+
     /// Returns true when the user explicitly changes preview visibility.
     pub fn show(
         &mut self,
@@ -856,81 +950,12 @@ impl NodeEditor {
                         .read_response(panel_id(slot, ("node", node.id)))
                         .is_some_and(|r| r.secondary_clicked())
                 }));
-        if let Some((mut kind, interactive)) = self
+        if let Some(choice) = self
             .menu
             .show(ui, head, body, context_click, || menu::geometry().collect())
         {
-            if let Kind::Camera(camera) = &mut kind {
-                *camera = view.capture_camera(graph);
-            }
-            if let Kind::Bone(t) = &mut kind
-                && selected
-                    .iter()
-                    .any(|&id| graph.get(id).is_some_and(Node::bone))
-            {
-                // Place a new child at the tip of the unit parent shape.
-                t.pivot = [0., 1., 0.];
-            }
-            let before = interactive.then(|| graph.clone());
-            let curve = kind.curve_domain().is_some();
-            let whole = kind.spline_field();
-            if let Kind::Attribute(attribute) | Kind::CurveAttribute(_, attribute) = &mut kind
-                && let Some(&id) = selected.last()
-                && graph.get(id).is_some_and(Node::mesh)
-                && objects.editing(id)
-                && graph.is_curve(id) == curve
-                && objects.domain(id) == attribute.domain
-            {
-                let (_, scene) = graph.edit_input(id);
-                *attribute = objects.capture(&scene, id, false);
-                if whole {
-                    attribute.select_splines(&scene);
-                }
-            }
-            if let Kind::LoopCut(cut) = &mut kind
-                && let Some(&id) = selected.last()
-                && graph.get(id).is_some_and(Node::mesh)
-                && let Some((part, edge)) = objects.active_edge(&graph.edit_input(id).1, id)
-            {
-                cut.part = part;
-                cut.edge = edge;
-            }
-            let id = if matches!(kind, Kind::Subset | Kind::MeshToCurve)
-                && let Some(&id) = selected.last()
-                && graph.get(id).is_some_and(Node::mesh)
-                && !graph.is_curve(id)
-                && objects.editing(id)
-                && Some(objects.domain(id)) == kind.mask_domain()
-                && let (source, scene) = graph.edit_input(id)
-                && objects.can_capture(&scene, id)
-            {
-                let mask = objects.capture(&scene, id, false);
-                let selection = graph.add(Kind::Attribute(mask), Some(source));
-                graph.add(kind, Some(selection))
-            } else {
-                graph.add_from_selection(kind, selected)
-            };
-            if matches!(graph.get(id).unwrap().kind, Kind::Sculpt(_)) {
-                objects.set_mode(graph, id, crate::viewport::Mode::Sculpt);
-            } else if let Some(node) = graph.get(id)
-                && matches!(node.kind, Kind::Transform(_))
-                && let Some(input) = node.primary_input()
-            {
-                objects.inherit_mode(input, id);
-            }
-            let previous = std::mem::replace(selected, vec![id]);
-            if let Some(before) = before {
-                self.start_placement(before, previous, graph, selected);
-            } else {
-                fit = true;
-                let node = graph.get_mut(id).unwrap();
-                node.position = self.grid.snap(node.position.into());
-                let timeline = node.kind.timeline_node();
-                tools::space_nodes(graph, &[id], self.grid);
-                if timeline {
-                    crate::timeline::request_panel(ui.ctx());
-                }
-            }
+            fit |= !choice.1;
+            self.add_choice(ui.ctx(), choice, graph, selected, objects, view);
         }
         let mut layout = tools::Layout::new(graph);
         let (p, z, command) =
@@ -1023,7 +1048,11 @@ impl NodeEditor {
                         from,
                         to,
                         z,
-                        if link.group || node.mask_input(link.index) {
+                        if matches!(node.kind, Kind::Compositor(_)) {
+                            GOLD
+                        } else if matches!(node.kind, Kind::Render(_)) && link.index < 2 {
+                            BLUE
+                        } else if link.group || node.mask_input(link.index) {
                             MASK
                         } else if node.pair_input(link.index) || node.constraint_input(link.index) {
                             PURPLE
@@ -1037,6 +1066,7 @@ impl NodeEditor {
                         },
                     );
                     if add_dot
+                        && !node.kind.image_node()
                         && !node.kind.timeline_node()
                         && !node.constraint()
                         && !node.constraint_input(link.index)
@@ -1249,6 +1279,7 @@ impl NodeEditor {
                 let pos = socket_pos(socket, node);
                 let attribute_group = input.is_some_and(|i| node.attribute_group(i));
                 let group = attribute_group
+                    || (matches!(node.kind, Kind::Render(_)) && input == Some(2))
                     || input.is_some() && node.group_input()
                     || node.second_group() && input == Some(1);
                 let wide = group || kind == Port::Attributes;
@@ -1292,7 +1323,15 @@ impl NodeEditor {
                 let mask = attribute_group
                     || matches!(kind, Port::Attributes | Port::Member(_))
                     || input.map_or_else(|| node.attribute(), |slot| node.mask_input(slot));
-                let tint = if mask {
+                let tint = if matches!(node.kind, Kind::Compositor(_))
+                    || (matches!(node.kind, Kind::Render(_)) && input.is_none())
+                {
+                    GOLD
+                } else if node.camera()
+                    || (matches!(node.kind, Kind::Render(_)) && matches!(input, Some(0 | 1)))
+                {
+                    BLUE
+                } else if mask {
                     MASK
                 } else if input.map_or_else(
                     || node.constraint() || node.kind.point_pairs(),
@@ -1317,6 +1356,10 @@ impl NodeEditor {
                         ui.strong(graph.field_label(id));
                         ui.label("Click to preview weights. Drag to connect. Right-click to disconnect or remove the socket.");
                     });
+                } else if node.kind.image_node() {
+                    port.on_hover_text(node.kind.render_socket(input));
+                } else if node.camera() {
+                    port.on_hover_text("Camera · connect to Render");
                 } else if node.constraint() {
                     port.on_hover_text(match input {
                         Some(0) => {
@@ -1490,6 +1533,12 @@ impl NodeEditor {
                     } else {
                         "Smoothed mesh"
                     });
+                } else if let Kind::Process(crate::modeling::Process::Boolean(op)) = node.kind {
+                    port.on_hover_text(match input {
+                        Some(0) => "Mesh A · Base solid and output material",
+                        Some(_) => "Mesh B · Second solid or cutter for Difference",
+                        None => op.name(),
+                    });
                 } else if matches!(node.kind, Kind::Sculpt(_)) {
                     port.on_hover_text(match input {
                         Some(0) => "Mesh · Geometry to sculpt",
@@ -1548,6 +1597,8 @@ impl NodeEditor {
                 }
                 let empty = if attribute_group {
                     node.attributes.is_empty()
+                } else if matches!(node.kind, Kind::Render(_)) && group {
+                    node.inputs[2].is_none()
                 } else if node.second_group() && group {
                     node.inputs[1].is_none()
                 } else if group {

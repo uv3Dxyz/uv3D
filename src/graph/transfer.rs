@@ -17,6 +17,9 @@ impl Node {
     }
 
     pub fn input_label(&self, link: Connection) -> &'static str {
+        if self.kind.image_node() {
+            return self.kind.render_socket(Some(self.link_socket(link)));
+        }
         if self.constraint() {
             return ["Previous constraints", "Target", "Pole target"][link.index];
         }
@@ -50,6 +53,11 @@ impl Node {
             ["Mesh", "Vertex Crease", "Edge Crease"][link.index]
         } else if self.kind.single_mesh_deform() {
             ["Mesh", "Influence"][link.index]
+        } else if matches!(
+            self.kind,
+            Kind::Process(crate::modeling::Process::Boolean(_))
+        ) {
+            ["Mesh A", "Mesh B"][link.index]
         } else if matches!(
             self.kind,
             Kind::Process(crate::modeling::Process::Register { .. })

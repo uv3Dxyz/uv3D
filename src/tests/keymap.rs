@@ -84,6 +84,7 @@ fn keymap_menu_right_click_and_capture_escape_do_not_execute_the_command() {
     h.key(Key::Escape, Modifiers::NONE);
     h.click(h.label("Shift+F6"));
     h.key(Key::F3, Modifiers::NONE);
+    h.click(h.label("Reassign here"));
     h.click(h.label("Save Keymap"));
     assert_eq!(Shortcut::ShowGraph.hint(&h.ctx), "F3");
     h.key(Key::F6, Modifiers::SHIFT);

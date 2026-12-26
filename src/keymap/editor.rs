@@ -108,7 +108,7 @@ pub(crate) fn show(ctx: &Context) -> bool {
     true
 }
 
-fn keyboard_event(e: &Event) -> bool {
+pub(super) fn keyboard_event(e: &Event) -> bool {
     matches!(
         e,
         Event::Key { .. }

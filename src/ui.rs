@@ -71,6 +71,7 @@ pub const ACTIVE: Color32 = Color32::from_rgb(65, 55, 96);
 pub const MINT: Color32 = Color32::from_rgb(106, 221, 185);
 pub const BLUE: Color32 = Color32::from_rgb(115, 184, 255);
 pub const PINK: Color32 = Color32::from_rgb(242, 151, 196);
+pub const GOLD: Color32 = Color32::from_rgb(242, 184, 97);
 pub const HEADER_H: f32 = 40.0;
 
 pub fn axis_buttons(

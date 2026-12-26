@@ -98,7 +98,7 @@ impl Default for Transform {
 }
 
 impl Transform {
-    fn valid(self) -> bool {
+    pub(crate) fn valid(self) -> bool {
         self.translation
             .iter()
             .chain(&self.rotation)
@@ -744,6 +744,8 @@ pub enum Kind {
     Transform(Transform),
     Bone(Transform),
     Camera(Camera),
+    Render(Box<crate::render::Settings>),
+    Compositor(Box<crate::render::Compositor>),
     Constraint(Constraint),
     BoneDeform(BoneDeform),
     BlendShape(BlendShape),
@@ -841,7 +843,10 @@ impl Kind {
     fn allows_repeated_inputs(&self) -> bool {
         matches!(
             self,
-            Self::AttributeMath(_) | Self::CurveToMesh { .. } | Self::Sculpt(_)
+            Self::AttributeMath(_)
+                | Self::CurveToMesh { .. }
+                | Self::Sculpt(_)
+                | Self::Compositor(_)
         ) || self.weighted_deform()
             || self.alignment()
             || self.point_pairs()
@@ -942,6 +947,8 @@ impl Kind {
                 | Self::Timeline
                 | Self::MergeTimeline(_)
                 | Self::Camera(_)
+                | Self::Render(_)
+                | Self::Compositor(_)
         )
     }
 
@@ -1056,6 +1063,8 @@ impl Kind {
             Self::Transform(_) => "Transform",
             Self::Bone(_) => "Bone",
             Self::Camera(_) => "Camera",
+            Self::Render(_) => "Render",
+            Self::Compositor(n) => n.op.name(),
             Self::Constraint(c) => c.kind.name(),
             Self::BoneDeform(_) => "Bone Deform",
             Self::BlendShape(_) => "Blend Shape",
@@ -1124,6 +1133,8 @@ impl Kind {
             Self::Transform(_) => Self::Transform(Transform::default()),
             Self::Bone(_) => Self::Bone(Transform::default()),
             Self::Camera(_) => Self::Camera(Camera::default()),
+            Self::Render(_) => Self::Render(Default::default()),
+            Self::Compositor(n) => Self::Compositor(Box::new(crate::render::Compositor::new(n.op))),
             Self::Constraint(c) => Self::Constraint(Constraint::new(c.kind)),
             Self::BoneDeform(_) => Self::BoneDeform(Default::default()),
             Self::BlendShape(_) => Self::BlendShape(Default::default()),
@@ -1367,6 +1378,9 @@ impl Node {
     }
 
     pub fn input_socket_count(&self) -> usize {
+        if matches!(self.kind, Kind::Render(_)) {
+            return 3;
+        }
         // Keep the optional stack out of stored two-input nodes until wired.
         if self.pose_node() {
             return 3;
@@ -1385,7 +1399,9 @@ impl Node {
     fn input_slot(&self, socket: usize) -> Option<usize> {
         if socket >= self.input_socket_count() || self.attribute_group(socket) {
             None
-        } else if self.second_group() && socket == 1 {
+        } else if self.second_group() && socket == 1
+            || matches!(self.kind, Kind::Render(_)) && socket == 2
+        {
             Some(self.inputs.len() - 1)
         } else if self.group_input() {
             self.inputs.iter().position(Option::is_none)
@@ -1427,6 +1443,8 @@ impl Node {
     pub fn link_socket(&self, link: Connection) -> usize {
         if link.group {
             self.input_socket_count() - 1
+        } else if matches!(self.kind, Kind::Render(_)) {
+            link.index.min(2)
         } else if self.second_group() && link.index > 0 {
             1
         } else if self.group_input() {
@@ -1464,6 +1482,14 @@ impl Node {
     }
 
     fn update_sockets(&mut self) {
+        if matches!(self.kind, Kind::Render(_)) {
+            let mut slot = 0;
+            self.inputs.retain(|v| {
+                slot += 1;
+                slot <= 2 || v.is_some()
+            });
+            self.inputs.push(None);
+        }
         if let Kind::Constraint(c) = &mut self.kind
             && self.inputs.get(1).is_none_or(Option::is_none)
         {
@@ -1718,7 +1744,7 @@ impl Graph {
                 return false;
             };
             match n.kind {
-                Kind::Constraint(_) => continue,
+                Kind::Constraint(_) | Kind::Render(_) => continue,
                 Kind::Transform(_)
                 | Kind::Material(_)
                 | Kind::Viewer
@@ -1820,6 +1846,14 @@ impl Graph {
             dependencies.add(i);
             let slots = node.inputs.len();
             let valid = match node.kind {
+                Kind::Render(ref s) => {
+                    !node.visible
+                        && slots >= 3
+                        && node.inputs.last() == Some(&None)
+                        && node.inputs[2..slots - 1].iter().all(Option::is_some)
+                        && s.valid()
+                }
+                Kind::Compositor(ref s) => !node.visible && slots == s.op.inputs() && s.valid(),
                 Kind::Viewer | Kind::Reroute => slots == 1,
                 Kind::Timeline => slots == 0 && !node.visible,
                 Kind::Constraint(c) => !node.visible && slots == c.kind.inputs() && c.valid(),
@@ -1968,6 +2002,16 @@ impl Graph {
                     .ok_or("Connection points to a missing node.")?;
                 let source = &self.nodes[from];
                 let named = source.id != *id;
+                if node.kind.image_node() {
+                    if named
+                        || !node.kind.accepts_render_input(source, slot)
+                        || (!seen.insert(id) && !node.kind.allows_repeated_inputs())
+                    {
+                        return Err("Invalid render or image connection.");
+                    }
+                    dependencies.edge(from, i);
+                    continue;
+                }
                 if node.constraint() || source.constraint() || node.constraint_input(slot) {
                     if named || !node.accepts_constraint_link(slot, source) {
                         return Err("Invalid constraint connection.");
@@ -2031,7 +2075,7 @@ impl Graph {
             let mut ty = node.kind.input_curve_type();
             for (slot, id) in node.inputs.iter().enumerate() {
                 let Some(id) = id else { continue };
-                if node.constraint() || node.constraint_input(slot) {
+                if node.kind.image_node() || node.constraint() || node.constraint_input(slot) {
                     continue;
                 }
                 if let Some(input) = types[by_id[id]] {
@@ -2521,6 +2565,8 @@ impl Graph {
                 Kind::Source(_)
                 | Kind::Mesh(_)
                 | Kind::Camera(_)
+                | Kind::Render(_)
+                | Kind::Compositor(_)
                 | Kind::Bone(_)
                 | Kind::Spline(_)
                 | Kind::CurvePrimitive(_)
@@ -2788,7 +2834,7 @@ impl Graph {
                 self.apply_layers(scene, part, &layers);
             };
             match &node.kind {
-                Kind::Camera(_) => continue,
+                Kind::Camera(_) | Kind::Render(_) | Kind::Compositor(_) => continue,
                 Kind::Bone(_) => {
                     self.append_bone(node, scene, evaluation, poses);
                     continue;
@@ -3280,6 +3326,26 @@ impl Graph {
         let Some(target) = self.get(to) else {
             return false;
         };
+        if target.kind.image_node() {
+            let Some(slot) = target.input_slot(socket) else {
+                return false;
+            };
+            if source.id != from
+                || !target.kind.accepts_render_input(source, slot)
+                || target.inputs[slot] == Some(from)
+                || (!target.kind.allows_repeated_inputs() && target.inputs.contains(&Some(from)))
+                || self.downstream(to).contains(&from)
+            {
+                return false;
+            }
+            let node = self.get_mut(to).unwrap();
+            if let Kind::Compositor(c) = &mut node.kind {
+                c.clear_source_socket(slot);
+            }
+            node.inputs[slot] = Some(from);
+            node.update_sockets();
+            return true;
+        }
         if target.constraint() || source.constraint() || target.constraint_input(socket) {
             if source.id != from
                 || !target.accepts_constraint_link(socket, source)
@@ -3836,7 +3902,7 @@ impl Graph {
                 .fold(bottom.position[1], f32::max);
             position = [x, y + ROW_STEP];
         }
-        if inputs[primary].is_some() && !kind.point_pairs() {
+        if inputs.get(primary).is_some_and(Option::is_some) && !kind.point_pairs() {
             // A parent bone stays visible alongside its child.
             let first = usize::from(matches!(kind, Kind::Bone(_)));
             for &id in inputs[first..geometry_count].iter().flatten() {
@@ -3845,7 +3911,8 @@ impl Graph {
         }
         let id = self.next_id;
         self.next_id += 1;
-        let visible = !matches!(kind, Kind::AutomaticWeights) && !kind.point_pairs();
+        let visible =
+            !matches!(kind, Kind::AutomaticWeights) && !kind.point_pairs() && !kind.image_node();
         let mut node = Node::new(id, kind, position, inputs, visible);
         node.name = self.unique_name(&node.name, None);
         self.nodes.push(node);
@@ -3854,6 +3921,10 @@ impl Graph {
 
     // Selection order defines A and B, including for subtraction and division.
     pub fn add_from_selection(&mut self, kind: Kind, selected: &[NodeId]) -> NodeId {
+        if kind.image_node() {
+            let inputs = crate::render::inputs(self, &kind, selected);
+            return self.add_branch(kind, inputs, 0, 0);
+        }
         if let Kind::Constraint(settings) = kind {
             return self.add_constraint(settings, selected);
         }
@@ -3999,6 +4070,9 @@ impl Graph {
     }
 
     pub fn add(&mut self, kind: Kind, selected: Option<NodeId>) -> NodeId {
+        if kind.image_node() {
+            return self.add_from_selection(kind, selected.as_slice());
+        }
         if matches!(&kind,Kind::Process(s) if s.inputs()==2) {
             return self.add_from_selection(kind, selected.as_slice());
         }
@@ -4135,6 +4209,9 @@ impl Graph {
                             .fold(f32::INFINITY, f32::min),
                     ];
                 }
+            }
+            Kind::Render(_) | Kind::Compositor(_) => {
+                unreachable!("image nodes use add_from_selection")
             }
             Kind::Constraint(c) => {
                 visible = false;

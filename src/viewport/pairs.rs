@@ -120,7 +120,8 @@ pub(super) fn show(
     let active = if r.dragged_by(PointerButton::Middle) {
         ui.input(|i| i.pointer.press_origin())
     } else {
-        pointer.filter(|_| r.hovered() && !r.dragged())
+        crate::keymap::search::origin(ui.ctx())
+            .or_else(|| pointer.filter(|_| r.hovered() && !r.dragged()))
     }
     .map(|pos| usize::from(pos.x >= body.center().x));
     let frame = active.is_some()

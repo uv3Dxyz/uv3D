@@ -21,6 +21,7 @@ mod project;
 #[cfg(windows)]
 mod project_files;
 mod properties;
+mod render;
 mod renderer;
 #[cfg(test)]
 mod tests;
@@ -104,6 +105,10 @@ enum Workspace {
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct Studio {
+    #[serde(skip)]
+    renders: render::Session,
+    #[serde(skip)]
+    commands: keymap::search::Search,
     #[serde(skip)]
     performance: performance::Performance,
     #[serde(skip)]
@@ -300,7 +305,7 @@ impl Studio {
                 action = Some(cmd);
                 ui.close();
             }
-            if ui.button("Missing Assets…").clicked() {
+            if Shortcut::MissingAssets.menu(ui, Button::new("Missing Assets…"), true) {
                 self.open_assets();
                 ui.close();
             }
@@ -326,6 +331,33 @@ impl Studio {
             }
         });
         menu(193., 56., "Scene").show(|ui| {
+            for (key, name, cmd) in [
+                (
+                    Shortcut::RenderImage,
+                    "Render Image",
+                    render::Request::Still(None),
+                ),
+                (
+                    Shortcut::RenderAnimation,
+                    "Render Animation",
+                    render::Request::Animation(None),
+                ),
+                (
+                    Shortcut::CancelRender,
+                    "Cancel Render",
+                    render::Request::Cancel,
+                ),
+            ] {
+                if key.menu(
+                    ui,
+                    Button::new(name),
+                    self.renders.busy() == matches!(cmd, render::Request::Cancel),
+                ) {
+                    render::request(ui.ctx(), cmd);
+                    ui.close();
+                }
+            }
+            ui.separator();
             self.mesh_tools_menu(ui);
             ui.separator();
             if ui.button("Reset demo scene").clicked() {
@@ -352,6 +384,11 @@ impl Studio {
             }
         });
         menu(244., 44., "Edit").show(|ui| {
+            if Shortcut::CommandSearch.menu(ui, Button::new("Command Search…"), true) {
+                self.commands.open = true;
+                ui.close();
+            }
+            ui.separator();
             if Shortcut::Undo.menu(ui, Button::new("Undo"), self.history.has_undo(&self.graph)) {
                 self.history_step(false);
             }
@@ -380,7 +417,11 @@ impl Studio {
             }
         });
         menu(292., 50., "View").show(|ui| {
-            if ui.selectable_label(self.has_panel(Editor::Profiler), "Performance Profiler").clicked() {
+            if Shortcut::RenderViewer.menu(ui,Button::selectable(self.has_panel(Editor::RenderViewer),"Render Viewer"),true) {
+                render::request(ui.ctx(),render::Request::Toggle);
+                ui.close();
+            }
+            if Shortcut::Profiler.menu(ui, Button::selectable(self.has_panel(Editor::Profiler), "Performance Profiler"), true) {
                 self.toggle_animation_panel(Editor::Profiler);
                 ui.close();
             }
@@ -684,6 +725,7 @@ impl eframe::App for Studio {
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let frame_start = std::time::Instant::now();
+        self.renders.poll(&ctx);
         self.performance_begin(&ctx, frame);
         let full = ui.max_rect();
         ui.painter().rect_filled(full, 0, BORDER);
@@ -701,14 +743,38 @@ impl eframe::App for Studio {
         let key_modal = self.playback.baking_fk() || self.update_key_transform(&ctx);
         self.advance_timeline(&ctx);
         let mut allow_key = false;
-        if !key_modal
+        let shortcuts = ui.is_enabled()
+            && !key_modal
             && self.project.pending.is_none()
             && !self.objects.busy()
             && !self.placing_nodes()
             && !ctx.egui_wants_keyboard_input()
             && !Popup::is_any_open(&ctx)
-            && !ui.input(|i| i.pointer.any_down())
-        {
+            && !ui.input(|i| i.pointer.any_down());
+        if self.command_search(ui, shortcuts) {
+            ui.disable();
+            ui.set_opacity(1.);
+        } else if shortcuts {
+            for (key, cmd) in [
+                (Shortcut::RenderAnimation, render::Request::Animation(None)),
+                (Shortcut::RenderImage, render::Request::Still(None)),
+                (Shortcut::RenderViewer, render::Request::Toggle),
+                (Shortcut::CancelRender, render::Request::Cancel),
+            ] {
+                if key.take(&ctx) {
+                    render::request(&ctx, cmd);
+                }
+            }
+            if self.renders.busy() && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+            {
+                render::request(&ctx, render::Request::Cancel);
+            }
+            if Shortcut::Profiler.take(&ctx) {
+                self.toggle_animation_panel(Editor::Profiler);
+            }
+            if Shortcut::MissingAssets.take(&ctx) {
+                self.open_assets();
+            }
             if Shortcut::Undo.take(&ctx) {
                 self.history_step(false);
             }
@@ -792,8 +858,7 @@ impl eframe::App for Studio {
             ui.disable();
             ui.set_opacity(1.);
         }
-        let mut bar = full;
-        bar.set_height(48.);
+        let (bar, panels, status) = Self::window_regions(full);
         let close_requested =
             !self.project.closing && ctx.input(|i| i.viewport().close_requested());
         if close_requested {
@@ -824,12 +889,6 @@ impl eframe::App for Studio {
                 }
             });
         }
-        let mut status = full;
-        status.set_top(full.bottom() - 27.);
-        let panels = Rect::from_min_max(
-            bar.left_bottom() + vec2(0., 2.),
-            status.right_top() - vec2(0., 2.),
-        );
         self.objects.retain(&self.graph);
         self.objects.consume_tool_scroll(&ctx);
         let before = if key_modal { None } else { self.before_keys() };
@@ -843,6 +902,8 @@ impl eframe::App for Studio {
         }
         self.graph.refresh_parameters();
         self.finish_keys(&ctx, before, allow_key);
+        self.render_requests(&ctx);
+        keymap::search::finish(&ctx);
         self.fk_bake_dialog(&ctx);
         if let Some(target) = material::take_request(&ctx) {
             self.open_material(target);
@@ -869,12 +930,14 @@ impl eframe::App for Studio {
             )
         });
         let bake_status = self.performance.bake_status();
+        let render_status = self.renders.status();
         self.status(
             ui,
             status,
             bake_status
                 .as_deref()
                 .or(progress.as_deref())
+                .or(render_status.as_deref())
                 .or(panel_hint),
         );
         self.performance_end(frame_start, panels_ms);
@@ -915,8 +978,10 @@ impl eframe::App for Studio {
                 ui.label("Shift+F7 opens the Driver Editor. Right-click a key diamond to drive its parameter.");
                 ui.label("Drag a key to change time and value. Ctrl+click inserts a key. Alt-drag a handle to move it independently.");
                 ui.label("Scroll to zoom, middle-drag to pan and press Home to fit visible curves.");
+                ui.label("Use Command Search (Edit menu) to find actions and nodes for the panel under the pointer.");
                 ui.strong("Node Editor");
                 ui.label("Use Tab or right-click to add a node. Ctrl + right drag cuts connections.");
+                ui.label("Select two closed meshes and add Boolean. Difference subtracts the second mesh from the first.");
                 ui.label("Double-click Material to edit its shader graph here. Connect bottom outputs to top inputs. Esc returns to the parent graph.");
                 ui.strong("Node Properties");
                 ui.label("Hover over a parameter to copy with Ctrl+C, paste with Ctrl+V or reset with Backspace.");

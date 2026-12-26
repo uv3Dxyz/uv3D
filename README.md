@@ -16,6 +16,44 @@ cargo run --release
 
 The starter graph is **Torus Knot → Transform → Material**. The eye on Material is on, so the viewport shows the shaded result. Drag **Tube radius** in Node Properties to reshape it. Select **Material** to change the color or roughness.
 
+## Final renders and compositing
+
+| Shortcut | Action |
+| --- | --- |
+| **F12** | Render the current frame. The first use creates a Render node from the primary viewport if needed. |
+| **Ctrl+F12** | Render an image sequence. Choose an output folder on first use. |
+| **F11** | Show or hide the dockable Render Viewer. A hidden render keeps running. |
+| **Esc** | Cancel the active render when no other tool or text field has keyboard focus. |
+
+Use **Add → Render** in the Node Editor or search with **F3**. The first Render is active by default. Choose **Set Active Render** to change which one the shortcuts use. The three top sockets accept a Camera, a Timeline or Merge Timeline, and multiple geometry outputs. Leaving them empty uses the captured view, the current timeline and all visible geometry. Use **Capture Current View** to update an unconnected camera.
+
+Set the engine, resolution, scale and film transparency in Node Properties. Workbench and EEVEE use the Vulkan renderer without the viewport grid, selections or gizmos. Cycles uses the native runtime and shows progressive samples. **Denoise** applies a bilateral filter. A job takes a snapshot of the scene so edits and timeline scrubbing can continue. Changes apply to the next job. Cancelling leaves completed frames intact. A GPU pass or image encoder already running may finish before the worker stops.
+
+In the **Render Viewer**, scroll to zoom, drag to pan, or use **Fit** and **1:1**. Choose a recent result to inspect it. **Compare** wipes between two results. History lasts for the session and holds up to six results within a 512 MiB image budget, always keeping the latest one. Save as PNG, JPEG or floating-point OpenEXR. Cycles preserves scene highlights in EXR. The raster engines supply display-range colors. JPEG drops alpha.
+
+### Compositor
+
+Open **Add → Compositor** or search by name with **Tab** or **F3**. The 50 Blender-style nodes use gold image sockets in the main graph. For a first example, connect **Render → Exposure → Glare → Composite**. Select **Exposure** and raise **Stops** to bring more pixels above the glow threshold. Numeric compositor controls support keyframes.
+
+- **Composite** selects the final branch. F12 prefers the last connected Composite, then Image Viewer, File Output or the last image operation. **Preview Output** evaluates just the chosen branch. An Image node can start a branch from a PNG, JPEG or EXR on disk.
+- Connect **Render → Render Pass** for Combined, Alpha, Depth, Normal, Albedo, Object Index or Material Index. Used passes and the original Combined image appear in the viewer's layer menu. Auxiliary geometry passes rasterize the evaluated triangles with the render camera. Normals are flat world-space colors and albedo uses base material colors. Depth uses camera-space distance for perspective cameras and normalized depth for orthographic cameras. Use **Normalize** to visualize depth or **ID Mask** to isolate an index.
+- For an overlay, connect the background and foreground to the first two sockets of **Alpha Over**. Its third socket accepts a factor mask. Most nodes work in linear RGBA with straight alpha. The first image sets the resolution, and other inputs are sampled across the same frame.
+- **Animation output** on Render controls the frame range, step, folder, prefix and file format. Existing frames are skipped by default. Enable **Write with animation** on a connected File Output to export an additional branch as `node_<id>_0001.ext` in the same folder. **Render and Save As…** exports a single branch immediately.
+
+### Blender 5.3 compositor
+
+Choose **Add → Blender 5.3** in the main Node Editor. The catalog has 205 entries, including the 18 bundled Essentials groups, plus color, filtering, keying, tracking, utility, text, matrix, vector and rotation nodes. Some operations also have a native counterpart. In **F3**, type `blender exposure` to choose the Blender version. The 50 nodes under **Compositor** run entirely inside uv3D.
+
+Blender-backed operations require a local Blender 5.3 installation. uv3D checks the standard Windows and macOS locations, then the system PATH. Set `UV3D_BLENDER` to an absolute executable path before starting uv3D to override detection. The Blender catalog remains searchable on machines without Blender.
+
+1. Connect **Render → Kuwahara → Sepia → Composite** and press **F12**. A background Blender process evaluates the connected Blender nodes, with startup files and automatic script execution disabled. Images cross the boundary as linear floating-point EXR files in a temporary job directory. Cancellation also stops that process.
+2. Hover an input for its socket label. Edit unconnected defaults in Node Properties. Scalar value sockets can be animated. For multiple outputs, choose **Output** on the source, or **Source output** on a connected Blender input to override just that wire. Blender keeps strings, objects, matrices, bundles and rotations typed between its nodes. Convert those values to an image, color, vector or number before feeding a native node.
+3. Use **Image**, **Movie Clip**, **Font** and **Import Text** to select files. For masks, tracked clips, objects and reusable compositor groups, open a local `.blend` library and specify the data block name. **Cryptomatte** accepts a multilayer EXR. File references stay linked to disk.
+
+Render Layers uses the connected uv3D Render and its pass selector. Viewer, Group Output and File Output use the Render Viewer and uv3D export controls. Group Input passes through a connected image. Use the Node Editor's frame and grouping commands for layout. A library Group exposes its first eight inputs and outputs. Place File Output outside imported groups. Scene-dependent nodes use the background scene with the render camera, frame and frame rate. Sequencer Strip Info reads a named or active strip from a linked Blender scene. Without a linked scene it uses the project frame range and an identity transform. Operations that change socket types may require choosing a different socket after changing modes.
+
+The checked-in definitions were generated from Blender 5.3.1. To refresh them, run `blender --background --factory-startup --disable-autoexec --python-exit-code 1 --python scripts/compositor_catalog.py` from the repository root. Replace the script name with `scripts/check_compositor.py` to check the socket definitions and render isolated previews.
+
 ## Viewport rendering
 
 Click the **Viewport shading** sphere beside the wire cube in a 3D viewport. In a narrow panel, open **Viewport display** instead. Each viewport keeps its own shading in the project. Split a view to compare different lighting on the same model. **Reset** restores the shading defaults in that view.
@@ -45,7 +83,7 @@ Open the example **Cycles-Auto.uv** to try automatic device selection. Enter **M
 
 #### Building the single Windows executable
 
-The Rust host handles device selection, material graphs, object and material indexing, UV baking, display and runtime installation. The small SDK binding in `native/cycles` connects Rust to the real standalone Cycles C++ library. Mesh simplification uses the meshoptimizer library. Vulkan shaders use WGSL. No external renderer, Python interpreter or Blender installation is launched.
+The Rust host handles device selection, material graphs, object and material indexing, UV baking, display and runtime installation. The small SDK binding in `native/cycles` connects Rust to the real standalone Cycles C++ library. Mesh simplification uses the meshoptimizer library. Vulkan shaders use WGSL. Native rendering works independently of Blender. Only graphs using Blender-backed compositor operations launch Blender.
 
 Use Rust 1.95 or newer on Windows x64 with Visual Studio 2022 C++ tools, Git LFS, CMake 3.31 and Ninja. From the repository root, run the following in PowerShell. Omit the SDK variables for CPU-only Cycles, or set just the one for your GPU vendor.
 
@@ -144,6 +182,14 @@ The previews approximate Blender's shading and procedural patterns. Hair Info an
 These native files replace the previous Blender exchange tools. uv3D does not open or write `.blend` files.
 
 The surface baker uses the Cycles combined pass with the selected Cycles device, samples and preview lighting. Scene Time uses the frame selected when the bake begins. PNGs contain sRGB color, transparency and four pixels of edge padding. View-dependent effects and volumes may look different from a camera render. The limit is 4096 pixels per side, 256 UDIM tiles and 128 megapixels per set. **Scene → Bake texture** remains the separate tool for geometric, paint and projection maps.
+
+## Command Search
+
+Press **F3** over a panel or choose **Edit → Command Search…**. Type an action, node name or shortcut. Use **↑** and **↓** to select a result, **Enter** or a click to run it, and **Esc** to cancel. Results show the current shortcut and category. Commands without a shortcut are searchable too.
+
+The panel under the pointer when you press F3 determines which tools appear. For example, search for **Select All** over the Node Editor to select nodes or over a mesh in Edit Mode to select elements. Searching for **Add Cube** places a Cube immediately. In the material editor the search offers shader nodes. **Tab** over a node canvas still opens node-only search with interactive placement.
+
+If an older keymap already assigns F3, uv3D keeps that binding. Use the Edit menu or assign **Command Search** a key under **Application** in the keymap.
 
 ## Custom keymaps
 
@@ -542,6 +588,18 @@ Select a mesh and use **Tab → UV** in the Node Editor. Selecting the UV node o
 - Middle-drag pans the canvas. Drag in 3D to orbit and Shift-drag to pan. Scroll zooms the hovered pane. **F** frames the selection or mesh and **Home** shows all UVs.
 
 Edits are stored on the node. **Reset UV edits** returns to the chosen projection. Connect **Save OBJ** downstream to write the texture coordinates and per-corner indices. The checker is a viewport preview. It does not change the mesh material.
+
+## Boolean
+
+1. Select two closed meshes in order. The first is **Mesh A** and the second is **Mesh B**.
+2. Press **F3**, type **Boolean** and press **Enter**. You can also use **Tab** in the Node Editor or **Scene → Mesh processing → Boolean**. When building the graph by hand, connect A on the left and B on the right.
+3. Choose the operation in Node Properties. **Difference** cuts B out of A. **Union** combines both volumes. **Intersection** keeps only their overlap. You can search for the specific operation in F3.
+
+For example, move a second default cube one unit along X. Difference leaves half of the first cube. Move the second cube upstream to adjust the cut, or press **M** over the Node Editor with Boolean selected to bypass it.
+
+The node evaluates transformed and deformed meshes in world space. The result uses the first material of A and generates new triangles without UVs or paint. Unwrap or transfer detail after the cut. Disjoint solids have an empty intersection, and removing all of A also gives an empty mesh. If a mesh is open or has inconsistent winding, the node reports an error and shows A. Use **Mesh Analysis** and **Mesh Repair** to check the inputs.
+
+Boolean operations use [boolmesh](https://github.com/komietty/boolmesh) under the Mozilla Public License 2.0. The dependency version is recorded in `Cargo.lock`.
 
 ## Join a cube to the starter mesh
 

@@ -1204,7 +1204,7 @@ impl Objects {
             return true;
         }
         let can_select = response.enabled()
-            && response.hovered()
+            && crate::keymap::search::hovered(response)
             && !ctx.egui_wants_keyboard_input()
             && !Popup::is_any_open(ctx)
             && ctx.input(|i| !i.pointer.any_down());
@@ -1219,7 +1219,7 @@ impl Objects {
             match command {
                 EditCommand::LinkedUnderCursor => {
                     let picker = Picker::new(view, scene, mesh).with_xray(self.selection.xray);
-                    if let Some(pos) = pointer
+                    if let Some(pos) = crate::keymap::search::origin(ctx).or(pointer)
                         && let Some(hit) = picker.linked_seed(scene, pos, id, state.domain)
                     {
                         state.select_linked(scene, picker.mesh(), id, Some(hit));

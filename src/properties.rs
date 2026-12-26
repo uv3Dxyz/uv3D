@@ -242,6 +242,7 @@ pub fn show(
             let capture = graph.get(current).filter(|n| n.camera()).map(|_| view.capture_camera(graph));
             let node=graph.get_mut(current).unwrap();
             match &mut node.kind {
+                Kind::Render(_) | Kind::Compositor(_) => crate::render::properties(ui,graph,current,view,&mut fields),
                 Kind::Addon(instance)=>crate::addons::properties(ui,&mut fields,instance),
                 Kind::Timeline => crate::timeline::node_controls(ui,graph,current),
                 Kind::Constraint(_) => constraints::show(ui,graph,current,selected,&mut fields),

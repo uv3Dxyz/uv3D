@@ -9,6 +9,33 @@ use layout::Tile;
 pub(crate) use layout::{Editor, Layouts, Pane};
 
 impl Studio {
+    pub(crate) fn window_regions(full: Rect) -> (Rect, Rect, Rect) {
+        let mut bar = full;
+        bar.set_height(48.);
+        let mut status = full;
+        status.set_top(full.bottom() - 27.);
+        let panels = Rect::from_min_max(
+            bar.left_bottom() + vec2(0., 2.),
+            status.right_top() - vec2(0., 2.),
+        );
+        (bar, panels, status)
+    }
+
+    pub(crate) fn command_pane(&self, ui: &Ui) -> Option<Pane> {
+        let area = Self::window_regions(ui.max_rect()).1;
+        if !ui.rect_contains_pointer(area) {
+            return None;
+        }
+        self.maximized.or_else(|| {
+            self.root()
+                .geometry(area, (self.sidebar_width, self.editor_fraction))
+                .panes
+                .into_iter()
+                .find(|(_, r)| ui.rect_contains_pointer(*r))
+                .map(|(pane, _)| pane)
+        })
+    }
+
     pub(crate) fn toggle_timeline(&mut self) {
         self.toggle_animation_panel(Editor::Timeline);
     }
@@ -153,7 +180,7 @@ impl Studio {
                     .is_some_and(|r| {
                         let mut rect = r.rect;
                         rect.min.y -= HEADER_H;
-                        ui.rect_contains_pointer(rect)
+                        crate::keymap::search::hot(ui, rect)
                     })
         })
     }
@@ -165,7 +192,7 @@ impl Studio {
                 && ui
                     .ctx()
                     .read_response(panel_id(p.slot, "orbit"))
-                    .is_some_and(|view| ui.rect_contains_pointer(view.rect))
+                    .is_some_and(|view| crate::keymap::search::hot(ui, view.rect))
         })
     }
 
@@ -186,7 +213,7 @@ impl Studio {
                         && ui
                             .ctx()
                             .read_response(panel_id(p.slot, "canvas"))
-                            .is_some_and(|canvas| ui.rect_contains_pointer(canvas.rect))
+                            .is_some_and(|canvas| crate::keymap::search::hot(ui, canvas.rect))
                 })
             })
             .map_or(0, |p| p.slot);
@@ -222,7 +249,8 @@ impl Studio {
             | Editor::Timeline
             | Editor::Curves
             | Editor::Drivers
-            | Editor::Profiler => (),
+            | Editor::Profiler
+            | Editor::RenderViewer => (),
         }
     }
 
@@ -257,7 +285,11 @@ impl Studio {
                     self.editor.grid = grid;
                 }
             }
-            Editor::Properties | Editor::Timeline | Editor::Curves | Editor::Profiler => (),
+            Editor::Properties
+            | Editor::Timeline
+            | Editor::Curves
+            | Editor::Profiler
+            | Editor::RenderViewer => (),
             Editor::Drivers => {
                 if let Some(view) = self.driver_editors.remove(&removed.slot)
                     && pane.slot == 0
@@ -351,7 +383,7 @@ impl Studio {
                 geometry
                     .panes
                     .iter()
-                    .find(|(_, rect)| ui.rect_contains_pointer(*rect))
+                    .find(|(_, rect)| crate::keymap::search::hot(ui, *rect))
                     .map(|&(pane, _)| pane)
             };
         }
@@ -381,7 +413,8 @@ impl Studio {
                     | Editor::Timeline
                     | Editor::Curves
                     | Editor::Drivers
-                    | Editor::Profiler => false,
+                    | Editor::Profiler
+                    | Editor::RenderViewer => false,
                 }
         }) {
             geometry = Tile::Leaf(owner).geometry(area, legacy);
@@ -425,6 +458,7 @@ impl Studio {
             Editor::Properties,
             Editor::Viewport,
             Editor::Profiler,
+            Editor::RenderViewer,
         ] {
             if kind == Editor::Viewport {
                 self.graph.refresh_parameters();
@@ -457,6 +491,9 @@ impl Studio {
                     Editor::Curves => self.graph_editor(&mut child, rect, pane.slot),
                     Editor::Drivers => self.driver_editor(&mut child, rect, pane.slot),
                     Editor::Profiler => self.profile_panel(&mut child, rect, pane.slot),
+                    Editor::RenderViewer => {
+                        self.renders.show(&mut child, rect, pane.slot, &self.graph)
+                    }
                     Editor::Nodes if self.material_editor.is_some() => {
                         self.material_panel(&mut child, rect, pane, !has_props);
                     }

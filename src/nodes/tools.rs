@@ -477,7 +477,7 @@ impl NodeEditor {
         ];
         let ctx = ui.ctx().clone();
         let hot = ui.is_enabled()
-            && ui.rect_contains_pointer(body)
+            && crate::keymap::search::hot(ui, body)
             && !self.placing()
             && self.drag.is_none()
             && !ctx.egui_wants_keyboard_input()
@@ -703,6 +703,7 @@ impl Layout {
                     || n.group_input()
                     || n.attribute_group(slot)
                     || (n.second_group() && slot == 1)
+                    || (matches!(n.kind, Kind::Render(_)) && slot == 2)
                     || links.any(|l| {
                         graph
                             .source_node(l.from)

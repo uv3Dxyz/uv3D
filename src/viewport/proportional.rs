@@ -133,16 +133,20 @@ impl Proportional {
         event: &Event,
         edit: bool,
     ) -> bool {
-        if keys.event(Shortcut::Proportional, event) {
+        self.command(|a| keys.event(a, event), edit)
+    }
+
+    pub(super) fn command(&mut self, matches: impl Fn(Shortcut) -> bool, edit: bool) -> bool {
+        if matches(Shortcut::Proportional) {
             self.toggle(edit);
-        } else if edit && keys.event(Shortcut::Connected, event) {
+        } else if edit && matches(Shortcut::Connected) {
             self.distance = if self.distance == Distance::Connected {
                 Distance::Spatial
             } else {
                 Distance::Connected
             };
             self.enabled = true;
-        } else if keys.event(Shortcut::CycleFalloff, event) {
+        } else if matches(Shortcut::CycleFalloff) {
             let current = Falloff::ALL
                 .iter()
                 .position(|&f| f == self.falloff)

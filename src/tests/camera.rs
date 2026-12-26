@@ -10,7 +10,7 @@ fn camera_captures_the_view_and_moves_without_changing_the_mesh() {
     let id = h.add("Camera");
     let node = h.studio.graph.get(id).unwrap();
     assert_eq!(node.kind, Kind::Camera(initial));
-    assert!(node.inputs.is_empty() && !node.mesh() && !node.has_output_port());
+    assert!(node.inputs.is_empty() && !node.mesh() && node.has_output_port());
     assert!(!h.studio.graph.connect(id, cube, 0));
     h.frame(vec![Event::PointerMoved(pos2(340., 410.))]);
     h.key(Key::Tab, Modifiers::NONE);

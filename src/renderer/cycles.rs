@@ -279,6 +279,7 @@ impl Engine {
 pub(crate) struct Progress {
     pub active: Option<device::Active>,
     pub pixels: Option<Arc<[u8]>>,
+    pub linear: Option<image::Rgba32FImage>,
     pub samples: u32,
     pub finished: bool,
     pub animated: bool,
@@ -292,6 +293,7 @@ pub(crate) struct Output {
     exposure: f32,
     background: [f32; 3],
     bake: bool,
+    final_alpha: Option<bool>,
 }
 
 impl Output {
@@ -302,6 +304,7 @@ impl Output {
             size: frame.size,
             exposure: frame.settings.exposure.exp2(),
             bake: false,
+            final_alpha: None,
             background: (if frame.settings.custom_background {
                 frame.settings.background
             } else {
@@ -311,6 +314,9 @@ impl Output {
         }
     }
     pub fn start(frame: &Arc<Frame>) -> Arc<Self> {
+        Self::start_job(frame, None)
+    }
+    pub fn start_job(frame: &Arc<Frame>, final_alpha: Option<bool>) -> Arc<Self> {
         // Queue weak requests on one worker. A hidden panel or rapid sequence
         // of edits must not pin old meshes while another panel is tracing.
         type Task = (Weak<Frame>, Weak<Output>);
@@ -336,7 +342,9 @@ impl Output {
                 .map_err(|e| e.to_string())?;
             Ok(send)
         });
-        let out = Arc::new(Self::new(frame));
+        let mut out = Self::new(frame);
+        out.final_alpha = final_alpha;
+        let out = Arc::new(out);
         let queued = worker.as_ref().map_err(Clone::clone).and_then(|tx| {
             tx.send((Arc::downgrade(frame), Arc::downgrade(&out)))
                 .map_err(|e| e.to_string())
@@ -458,6 +466,7 @@ impl Output {
                 state.active = Some(active);
                 state.samples = 0;
                 state.pixels = None;
+                state.linear = None;
             }
             let mut error = [0 as c_char; 512];
             // SAFETY: all arrays and strings live through the synchronous render,
@@ -498,27 +507,43 @@ unsafe extern "C" fn update(ctx: *const Output, pixels: *const f32, samples: i32
     let [width, height] = out.size;
     let src = unsafe { std::slice::from_raw_parts(pixels, width * height * 4) };
     let mut dst = Vec::with_capacity(src.len());
+    let mut hdr = out.final_alpha.map(|_| Vec::with_capacity(src.len()));
     for row in src.chunks_exact(width * 4).rev() {
+        if out.cancel.load(Ordering::Relaxed) {
+            return 1;
+        }
         for p in row.as_chunks::<4>().0 {
-            if out.bake {
+            if out.bake || out.final_alpha == Some(true) {
                 let alpha = p[3].clamp(0., 1.);
                 for &v in &p[..3] {
-                    dst.push(egui::ecolor::gamma_u8_from_linear_f32(
-                        (v / alpha.max(1e-8)).clamp(0., 1.),
-                    ));
+                    let value = v * (if out.bake { 1. } else { out.exposure }) / alpha.max(1e-8);
+                    if let Some(hdr) = &mut hdr {
+                        hdr.push(value);
+                    }
+                    dst.push(egui::ecolor::gamma_u8_from_linear_f32(value.clamp(0., 1.)));
+                }
+                if let Some(hdr) = &mut hdr {
+                    hdr.push(alpha);
                 }
                 dst.push((alpha * 255.).round() as u8);
                 continue;
             }
             for (&v, bg) in p[..3].iter().zip(out.background) {
-                dst.push(egui::ecolor::gamma_u8_from_linear_f32(
-                    (v * out.exposure + bg * (1. - p[3])).clamp(0., 1.),
-                ));
+                let value = v * out.exposure + bg * (1. - p[3]);
+                if let Some(hdr) = &mut hdr {
+                    hdr.push(value);
+                }
+                dst.push(egui::ecolor::gamma_u8_from_linear_f32(value.clamp(0., 1.)));
+            }
+            if let Some(hdr) = &mut hdr {
+                hdr.push(1.);
             }
             dst.push(255);
         }
     }
     if let Ok(mut state) = out.progress.lock() {
+        state.linear =
+            hdr.and_then(|v| image::Rgba32FImage::from_raw(width as u32, height as u32, v));
         state.pixels = Some(dst.into());
         state.samples = samples.max(1) as u32;
     }
