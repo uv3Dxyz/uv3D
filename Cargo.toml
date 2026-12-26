@@ -27,7 +27,11 @@ rayon = "1.11"
 uvunwrap = "0.3"
 itoa = "1"
 libloading = "0.8"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "exr"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "exr", "hdr", "bmp", "tga"] }
+fontdue = "0.9"
+epaint_default_fonts = "0.38"
+exr = "1"
+gif = "0.13"
 pollster = "1"
 rfd = "0.16"
 serde = { version = "1", features = ["derive", "rc"] }
@@ -38,9 +42,11 @@ wgpu = { version = "30", default-features = false, features = ["vulkan", "wgsl"]
 zmij = "1"
 
 [target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Graphics_Imaging", "Media_Editing", "Media_MediaProperties", "Storage_Streams"] }
 windows-sys = { version = "0.61", features = ["Win32_System_Registry", "Win32_UI_Shell"] }
 
 [target.'cfg(windows)'.dev-dependencies]
+windows = { version = "0.62", features = ["Media_Transcoding", "UI"] }
 winit = { version = "0.30", default-features = false }
 
 [build-dependencies]

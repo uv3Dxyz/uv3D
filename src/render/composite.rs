@@ -17,12 +17,12 @@ pub(super) type Image = Arc<Rgba32FImage>;
 macro_rules! catalog {
     ($($op:ident, $name:literal, $category:literal, $inputs:literal;)+) => {
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-        pub enum Op {$($op,)+ Blender(super::blender::Entry)}
+        pub enum Op {$($op,)+ #[serde(alias="Blender")] Catalog(super::native::Entry)}
         impl Op {
             pub const ALL:&'static [Self]=&[$(Self::$op,)+];
-            pub fn name(self)->&'static str { match self {$(Self::$op=>$name,)+Self::Blender(id)=>&id.spec().name} }
-            pub fn category(self)->&'static str { match self {$(Self::$op=>$category,)+Self::Blender(id)=>&id.spec().category} }
-            pub fn inputs(self)->usize { match self {$(Self::$op=>$inputs,)+Self::Blender(id)=>id.spec().inputs.len()} }
+            pub fn name(self)->&'static str { match self {$(Self::$op=>$name,)+Self::Catalog(id)=>&id.spec().name} }
+            pub fn category(self)->&'static str { match self {$(Self::$op=>$category,)+Self::Catalog(id)=>&id.spec().category} }
+            pub fn inputs(self)->usize { match self {$(Self::$op=>$inputs,)+Self::Catalog(id)=>id.spec().inputs.len()} }
         }
     };
 }
@@ -83,7 +83,7 @@ type Control = (&'static str, f32, f32, f32);
 impl Op {
     pub fn terminal(self) -> bool {
         matches!(self, Self::Composite | Self::Viewer | Self::File)
-            || matches!(self,Self::Blender(id) if id.spec().outputs.is_empty())
+            || matches!(self,Self::Catalog(id) if id.spec().outputs.is_empty())
     }
     pub fn alias(self, q: &str) -> bool {
         let alias = match self {
@@ -102,7 +102,7 @@ impl Op {
     }
     pub fn socket(self, i: usize) -> &'static str {
         match (self, i) {
-            (Self::Blender(id), i) => &id.spec().inputs[i].name,
+            (Self::Catalog(id), i) => &id.spec().inputs[i].name,
             (Self::Mix | Self::Over, 0) => "Background",
             (Self::Mix | Self::Over, 1) => "Foreground",
             (Self::Mix | Self::Over, 2) => "Factor (optional)",
@@ -258,8 +258,8 @@ pub struct Compositor {
     pub(super) path: PathBuf,
     pub(super) format: super::Format,
     pub(super) sequence: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) blender: Option<Box<super::blender::Parameters>>,
+    #[serde(default, alias = "blender", skip_serializing_if = "Option::is_none")]
+    pub(super) catalog: Option<Box<super::native::Parameters>>,
 }
 
 impl Compositor {
@@ -276,22 +276,22 @@ impl Compositor {
         Self {
             op,
             values,
-            scalar_inputs: op.blender_channels().map(|(_, _, value)| value).collect(),
+            scalar_inputs: op.catalog_channels().map(|(_, _, value)| value).collect(),
             colors: [first, [1.; 3], [1.; 3]],
             mode: 0,
             pass: Pass::Combined,
             path: PathBuf::new(),
             format: super::Format::Png,
             sequence: false,
-            blender: match op {
-                Op::Blender(id) => Some(Box::new(super::blender::Parameters::new(id))),
+            catalog: match op {
+                Op::Catalog(id) => Some(Box::new(super::native::Parameters::new(id))),
                 _ => None,
             },
         }
     }
     pub fn valid(&self) -> bool {
         self.valid_backend()
-            && self.scalar_inputs.len() == self.op.blender_channels().count()
+            && self.scalar_inputs.len() == self.op.catalog_channels().count()
             && self.scalar_inputs.iter().all(|v| v.is_finite())
             && self.mode < self.op.modes().len().max(1)
             && self.values.iter().all(|v| v.is_finite())
@@ -331,10 +331,18 @@ pub(super) fn process(
         })?;
     Ok(Arc::new(out))
 }
-fn get(img: &Rgba32FImage, x: u32, y: u32) -> Vec4 {
+pub(super) fn get(img: &Rgba32FImage, x: u32, y: u32) -> Vec4 {
     Vec4::from(img.get_pixel(x, y).0)
 }
-fn sample(img: &Rgba32FImage, p: Vec2) -> Vec4 {
+pub(super) fn sample(img: &Rgba32FImage, p: Vec2) -> Vec4 {
+    if !p.is_finite()
+        || p.x < -1.
+        || p.y < -1.
+        || p.x >= img.width() as f32
+        || p.y >= img.height() as f32
+    {
+        return Vec4::ZERO;
+    }
     let [x, y] = p.floor().to_array().map(|v| v as i32);
     let at = |x: i32, y: i32| {
         img.get_pixel_checked(x as u32, y as u32)
@@ -345,23 +353,23 @@ fn sample(img: &Rgba32FImage, p: Vec2) -> Vec4 {
         .lerp(at(x + 1, y), f.x)
         .lerp(at(x, y + 1).lerp(at(x + 1, y + 1), f.x), f.y)
 }
-fn luma(c: Vec4) -> f32 {
+pub(super) fn luma(c: Vec4) -> f32 {
     c.truncate().dot(Vec3::new(0.2126, 0.7152, 0.0722))
 }
-fn gray(v: f32) -> Vec4 {
+pub(super) fn gray(v: f32) -> Vec4 {
     Vec3::splat(v).extend(1.)
 }
-fn div(a: f32, b: f32) -> f32 {
+pub(super) fn div(a: f32, b: f32) -> f32 {
     if b.abs() < 1e-8 { 0. } else { a / b }
 }
-fn ramp(x: f32, a: f32, b: f32) -> f32 {
+pub(super) fn ramp(x: f32, a: f32, b: f32) -> f32 {
     if a == b {
         f32::from(x >= b)
     } else {
         ((x - a) / (b - a)).clamp(0., 1.)
     }
 }
-fn hsv(c: Vec3, h: f32, s: f32, v: f32) -> Vec3 {
+pub(super) fn hsv(c: Vec3, h: f32, s: f32, v: f32) -> Vec3 {
     let max = c.max_element();
     let d = max - c.min_element();
     let hue = if max == c.x {
@@ -379,7 +387,7 @@ fn hsv(c: Vec3, h: f32, s: f32, v: f32) -> Vec3 {
 
 // Three separable box passes approximate a Gaussian in linear time independent
 // of radius. Accumulate premultiplied colors to avoid dark transparent edges.
-fn blur(src: &Image, radius: f32, stop: &AtomicBool) -> Result<Image, String> {
+pub(super) fn blur(src: &Image, radius: f32, stop: &AtomicBool) -> Result<Image, String> {
     let r = (radius * 0.5).round() as i32;
     if r == 0 {
         return Ok(src.clone());
@@ -747,7 +755,7 @@ pub(super) fn apply(
                 rgb.extend(p.w * ramp(rgb.distance(key), a, a + b))
             }
             LumaKey => rgb.extend(p.w * ramp(luma(p), a, b)),
-            Composite | Viewer | File | Blur | Pass | Op::Image | Blender(_) => unreachable!(),
+            Composite | Viewer | File | Blur | Pass | Op::Image | Catalog(_) => unreachable!(),
         }
     })
 }

@@ -1,12 +1,12 @@
 use super::*;
 
 #[test]
-fn blender_tab_and_f3_expose_full_compositor() {
+fn catalog_tab_and_f3_expose_full_compositor() {
     let mut h = transforms::cube();
     let render = h.add("Render");
     h.frame(vec![]);
     h.click(h.label("Add"));
-    h.click(h.label("Blender 5.3"));
+    h.click(h.label("Full Catalog"));
     h.frame(vec![Event::Text("Kuwahara".to_owned())]);
     h.key(Key::Enter, Modifiers::NONE);
     h.frame(vec![]);
@@ -14,9 +14,9 @@ fn blender_tab_and_f3_expose_full_compositor() {
     let n = h.studio.graph.get(filter).unwrap();
     assert_eq!(n.kind.name(), "Kuwahara");
     assert_eq!(n.inputs[0], Some(render));
-    h.label("Evaluated in background Blender");
+    h.label("Native compositor");
     h.key(Key::F3, Modifiers::NONE);
-    h.frame(vec![Event::Text("blender exposure".to_owned())]);
+    h.frame(vec![Event::Text("catalog exposure".to_owned())]);
     h.key(Key::Enter, Modifiers::NONE);
     h.frame(vec![]);
     let n = h
@@ -25,7 +25,7 @@ fn blender_tab_and_f3_expose_full_compositor() {
         .get(*h.studio.selected.last().unwrap())
         .unwrap();
     assert!(
-        matches!(&n.kind, Kind::Compositor(c) if matches!(c.op,crate::render::Op::Blender(id) if id.identifier()=="CompositorNodeExposure"))
+        matches!(&n.kind, Kind::Compositor(c) if matches!(c.op,crate::render::Op::Catalog(id) if id.identifier()=="CompositorNodeExposure"))
     );
     assert_eq!(n.inputs[0], Some(filter));
     h.studio.graph.validate().unwrap();

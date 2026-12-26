@@ -72,6 +72,11 @@ fn field(ui: &mut Ui, f: &Field, map: &mut BTreeMap<String, Value>, label: &str)
                 .selected_text(value.as_str().unwrap_or_default())
                 .show_ui(ui, |ui| {
                     for s in &f.options {
+                        if matches!(f.key.as_str(), "from_color_space" | "to_color_space")
+                            && !execute::supports_color_space(s)
+                        {
+                            continue;
+                        }
                         ui.selectable_value(&mut value, Value::from(s.as_str()), s);
                     }
                 });
@@ -86,29 +91,39 @@ fn field(ui: &mut Ui, f: &Field, map: &mut BTreeMap<String, Value>, label: &str)
 
 fn data_picker(ui: &mut Ui, c: &mut Compositor, kind: &str) {
     let (label, extensions): (&str, &[&str]) = match kind {
-        "CompositorNodeGroup"
-        | "CompositorNodeMask"
-        | "GeometryNodeInputObject"
-        | "CompositorNodeSequencerStripInfo" => ("Blender library", &["blend"]),
-        "CompositorNodeImage" => (
-            "Image",
+        "GeometryNodeInputObject" => {
+            ui.label("Object");
+            ui.add(
+                egui::TextEdit::singleline(&mut c.catalog.as_mut().unwrap().object)
+                    .hint_text("Node name or active camera"),
+            );
+            return;
+        }
+        "CompositorNodeGroup" => ("uv3D project", &["uv"]),
+        #[cfg(windows)]
+        "CompositorNodeMovieClip" => (
+            "Movie or sequence",
             &[
-                "exr", "hdr", "png", "jpg", "jpeg", "webp", "bmp", "tga", "tif", "tiff", "jp2",
-                "dpx",
+                "mp4", "mov", "avi", "mkv", "webm", "wmv", "gif", "png", "exr", "jpg", "jpeg",
+                "hdr", "bmp", "tga",
             ],
         ),
+        #[cfg(not(windows))]
+        "CompositorNodeMovieClip" => (
+            "Image sequence",
+            &["gif", "png", "exr", "jpg", "jpeg", "hdr", "bmp", "tga"],
+        ),
+        "CompositorNodeImage" | "CompositorNodeMask" => (
+            "Image or sequence",
+            &["png", "jpg", "jpeg", "exr", "hdr", "bmp", "tga", "gif"],
+        ),
         "CompositorNodeCryptomatteV2" => ("Cryptomatte EXR", &["exr"]),
-        "CompositorNodeMovieClip"
+        "CompositorNodeSequencerStripInfo"
         | "CompositorNodeMovieDistortion"
         | "CompositorNodeStabilize"
         | "CompositorNodeTrackPos"
         | "CompositorNodeKeyingScreen"
-        | "CompositorNodePlaneTrackDeform" => (
-            "Movie or tracking library",
-            &[
-                "blend", "mov", "mp4", "mkv", "avi", "webm", "mxf", "png", "exr", "jpg",
-            ],
-        ),
+        | "CompositorNodePlaneTrackDeform" => ("Tracking data", &["json"]),
         "GeometryNodeInputFont" => ("Font", &["ttf", "otf", "ttc"]),
         "GeometryNodeImportText" => ("Text", &["txt", "csv", "json", "md"]),
         _ => return,
@@ -128,27 +143,24 @@ fn data_picker(ui: &mut Ui, c: &mut Compositor, kind: &str) {
             ui.weak(c.path.display().to_string());
         });
     }
-    if c.path
-        .extension()
-        .is_some_and(|s| s.eq_ignore_ascii_case("blend"))
-    {
-        ui.label(if kind == "CompositorNodeSequencerStripInfo" {
-            "Scene"
-        } else {
-            "Data block"
-        });
-        ui.add(
-            egui::TextEdit::singleline(&mut c.blender.as_mut().unwrap().datablock)
-                .hint_text("Name or first in library"),
-        );
-        if kind == "CompositorNodeSequencerStripInfo" {
-            ui.label("Strip");
-            ui.add(
-                egui::TextEdit::singleline(&mut c.blender.as_mut().unwrap().strip)
-                    .hint_text("Name or active strip"),
-            );
+    if kind == "CompositorNodeMovieClip" {
+        let track = &mut c.catalog.as_mut().unwrap().tracking;
+        if ui.button("Open Tracking data…").clicked()
+            && let Some(path) = rfd::FileDialog::new()
+                .add_filter("Tracking data", &["json"])
+                .pick_file()
+        {
+            *track = Some(path);
         }
-    } else if kind == "CompositorNodeSequencerStripInfo" {
+        if let Some(path) = &track {
+            ui.weak(path.display().to_string());
+            if ui.small_button("Clear tracking").clicked() {
+                *track = None;
+            }
+        }
+    } else if kind == "CompositorNodeGroup" {
+        ui.weak("Connect Group Input and Group Output nodes in the linked project.");
+    } else if kind == "CompositorNodeSequencerStripInfo" && c.path.as_os_str().is_empty() {
         ui.weak("Using the project frame range and identity transform");
     }
 }
@@ -215,19 +227,19 @@ pub(in crate::render) fn properties(
         return;
     };
     let spec = entry.spec();
-    ui.strong(format!("Blender 5.3   ·   {}", spec.category))
+    ui.strong(format!("Full Catalog   ·   {}", spec.category))
         .on_hover_text(entry.identifier());
-    if !c.op.bridge() {
+    if !c.op.has_controls() {
         return;
     }
-    ui.weak("Evaluated in background Blender");
+    ui.weak("Native compositor");
     let sources: Vec<_> = n
         .inputs
         .iter()
         .map(|link| {
             link.and_then(|id| g.get(id)).map(|source| {
                 let output = if let Kind::Compositor(c) = &source.kind {
-                    c.op.backend().zip(c.blender.as_ref().map(|p| p.output))
+                    c.op.backend().zip(c.catalog.as_ref().map(|p| p.output))
                 } else {
                     None
                 };
@@ -239,7 +251,7 @@ pub(in crate::render) fn properties(
         return;
     };
     data_picker(ui, c, &spec.id);
-    let channels: Vec<_> = c.op.blender_channels().collect();
+    let channels: Vec<_> = c.op.catalog_channels().collect();
     let mut scalar = |ui: &mut Ui, slot: usize| {
         let Some((index, &(_, name, default))) = channels
             .iter()
@@ -258,7 +270,7 @@ pub(in crate::render) fn properties(
         );
         true
     };
-    let params = c.blender.as_mut().unwrap();
+    let params = c.catalog.as_mut().unwrap();
     if spec.outputs.len() > 1 {
         choice(ui, "Output", &spec.outputs, &mut params.output);
     }

@@ -111,7 +111,7 @@ fn node_size(node: &Node) -> Vec2 {
     vec2(base.x, base.y + inspect::extra_height(node))
 }
 fn base_size(node: &Node) -> Vec2 {
-    if matches!(&node.kind,Kind::Compositor(c) if matches!(c.op,crate::render::Op::Blender(_))) {
+    if matches!(&node.kind,Kind::Compositor(c) if matches!(c.op,crate::render::Op::Catalog(_))) {
         return vec2(
             216_f32.max((node.inputs.len() + 1) as f32 * 25.),
             NODE_SIZE.y,

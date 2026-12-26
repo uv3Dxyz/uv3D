@@ -67,7 +67,7 @@ pub(crate) fn properties(
         }
     });
     ui.separator();
-    blender::properties(ui, g, id, fields);
+    native::properties(ui, g, id, fields);
     if let Kind::Compositor(c) = &mut g.get_mut(id).unwrap().kind {
         compositor(ui, id, c, busy, fields);
         return;

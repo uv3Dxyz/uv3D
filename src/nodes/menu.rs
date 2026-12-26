@@ -13,7 +13,7 @@ use eframe::egui::*;
 pub(crate) struct NodeMenu {
     query: String,
     images: bool,
-    blender: bool,
+    catalog: bool,
     index: usize,
     at: Option<Pos2>,
 }
@@ -35,7 +35,7 @@ fn add_width(head: Rect) -> f32 {
 }
 
 pub(crate) trait MenuItem: Clone {
-    fn blender(&self) -> bool {
+    fn catalog(&self) -> bool {
         false
     }
     fn compositor(&self) -> bool {
@@ -53,8 +53,8 @@ pub(crate) trait MenuItem: Clone {
 }
 
 impl MenuItem for Kind {
-    fn blender(&self) -> bool {
-        matches!(self,Kind::Compositor(c) if matches!(c.op,crate::render::Op::Blender(_)))
+    fn catalog(&self) -> bool {
+        matches!(self,Kind::Compositor(c) if matches!(c.op,crate::render::Op::Catalog(_)))
     }
     fn compositor(&self) -> bool {
         matches!(self, Kind::Compositor(_))
@@ -77,10 +77,10 @@ impl MenuItem for Kind {
     }
     fn tooltip(&self) -> Option<String> {
         if let Kind::Compositor(c) = self
-            && let crate::render::Op::Blender(id) = c.op
+            && let crate::render::Op::Catalog(id) = c.op
         {
             return Some(format!(
-                "Blender 5.3 · {}\n{}",
+                "Full Catalog · {}\n{}",
                 id.identifier(),
                 id.summary()
             ));
@@ -301,7 +301,7 @@ impl NodeMenu {
         if opening {
             self.query.clear();
             self.images = false;
-            self.blender = false;
+            self.catalog = false;
             self.index = 0;
             self.at = if at_pointer {
                 ui.ctx().pointer_interact_pos()
@@ -346,12 +346,12 @@ impl NodeMenu {
         let search = ui
             .horizontal(|ui| {
                 if tabs && ui.toggle_value(&mut self.images, "Compositor").clicked() {
-                    self.blender = false;
+                    self.catalog = false;
                     tab_changed = true;
                     self.query.clear();
                     self.index = 0;
                 }
-                if tabs && ui.toggle_value(&mut self.blender, "Blender 5.3").clicked() {
+                if tabs && ui.toggle_value(&mut self.catalog, "Full Catalog").clicked() {
                     self.images = false;
                     tab_changed = true;
                     self.query.clear();
@@ -385,14 +385,14 @@ impl NodeMenu {
             .into_iter()
             .filter(|item| {
                 if query.is_empty() {
-                    return if self.blender {
-                        item.blender()
+                    return if self.catalog {
+                        item.catalog()
                     } else {
-                        !item.blender() && item.compositor() == self.images
+                        !item.catalog() && item.compositor() == self.images
                     };
                 }
-                if self.blender && !item.blender()
-                    || self.images && (!item.compositor() || item.blender())
+                if self.catalog && !item.catalog()
+                    || self.images && (!item.compositor() || item.catalog())
                 {
                     return false;
                 }
@@ -401,7 +401,7 @@ impl NodeMenu {
                     .to_lowercase()
                     .replace('é', "e")
                     .replace('-', "");
-                item.blender() && format!("blender{}", name.replace(' ', "")).contains(&query)
+                item.catalog() && format!("catalog{}", name.replace(' ', "")).contains(&query)
                     || item.alias(&query)
                     || name.replace(' ', "").contains(&query)
                     || self
@@ -458,8 +458,8 @@ impl NodeMenu {
                     let (icon, accent, category) = item.style();
                     highlight(p, &row, self.index == index);
                     icon.draw(p, r.left_center() + vec2(17., 0.), 17., accent);
-                    let category = if item.blender() && !self.blender {
-                        "Blender"
+                    let category = if item.catalog() && !self.catalog {
+                        "Catalog"
                     } else {
                         category
                     };

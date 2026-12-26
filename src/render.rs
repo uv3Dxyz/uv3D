@@ -6,9 +6,9 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-mod blender;
 mod composite;
 mod job;
+mod native;
 mod passes;
 mod settings;
 #[cfg(test)]
@@ -148,7 +148,7 @@ pub fn inputs(g: &Graph, kind: &Kind, selected: &[NodeId]) -> Vec<Option<NodeId>
         inputs
     } else if let Kind::Compositor(c) = kind {
         let mut sources = sources().filter(|n| kind.accepts_render_input(n, 0));
-        if let Op::Blender(entry) = c.op {
+        if let Op::Catalog(entry) = c.op {
             return entry.auto_connect(sources);
         }
         (0..c.op.inputs())
@@ -184,7 +184,7 @@ pub(crate) fn catalog() -> impl Iterator<Item = Kind> {
     Op::ALL
         .iter()
         .copied()
-        .chain(blender::catalog())
+        .chain(native::catalog())
         .map(|op| Kind::Compositor(Box::new(Compositor::new(op))))
 }
 

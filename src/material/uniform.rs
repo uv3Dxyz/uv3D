@@ -117,6 +117,153 @@ fn integer(value: i64, base: u32) -> String {
     }
     digits.into_iter().rev().collect()
 }
+pub(crate) fn text_operation(
+    id: &str,
+    key: &str,
+    data_type: &str,
+    args: &BTreeMap<&str, Value>,
+) -> Result<Value, String> {
+    let val = |k: &str| args.get(k).unwrap_or(&Value::Null);
+    let s = |k| string(val(k));
+    let f = |k| number(val(k));
+    let i = |k| f(k) as i64;
+    let base = i("Base").clamp(2, 36) as u32;
+    let text = s("String");
+
+    let result = match id {
+        "FunctionNodeStringLength" => json!(text.chars().count()),
+        "FunctionNodeSetStringCase" => json!(match i("Case") {
+            1 => text.to_lowercase(),
+            2 => {
+                let mut start = true;
+                let mut result = String::new();
+                for c in text.chars() {
+                    if start {
+                        result.extend(c.to_uppercase())
+                    } else {
+                        result.extend(c.to_lowercase())
+                    }
+                    start = c.is_whitespace();
+                }
+                result
+            }
+            _ => text.to_uppercase(),
+        }),
+        "FunctionNodeReverseString" => json!(text.chars().rev().collect::<String>()),
+        "FunctionNodeSliceString" => {
+            let pos = i("Position");
+            let start = if pos < 0 {
+                text.chars()
+                    .count()
+                    .saturating_sub(pos.unsigned_abs() as usize)
+            } else {
+                pos as usize
+            };
+            json!(
+                text.chars()
+                    .skip(start)
+                    .take(i("Length").max(0) as usize)
+                    .collect::<String>()
+            )
+        }
+        "FunctionNodeReplaceString" => {
+            let find = s("Find");
+            let replace = s("Replace");
+            if find.is_empty() {
+                json!(text)
+            } else {
+                let len = text.len()
+                    + text.matches(&find).count() * replace.len().saturating_sub(find.len());
+                if len > LIMIT {
+                    return Err("Replace String result too long".into());
+                }
+                json!(text.replace(&find, &replace))
+            }
+        }
+        "FunctionNodeTrimString" => {
+            let strip = s("Characters");
+            let whitespace = f("Whitespace") != 0.;
+            let trim = |c: char| strip.contains(c) || (whitespace && c.is_whitespace());
+            let mut result = text.as_str();
+            if i("Start") != 0 {
+                result = result.trim_start_matches(trim)
+            }
+            if i("End") != 0 {
+                result = result.trim_end_matches(trim)
+            }
+            json!(result)
+        }
+        "FunctionNodeFindInString" => {
+            let pattern = s("Search");
+            if key == "Count" {
+                json!(text.matches(&pattern).count())
+            } else {
+                let hit = if i("Mode") == 1 {
+                    text.rfind(&pattern)
+                } else {
+                    text.find(&pattern)
+                };
+                json!(hit.map_or(-1, |at| text[..at].chars().count() as i64))
+            }
+        }
+        "FunctionNodeMatchString" => {
+            let other = s("Key");
+            json!(match i("Operation") {
+                1 => text != other,
+                2 => text.contains(&other),
+                3 => text.starts_with(&other),
+                4 => text.ends_with(&other),
+                _ => text == other,
+            })
+        }
+        "FunctionNodeStringToValue" => {
+            let int = data_type == "INT";
+            let raw = numeric_prefix(text.trim_start(), int.then_some(base));
+            let parsed = if int {
+                i64::from_str_radix(raw, base).ok().map(|x| x as f64)
+            } else {
+                raw.parse::<f64>().ok().filter(|x| x.is_finite())
+            };
+            if key == "Length" {
+                json!(if parsed.is_some() { raw.len() } else { 0 })
+            } else {
+                json!(parsed.unwrap_or_default())
+            }
+        }
+        "FunctionNodeValueToString" => {
+            let mut digits = if data_type == "INT" {
+                integer(i("Value"), base)
+            } else {
+                format!(
+                    "{:.precision$}",
+                    f("Value"),
+                    precision = i("Decimals").clamp(0, 16) as usize
+                )
+            };
+            let width = i("Padding").clamp(0, 1024) as usize;
+            let len = digits
+                .split('.')
+                .next()
+                .unwrap()
+                .trim_start_matches('-')
+                .len();
+            digits.insert_str(
+                usize::from(digits.starts_with('-')),
+                &"0".repeat(width.saturating_sub(len)),
+            );
+            json!(digits)
+        }
+        "FunctionNodeFormatString" => {
+            json!(formatted(&s("Format"), &["0", "1", "2", "3"].map(s))?)
+        }
+
+        _ => return Err(format!("Unknown text operation {id}")),
+    };
+    if result.as_str().is_some_and(|s| s.len() > LIMIT) {
+        return Err("Text value exceeds 64 KiB".into());
+    }
+    Ok(result)
+}
 pub(super) struct Uniforms<'a> {
     tree: &'a Tree,
     links: BTreeMap<(usize, &'a str), &'a Link>,
@@ -174,11 +321,8 @@ impl<'a> Uniforms<'a> {
             }
         }
         let val = |k: &str| args.get(k).unwrap_or(&Value::Null);
-        let s = |k| string(val(k));
         let f = |k| number(val(k));
         let i = |k| f(k) as i64;
-        let base = i("Base").clamp(2, 36) as u32;
-        let text = s("String");
         let value = match n.id.as_str() {
             "FunctionNodeInputString" => n.setting("string").clone(),
             "FunctionNodeInputMenu" | "ShaderNodeValue" | "ShaderNodeRGB" => n
@@ -196,131 +340,7 @@ impl<'a> Uniforms<'a> {
             "FunctionNodeInputSpecialCharacters" => json!(if key == "Tab" { "\t" } else { "\n" }),
             "FunctionNodeInputInt" => n.setting("integer").clone(),
             "FunctionNodeInputBool" => n.setting("boolean").clone(),
-            "FunctionNodeStringLength" => json!(text.chars().count()),
-            "FunctionNodeSetStringCase" => json!(match i("Case") {
-                1 => text.to_lowercase(),
-                2 => {
-                    let mut start = true;
-                    let mut result = String::new();
-                    for c in text.chars() {
-                        if start {
-                            result.extend(c.to_uppercase())
-                        } else {
-                            result.extend(c.to_lowercase())
-                        }
-                        start = c.is_whitespace();
-                    }
-                    result
-                }
-                _ => text.to_uppercase(),
-            }),
-            "FunctionNodeReverseString" => json!(text.chars().rev().collect::<String>()),
-            "FunctionNodeSliceString" => {
-                let pos = i("Position");
-                let start = if pos < 0 {
-                    text.chars()
-                        .count()
-                        .saturating_sub(pos.unsigned_abs() as usize)
-                } else {
-                    pos as usize
-                };
-                json!(
-                    text.chars()
-                        .skip(start)
-                        .take(i("Length").max(0) as usize)
-                        .collect::<String>()
-                )
-            }
-            "FunctionNodeReplaceString" => {
-                let find = s("Find");
-                let replace = s("Replace");
-                if find.is_empty() {
-                    json!(text)
-                } else {
-                    let len = text.len()
-                        + text.matches(&find).count() * replace.len().saturating_sub(find.len());
-                    if len > LIMIT {
-                        return Err("Replace String result too long".into());
-                    }
-                    json!(text.replace(&find, &replace))
-                }
-            }
-            "FunctionNodeTrimString" => {
-                let strip = s("Characters");
-                let whitespace = f("Whitespace") != 0.;
-                let trim = |c: char| strip.contains(c) || (whitespace && c.is_whitespace());
-                let mut result = text.as_str();
-                if i("Start") != 0 {
-                    result = result.trim_start_matches(trim)
-                }
-                if i("End") != 0 {
-                    result = result.trim_end_matches(trim)
-                }
-                json!(result)
-            }
-            "FunctionNodeFindInString" => {
-                let pattern = s("Search");
-                if key == "Count" {
-                    json!(text.matches(&pattern).count())
-                } else {
-                    let hit = if i("Mode") == 1 {
-                        text.rfind(&pattern)
-                    } else {
-                        text.find(&pattern)
-                    };
-                    json!(hit.map_or(-1, |at| text[..at].chars().count() as i64))
-                }
-            }
-            "FunctionNodeMatchString" => {
-                let other = s("Key");
-                json!(match i("Operation") {
-                    1 => text != other,
-                    2 => text.contains(&other),
-                    3 => text.starts_with(&other),
-                    4 => text.ends_with(&other),
-                    _ => text == other,
-                })
-            }
-            "FunctionNodeStringToValue" => {
-                let int = n.mode("data_type") == "INT";
-                let raw = numeric_prefix(text.trim_start(), int.then_some(base));
-                let parsed = if int {
-                    i64::from_str_radix(raw, base).ok().map(|x| x as f64)
-                } else {
-                    raw.parse::<f64>().ok().filter(|x| x.is_finite())
-                };
-                if key == "Length" {
-                    json!(if parsed.is_some() { raw.len() } else { 0 })
-                } else {
-                    json!(parsed.unwrap_or_default())
-                }
-            }
-            "FunctionNodeValueToString" => {
-                let mut digits = if n.mode("data_type") == "INT" {
-                    integer(i("Value"), base)
-                } else {
-                    format!(
-                        "{:.precision$}",
-                        f("Value"),
-                        precision = i("Decimals").clamp(0, 16) as usize
-                    )
-                };
-                let width = i("Padding").clamp(0, 1024) as usize;
-                let len = digits
-                    .split('.')
-                    .next()
-                    .unwrap()
-                    .trim_start_matches('-')
-                    .len();
-                digits.insert_str(
-                    usize::from(digits.starts_with('-')),
-                    &"0".repeat(width.saturating_sub(len)),
-                );
-                json!(digits)
-            }
-            "FunctionNodeFormatString" => {
-                json!(formatted(&s("Format"), &["0", "1", "2", "3"].map(s))?)
-            }
+            id if handles(id) => text_operation(id, key, n.mode("data_type"), &args)?,
             "NodeReroute" => val("Input").clone(),
             "NodeImplicitConversion" => val("Value").clone(),
             "GeometryNodeMenuSwitch" | "GeometryNodeIndexSwitch" => {

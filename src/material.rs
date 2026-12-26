@@ -19,6 +19,7 @@ use std::{
     path::PathBuf,
     sync::{Arc, LazyLock},
 };
+pub(crate) use uniform::text_operation;
 
 static CATALOG: LazyLock<Vec<Spec>> = LazyLock::new(interfaces::catalog);
 const PRINCIPLED: &str = "ShaderNodeBsdfPrincipled";

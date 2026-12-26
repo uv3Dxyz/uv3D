@@ -1,5 +1,4 @@
-//! Blender 5.3 nodes keep typed links until their result reaches an image
-//! boundary. The project saves stable RNA identifiers and edited values only.
+//! Typed compositor sockets, defaults and stable project identifiers.
 use super::{Compositor, Graph, Kind, NodeId, Op};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -8,13 +7,12 @@ use std::{collections::BTreeMap, sync::LazyLock};
 mod editor;
 mod execute;
 pub(super) use editor::properties;
-pub(super) use execute::evaluate;
+pub(super) use execute::Frame;
 #[cfg(test)]
 mod tests;
 
 static CATALOG: LazyLock<Vec<Spec>> = LazyLock::new(|| {
-    serde_json::from_str(include_str!("blender/catalog.json"))
-        .expect("built-in Blender compositor schema")
+    serde_json::from_str(include_str!("native/catalog.json")).expect("built-in compositor schema")
 });
 
 #[derive(Debug, Deserialize)]
@@ -27,6 +25,7 @@ pub(super) struct Spec {
     settings: Vec<Field>,
     #[serde(default)]
     preset: BTreeMap<String, String>,
+    #[cfg(test)]
     asset: Option<String>,
     #[serde(default)]
     constant: bool,
@@ -64,7 +63,7 @@ impl Field {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Entry(usize);
 impl Entry {
-    // Factor and mask often precede the image sockets in the RNA order.
+    // Factor and mask often precede the image sockets in the socket order.
     // Match compatible inputs first while preserving selection order.
     pub(super) fn auto_connect<'a>(
         self,
@@ -75,7 +74,7 @@ impl Entry {
         for source in sources {
             let ty = if let Kind::Compositor(c) = &source.kind
                 && let Some(id) = c.op.backend()
-                && let Some(p) = &c.blender
+                && let Some(p) = &c.catalog
             {
                 id.spec()
                     .outputs
@@ -136,13 +135,12 @@ impl Serialize for Entry {
 impl<'de> Deserialize<'de> for Entry {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let id = String::deserialize(d)?;
-        Self::lookup(&id).ok_or_else(|| {
-            serde::de::Error::custom(format!("Unknown Blender compositor node {id}"))
-        })
+        Self::lookup(&id)
+            .ok_or_else(|| serde::de::Error::custom(format!("Unknown compositor node {id}")))
     }
 }
 pub(super) fn catalog() -> impl Iterator<Item = Op> {
-    (0..CATALOG.len()).map(|i| Op::Blender(Entry(i)))
+    (0..CATALOG.len()).map(|i| Op::Catalog(Entry(i)))
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -154,8 +152,10 @@ pub(super) struct Parameters {
     settings: BTreeMap<String, Value>,
     inputs: BTreeMap<String, Value>,
     outputs: BTreeMap<String, Value>,
-    datablock: String,
-    strip: String,
+    #[serde(alias = "datablock", skip_serializing_if = "String::is_empty")]
+    object: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tracking: Option<std::path::PathBuf>,
     curves: Vec<Vec<[f32; 2]>>,
     ramp: Vec<(f32, [f32; 4])>,
 }
@@ -202,7 +202,7 @@ impl Parameters {
 impl Op {
     // Keep channel names aligned with the labels used by the timeline and
     // the inspector, including duplicate socket names in Color Correction.
-    pub(crate) fn blender_channels(self) -> impl Iterator<Item = (usize, &'static str, f32)> {
+    pub(crate) fn catalog_channels(self) -> impl Iterator<Item = (usize, &'static str, f32)> {
         let fields = self.backend().map_or(&[][..], |id| {
             let s = id.spec();
             if s.constant {
@@ -227,7 +227,7 @@ impl Op {
         })
     }
     pub(super) fn backend(self) -> Option<Entry> {
-        if let Op::Blender(key) = self {
+        if let Op::Catalog(key) = self {
             Some(key)
         } else {
             None
@@ -266,7 +266,7 @@ impl Op {
             1
         }
     }
-    fn bridge(self) -> bool {
+    fn has_controls(self) -> bool {
         self.backend().is_some_and(|k| {
             !matches!(
                 k.identifier(),
@@ -281,12 +281,12 @@ impl Op {
 }
 impl Compositor {
     pub(crate) fn clear_source_socket(&mut self, slot: usize) {
-        if let Some(p) = &mut self.blender {
+        if let Some(p) = &mut self.catalog {
             p.links.remove(&slot);
         }
     }
     pub(super) fn valid_backend(&self) -> bool {
-        match (self.op.backend(), self.blender.as_deref()) {
+        match (self.op.backend(), self.catalog.as_deref()) {
             (Some(id), Some(params)) => params.valid(id.spec()),
             (None, None) => true,
             _ => false,
@@ -295,11 +295,7 @@ impl Compositor {
     pub(super) fn output_label(&self) -> &'static str {
         self.op
             .backend()
-            .and_then(|id| id.spec().outputs.get(self.blender.as_ref()?.output))
+            .and_then(|id| id.spec().outputs.get(self.catalog.as_ref()?.output))
             .map_or("Image", |f| &f.name)
     }
-}
-pub(super) fn bridged(g: &Graph, id: NodeId) -> bool {
-    g.get(id)
-        .is_some_and(|n| !n.muted && matches!(&n.kind,Kind::Compositor(c) if c.op.bridge()))
 }

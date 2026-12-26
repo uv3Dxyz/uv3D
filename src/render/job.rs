@@ -136,7 +136,11 @@ pub(super) fn target(graph: &Graph, root: NodeId) -> NodeId {
         .map_or(root, |v| v.0)
 }
 
-fn order(g: &Graph, output: NodeId, files: &[(NodeId, Format)]) -> Result<Vec<NodeId>, String> {
+pub(super) fn order(
+    g: &Graph,
+    output: NodeId,
+    files: &[(NodeId, Format)],
+) -> Result<Vec<NodeId>, String> {
     let mut stack = vec![(output, false)];
     stack.extend(
         files
@@ -357,32 +361,31 @@ impl Worker<'_> {
         size: [u32; 2],
         files: &HashMap<NodeId, (PathBuf, Format)>,
     ) -> Result<Vec<(String, Image)>, String> {
-        let mut images = HashMap::new();
+        let mut frame = native::Frame::new(g, order, size, &self.control.stop);
         let mut layers = HashMap::new();
-        let mut remaining = HashMap::<NodeId, usize>::new();
         let mut wanted = HashMap::<NodeId, HashSet<Pass>>::new();
-        let mut boundaries = HashSet::new();
         let mut views = vec![];
         for &id in order {
             let n = g.get(id).unwrap();
-            if let Kind::Compositor(c) = &n.kind {
-                for from in n.inputs.iter().flatten() {
-                    *remaining.entry(*from).or_default() += 1;
-                    if !blender::bridged(g, id) {
-                        boundaries.insert(*from);
-                    }
-                }
-                if c.op.is_pass() {
-                    let from = n.inputs[0].ok_or("Connect a Render node to Render Pass")?;
-                    wanted.entry(from).or_default().insert(c.pass);
-                }
+            if let Kind::Compositor(c) = &n.kind
+                && c.op.is_pass()
+                && !n.muted
+            {
+                let from = n.inputs[0].ok_or("Connect a Render node to Render Pass")?;
+                wanted.entry(from).or_default().insert(c.pass);
+            } else if let Kind::Compositor(c) = &n.kind
+                && !n.muted
+                && let Some(pass) = c.crypto_pass()
+                && let Some(from) = n.inputs[0]
+            {
+                wanted.entry(from).or_default().insert(pass);
             }
         }
         let timeline = g.timeline.active_id();
         for &id in order {
             check(&self.control.stop)?;
             let n = g.get(id).unwrap();
-            let image = match &n.kind {
+            match &n.kind {
                 Kind::Render(s) => {
                     let requested = wanted.remove(&id).unwrap_or_default();
                     let mut passes = if let Some(source) =
@@ -407,83 +410,35 @@ impl Worker<'_> {
                     for (pass, value) in passes {
                         layers.insert((id, pass), value);
                     }
-                    image
+                    frame.insert(id, image);
                 }
                 Kind::Compositor(c) => {
                     self.report(c.op.name(), 0.9, None);
-                    // Keep non-image sockets (matrices, bundles, strings, etc.)
-                    // in the Blender graph until an image is actually requested.
-                    if blender::bridged(g, id) {
-                        if boundaries.contains(&id) || Some(&id) == order.last() {
-                            let image = blender::evaluate(
-                                g,
-                                root,
-                                id,
-                                order,
-                                &images,
-                                size,
-                                &self.control.stop,
-                            )?;
-                            images.insert(id, image);
-                        }
-                        continue;
-                    }
-                    let inputs: Vec<_> = n
-                        .inputs
-                        .iter()
-                        .map(|i| i.and_then(|id| images.get(&id).cloned()))
-                        .collect();
-                    let result = if n.muted {
-                        inputs
-                            .first()
-                            .cloned()
-                            .flatten()
-                            .ok_or("Muted node has no image")?
-                    } else if c.op.is_pass() && c.pass != Pass::Combined {
-                        layers
+                    if !n.muted && c.op.is_pass() && c.pass != Pass::Combined {
+                        let pass = layers
                             .get(&(n.inputs[0].unwrap(), c.pass))
                             .cloned()
-                            .ok_or("Missing render pass")?
-                    } else if c.op.is_pass() {
-                        inputs[0].clone().ok_or("Missing render")?
-                    } else if c.op.backend().is_some() {
-                        inputs
-                            .first()
-                            .cloned()
-                            .flatten()
-                            .ok_or_else(|| format!("Connect an image to {}", c.op.name()))?
+                            .ok_or("Missing render pass")?;
+                        if Some(&id) != order.last() {
+                            views.push((c.pass.name().into(), pass.clone()));
+                        }
+                        frame.insert(id, pass);
                     } else {
-                        composite::apply(c, &inputs, size, &self.control.stop)?
-                    };
-                    if c.op.is_pass() && Some(&id) != order.last() && c.pass != Pass::Combined {
-                        views.push((c.pass.name().into(), result.clone()));
+                        frame.index_pass = c
+                            .crypto_pass()
+                            .and_then(|pass| layers.get(&(n.inputs[0]?, pass)).cloned());
+                        frame.evaluate(g, n, c, root)?;
                     }
                     if let Some((path, format)) = files.get(&id) {
-                        save(path, *format, &result, None, &self.control.stop)?;
+                        save(path, *format, &frame.image(id)?, None, &self.control.stop)?;
                     }
-                    for from in n.inputs.iter().flatten() {
-                        let count = remaining.get_mut(from).unwrap();
-                        *count -= 1;
-                        if *count == 0 {
-                            images.remove(from);
-                        }
-                    }
-                    result
+                    frame.release(n);
                 }
                 _ => return Err("Expected an image node".into()),
-            };
-            if remaining.contains_key(&id) || Some(&id) == order.last() {
-                images.insert(id, image);
             }
         }
         let id = *order.last().ok_or("No output")?;
-        views.insert(
-            0,
-            (
-                g.get(id).unwrap().kind.name().into(),
-                images.remove(&id).unwrap(),
-            ),
-        );
+        views.insert(0, (g.get(id).unwrap().kind.name().into(), frame.image(id)?));
         Ok(views)
     }
 }

@@ -3,10 +3,10 @@ use crate::render::{Format, composite::Image, job};
 use serde_json::json;
 use std::sync::Arc;
 
-fn add(g: &mut Graph, name: &str, source: Option<NodeId>) -> NodeId {
+pub(super) fn add(g: &mut Graph, name: &str, source: Option<NodeId>) -> NodeId {
     let key = Entry::lookup(name).unwrap();
     g.add(
-        Kind::Compositor(Box::new(Compositor::new(Op::Blender(key)))),
+        Kind::Compositor(Box::new(Compositor::new(Op::Catalog(key)))),
         source,
     )
 }
@@ -14,7 +14,7 @@ fn params(g: &mut Graph, id: NodeId) -> &mut Parameters {
     let Kind::Compositor(c) = &mut g.get_mut(id).unwrap().kind else {
         unreachable!()
     };
-    c.blender.as_mut().unwrap()
+    c.catalog.as_mut().unwrap()
 }
 
 #[test]
@@ -43,6 +43,11 @@ fn catalog_roundtrips_with_stable_names_and_real_sockets() {
     }
     g.validate().unwrap();
     let data = serde_json::to_string(&g).unwrap();
+    let legacy = data
+        .replace("\"Catalog\"", "\"Blender\"")
+        .replace("\"catalog\"", "\"blender\"");
+    let migrated: Graph = serde_json::from_str(&legacy).unwrap();
+    assert_eq!(migrated, g);
     let copy: Graph = serde_json::from_str(&data).unwrap();
     copy.validate().unwrap();
     assert_eq!(copy, g);
@@ -51,7 +56,7 @@ fn catalog_roundtrips_with_stable_names_and_real_sockets() {
     );
 }
 #[test]
-fn blender_scalar_socket_animation_and_color_auto_link() {
+fn catalog_scalar_socket_animation_and_color_auto_link() {
     let mut g = Graph::default();
     g.clear();
     let a = add(&mut g, "CompositorNodeRGB", None);
@@ -96,8 +101,7 @@ fn invalid_properties_and_socket_overrides_are_rejected() {
 }
 
 #[test]
-#[ignore = "requires Blender 5.3"]
-fn mixed_native_and_blender_hdr_alpha() {
+fn mixed_native_and_catalog_hdr_alpha() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("input with spaces.exr");
     let source: Image = Arc::new(image::Rgba32FImage::from_pixel(
@@ -137,7 +141,6 @@ fn mixed_native_and_blender_hdr_alpha() {
     }
 }
 #[test]
-#[ignore = "requires Blender 5.3"]
 fn typed_subgraph_time_and_essentials() {
     let mut g = Graph::default();
     g.clear();
@@ -169,21 +172,43 @@ fn typed_subgraph_time_and_essentials() {
 }
 
 #[test]
-#[ignore = "requires Blender 5.3"]
-fn cancel_blender_worker() {
-    use std::{
-        sync::atomic::{AtomicBool, Ordering},
-        time::Duration,
-    };
+fn cancel_native_compositor() {
     let mut g = Graph::default();
     let n = add(&mut g, "CompositorNodeBlankImage", None);
-    let stop = AtomicBool::new(false);
-    std::thread::scope(|s| {
-        s.spawn(|| {
-            std::thread::sleep(Duration::from_millis(150));
-            stop.store(true, Ordering::Relaxed);
-        });
-        let error = evaluate(&g, n, n, &[n], &Default::default(), [640, 360], &stop).unwrap_err();
-        assert_eq!(error, "Render cancelled");
-    });
+    let stop = true.into();
+    let mut frame = Frame::new(&g, &[n], [640, 360], &stop);
+    let node = g.get(n).unwrap();
+    let Kind::Compositor(c) = &node.kind else {
+        unreachable!()
+    };
+    assert_eq!(
+        frame.evaluate(&g, node, c, n).unwrap_err(),
+        "Render cancelled"
+    );
+}
+
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn render_native_cryptomatte_from_scene() {
+    let (mut g, render) =
+        crate::render::tests::scene(crate::renderer::workbench::Engine::Workbench);
+    let owner = g.nodes[0].id;
+    let mask = add(&mut g, "CompositorNodeCryptomatteV2", Some(render));
+    let p = params(&mut g, mask);
+    p.settings
+        .insert("matte_id".into(), json!(owner.to_string()));
+    p.output = 1;
+    // The matte is a scalar. Explicitly connect it to Image instead of
+    // auto-connecting to the first scalar control (Contrast).
+    let effect = add(&mut g, "CompositorNodeGroup:Sepia", None);
+    assert!(g.connect(mask, effect, 0));
+    add(&mut g, "CompositorNodeViewer", Some(effect));
+    g.validate().unwrap();
+    let result = job::run(g, render, false, None, &Default::default())
+        .unwrap()
+        .unwrap();
+    let image = &result.layers[0].1;
+    let center = image.get_pixel(46, 33);
+    assert!(center[0] > center[2] && center[0] > 0.9, "{center:?}");
+    assert_eq!(image.get_pixel(0, 0)[0], 0.);
 }

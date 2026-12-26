@@ -33,26 +33,41 @@ In the **Render Viewer**, scroll to zoom, drag to pan, or use **Fit** and **1:1*
 
 ### Compositor
 
-Open **Add → Compositor** or search by name with **Tab** or **F3**. The 50 Blender-style nodes use gold image sockets in the main graph. For a first example, connect **Render → Exposure → Glare → Composite**. Select **Exposure** and raise **Stops** to bring more pixels above the glow threshold. Numeric compositor controls support keyframes.
+Open **Add → Compositor** or search by name with **Tab** or **F3**. The 50 quick-access nodes use gold image sockets in the main graph. For a first example, connect **Render → Exposure → Glare → Composite**. Select **Exposure** and raise **Stops** to bring more pixels above the glow threshold. Numeric compositor controls support keyframes.
 
 - **Composite** selects the final branch. F12 prefers the last connected Composite, then Image Viewer, File Output or the last image operation. **Preview Output** evaluates just the chosen branch. An Image node can start a branch from a PNG, JPEG or EXR on disk.
 - Connect **Render → Render Pass** for Combined, Alpha, Depth, Normal, Albedo, Object Index or Material Index. Used passes and the original Combined image appear in the viewer's layer menu. Auxiliary geometry passes rasterize the evaluated triangles with the render camera. Normals are flat world-space colors and albedo uses base material colors. Depth uses camera-space distance for perspective cameras and normalized depth for orthographic cameras. Use **Normalize** to visualize depth or **ID Mask** to isolate an index.
 - For an overlay, connect the background and foreground to the first two sockets of **Alpha Over**. Its third socket accepts a factor mask. Most nodes work in linear RGBA with straight alpha. The first image sets the resolution, and other inputs are sampled across the same frame.
 - **Animation output** on Render controls the frame range, step, folder, prefix and file format. Existing frames are skipped by default. Enable **Write with animation** on a connected File Output to export an additional branch as `node_<id>_0001.ext` in the same folder. **Render and Save As…** exports a single branch immediately.
 
-### Blender 5.3 compositor
+### Full compositor catalog
 
-Choose **Add → Blender 5.3** in the main Node Editor. The catalog has 205 entries, including the 18 bundled Essentials groups, plus color, filtering, keying, tracking, utility, text, matrix, vector and rotation nodes. Some operations also have a native counterpart. In **F3**, type `blender exposure` to choose the Blender version. The 50 nodes under **Compositor** run entirely inside uv3D.
+Choose **Add → Full Catalog** for 205 native entries, including 18 preset effects and utilities for text, bundles, matrices, vectors and rotations. Some operations also have a simpler version under **Compositor**. Type `catalog exposure` in **F3** to select the version with a second socket for varying exposure across an image.
 
-Blender-backed operations require a local Blender 5.3 installation. uv3D checks the standard Windows and macOS locations, then the system PATH. Set `UV3D_BLENDER` to an absolute executable path before starting uv3D to override detection. The Blender catalog remains searchable on machines without Blender.
+Connect **Render → Kuwahara → Sepia → Composite** and press **F12**. The render job evaluates the graph in memory. **Esc** cancels the job. The Render Viewer shows the result. **Render Layers** reads the connected render pass. **Viewer**, **Group Output** and **File Output** use the same preview and export controls as the quick-access nodes.
 
-1. Connect **Render → Kuwahara → Sepia → Composite** and press **F12**. A background Blender process evaluates the connected Blender nodes, with startup files and automatic script execution disabled. Images cross the boundary as linear floating-point EXR files in a temporary job directory. Cancellation also stops that process.
-2. Hover an input for its socket label. Edit unconnected defaults in Node Properties. Scalar value sockets can be animated. For multiple outputs, choose **Output** on the source, or **Source output** on a connected Blender input to override just that wire. Blender keeps strings, objects, matrices, bundles and rotations typed between its nodes. Convert those values to an image, color, vector or number before feeding a native node.
-3. Use **Image**, **Movie Clip**, **Font** and **Import Text** to select files. For masks, tracked clips, objects and reusable compositor groups, open a local `.blend` library and specify the data block name. **Cryptomatte** accepts a multilayer EXR. File references stay linked to disk.
+- Edit unconnected defaults in Node Properties. Scalar sockets accept keyframes. Choose **Output** on a source or **Source output** on a connected input to change just that wire. Convert strings, rotations, matrices and bundles to numbers, vectors or colors before previewing them.
+- Use **Image**, **Movie Clip** or **Mask** for local images, numbered image sequences or animated GIFs. Select the first numbered file. Set the duration on **Image** for a sequence. **Mask** uses alpha when present and luminance otherwise. On Windows, **Movie Clip** also reads MP4, MOV, AVI, MKV, WebM and WMV files using installed system codecs. Use numbered frames on other platforms or for unsupported codecs. **String to Image** renders a grayscale mask using the bundled font or a linked font.
+- **Object** refers to a uv3D node by name. Leave it empty for the render camera. **Bone Info** reads the current bone pose. **Scene Time** follows the active timeline. **Cryptomatte** accepts a directly connected Render with object names or numeric indices, or a multilayer EXR with named ID and coverage pairs.
+- For a reusable **Group**, save up to eight **Group Input** and **Group Output** nodes in a separate `.uv` project and link it from the parent graph. Socket order follows node creation order. Feed renders through Group Input and place File Output in the parent. Groups can nest eight levels deep.
+- **Movie Clip**, **Stabilize**, **Track Position**, **Plane Track Deform**, **Movie Distortion**, **Keying Screen** and **Sequencer Strip Info** read local JSON tracking data. Offsets are in pixels, angles in radians and corners in normalized coordinates from the lower left. Missing frame values interpolate between keys. Named tracks are frame maps under `tracks`.
 
-Render Layers uses the connected uv3D Render and its pass selector. Viewer, Group Output and File Output use the Render Viewer and uv3D export controls. Group Input passes through a connected image. Use the Node Editor's frame and grouping commands for layout. A library Group exposes its first eight inputs and outputs. Place File Output outside imported groups. Scene-dependent nodes use the background scene with the render camera, frame and frame rate. Sequencer Strip Info reads a named or active strip from a linked Blender scene. Without a linked scene it uses the project frame range and an identity transform. Operations that change socket types may require choosing a different socket after changing modes.
+```json
+{
+  "start": 1,
+  "end": 24,
+  "frames": {
+    "1": { "offset": [0, 0], "scale": 1, "angle": 0 },
+    "24": {
+      "offset": [12, 4], "scale": 1.05, "angle": 0.1,
+      "corners": [[0, 1], [1, 1], [0, 0], [1, 0]],
+      "distortion": [0.02, 0], "color": [0.1, 0.8, 0.15]
+    }
+  }
+}
+```
 
-The checked-in definitions were generated from Blender 5.3.1. To refresh them, run `blender --background --factory-startup --disable-autoexec --python-exit-code 1 --python scripts/compositor_catalog.py` from the repository root. Replace the script name with `scripts/check_compositor.py` to check the socket definitions and render isolated previews.
+Older projects retain their node identifiers, links and edited values. Replace any external library links with native assets. The CPU filters, textures, color management and preset effects use uv3D algorithms and can produce different pixels from earlier releases. The catalog and its socket definitions ship with the application. Run `cargo test --bin uv3d -- render::native` to check the catalog and native evaluation.
 
 ## Viewport rendering
 
@@ -83,7 +98,7 @@ Open the example **Cycles-Auto.uv** to try automatic device selection. Enter **M
 
 #### Building the single Windows executable
 
-The Rust host handles device selection, material graphs, object and material indexing, UV baking, display and runtime installation. The small SDK binding in `native/cycles` connects Rust to the real standalone Cycles C++ library. Mesh simplification uses the meshoptimizer library. Vulkan shaders use WGSL. Native rendering works independently of Blender. Only graphs using Blender-backed compositor operations launch Blender.
+The Rust host handles device selection, material graphs, object and material indexing, UV baking, display and runtime installation. The small SDK binding in `native/cycles` connects Rust to the real standalone Cycles C++ library. Mesh simplification uses the meshoptimizer library. Vulkan shaders use WGSL. Rendering and compositing run inside uv3D.
 
 Use Rust 1.95 or newer on Windows x64 with Visual Studio 2022 C++ tools, Git LFS, CMake 3.31 and Ninja. From the repository root, run the following in PowerShell. Omit the SDK variables for CPU-only Cycles, or set just the one for your GPU vendor.
 

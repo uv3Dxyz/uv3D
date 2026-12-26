@@ -88,7 +88,7 @@ macro_rules! settings {
             }
             Kind::Compositor(c) => {
                 for (i, (slot, _name, _default)) in
-                    c.op.blender_channels()
+                    c.op.catalog_channels()
                         .enumerate()
                         .take(c.scalar_inputs.len())
                 {

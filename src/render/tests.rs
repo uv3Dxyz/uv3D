@@ -7,7 +7,7 @@ use std::sync::{Arc, atomic::AtomicBool};
 fn node(op: Op) -> Kind {
     Kind::Compositor(Box::new(Compositor::new(op)))
 }
-fn scene(engine: Engine) -> (Graph, NodeId) {
+pub(super) fn scene(engine: Engine) -> (Graph, NodeId) {
     let mut g = Graph::default();
     g.clear();
     let cube = g.add(Kind::Source(Primitive::CUBE), None);

@@ -291,15 +291,15 @@ impl Studio {
         }
         if self.material_editor.is_none() {
             let geometry = |kind: Kind| {
-                let category = if kind.blender() {
-                    "Blender Compositor"
+                let category = if kind.catalog() {
+                    "Catalog Compositor"
                 } else if kind.compositor() {
                     "Compositor"
                 } else {
                     "Add Node"
                 };
                 let mut item = Item::node(kind, category, |kind| Command::Geometry(Box::new(kind)));
-                if category == "Blender Compositor" && item.name == "Boolean" {
+                if category == "Catalog Compositor" && item.name == "Boolean" {
                     item.name = "Boolean · Constant".into();
                 }
                 item
